@@ -34,6 +34,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <functional>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -52,6 +53,13 @@ CodeGenTileLangTPU::CodeGenTileLangTPU(std::string target_chip,
     : target_chip_(std::move(target_chip)),
       target_programming_model_(std::move(target_programming_model)) {
   restrict_keyword_ = "global_addr_t";
+}
+
+void CodeGenTileLangTPU::RecordRVEvent(Map<String, String> event) {
+  if (!rv_explain_) return;
+  event.Set("task_id", rv_task_id_);
+  event.Set("function", rv_function_);
+  rv_events_.push_back(event);
 }
 
 void CodeGenTileLangTPU::PrintFuncPrefix(std::ostream &) {}
@@ -605,6 +613,26 @@ inline std::vector<int> StrideIndicesForRank(int rank) {
 }
 
 void CodeGenTileLangTPU::VisitExpr_(const CallNode *op, std::ostream &os) {
+  // Capture actual emitted fragments, including late implicit configuration.
+  // A local scope pairs the event with the original semantic call even on the
+  // many early-return paths below. No second codegen or global callback state.
+  struct ObservationScope {
+    std::function<void()> finish;
+    ~ObservationScope() { if (finish) finish(); }
+  } observation;
+  if (rv_explain_ && op->op.same_as(builtin::call_extern()) &&
+      !op->args.empty() && op->args[0].as<StringImmNode>()) {
+    const std::string previous = rv_task_id_;
+    const std::string operation = op->args[0].as<StringImmNode>()->value;
+    rv_task_id_ = rv_function_ + "/t" + std::to_string(rv_task_index_++);
+    const size_t start = stream.str().size();
+    observation.finish = [this, previous, operation, start]() {
+      RecordRVEvent({{"kind", "operation"}, {"operation", operation},
+                     {"emitted_c", stream.str().substr(start)}});
+      rv_task_id_ = previous;
+    };
+  }
+
   auto handle_elementwise = [&, this](const std::string &operation) {
     ICHECK_EQ(op->args.size(), 4U)
         << "tl.tpu." << operation << " expects dst, lhs, and rhs";
@@ -1394,6 +1422,17 @@ void CodeGenTileLangTPU::VisitStmt_(const AllocateNode *op) {
             static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()))
       << "RV TR/TPU-Kernel LMEM addresses are limited to 32 bits";
   buffer_addrs_[buffer_var] = addr;
+  if (rv_explain_) {
+    RecordRVEvent({{"kind", "allocation"}, {"buffer", buffer_var->name_hint},
+      {"descriptor", vid}, {"address", std::to_string(addr)},
+      {"bytes_per_lane", std::to_string(tl::tpuv7::TpuAlignSizeBytesFromShape4(shape4, op->dtype))},
+      {"lanes", std::to_string(tl::tpuv7::kLaneNum)},
+      {"alignment", std::to_string(tl::tpuv7::kTensorAlignBytes)},
+      {"bank_bytes", std::to_string(tl::tpuv7::kBankSize)},
+      {"bank_count", std::to_string(tl::tpuv7::kBankNum)},
+      {"layout", "native_shape4_hw_aligned_per_lane"}});
+  }
+
   compiler_descriptor_vars_.insert(buffer_var);
   descriptor_dtype_[buffer_var] = op->dtype;
   descriptor_element_count_[buffer_var] =
@@ -1584,6 +1623,12 @@ void CodeGenTileLangTPU::PrintVecElemLoadExpr(DataType t, int i,
 }
 
 void CodeGenTileLangTPU::AddFunction(const PrimFunc &f) {
+  if (rv_explain_) {
+    rv_function_ = f->GetAttr<String>(tvm::attr::kGlobalSymbol).value();
+    rv_task_index_ = 0;
+    rv_task_id_.clear();
+  }
+
   this->InitFuncState(f);
   buffer_shape.clear();
   buffer_stride.clear();
@@ -1720,6 +1765,8 @@ void CodeGenTileLangTPU::AddFunction(const PrimFunc &f) {
   if (use_compiler_owned_rv_lifecycle) {
     this->PrintIndent();
     this->stream << "rvt_cfg_lanemask(gdma_get_lane_mask());\n";
+    RecordRVEvent({{"kind", "lifecycle"}, {"position", "function_entry"},
+                   {"operation", "rvt_cfg_lanemask"}, {"completion_contract", "UNKNOWN"}});
   }
 
   for (const std::string &declaration : global_descriptor_declarations) {
@@ -1748,6 +1795,8 @@ void CodeGenTileLangTPU::AddFunction(const PrimFunc &f) {
     this->stream << "  tpu_initialize();\n";
   } else if (use_compiler_owned_rv_lifecycle) {
     this->stream << "  rvt_kernel_start();\n";
+    RecordRVEvent({{"kind", "lifecycle"}, {"position", "before_function"},
+                   {"operation", "rvt_kernel_start"}, {"completion_contract", "UNKNOWN"}});
   }
   this->stream << "  " << global_name << "(";
   int name_index = 0;
@@ -1771,6 +1820,8 @@ void CodeGenTileLangTPU::AddFunction(const PrimFunc &f) {
     this->stream << "  tpu_poll();\n";
   } else if (use_compiler_owned_rv_lifecycle) {
     this->stream << "  rvt_sync_i(0xdeadbeef, 0);\n";
+    RecordRVEvent({{"kind", "lifecycle"}, {"position", "after_function"},
+                   {"operation", "rvt_sync_i"}, {"completion_contract", "UNKNOWN"}});
   }
   this->stream << "  return 0;\n}\n";
   this->stream << "TPUKERNEL_FUNC_REGISTER("

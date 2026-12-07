@@ -1,0 +1,118 @@
+# Copyright (c) Tile-AI Corporation.
+# Licensed under the MIT License.
+"""Real IR -> native allocator -> observed codegen integration (no execution)."""
+from rv_offline import setup
+T,tvm,lower,WORK,IDENTITY=setup()
+import json
+import hashlib
+from tilelang.engine.tpu_rv_effects import explain_safely
+
+TARGET='tpu -mcpu=bm1690e -tpu-programming-model=rv'
+
+def make(kind,n):
+    @T.prim_func
+    def example(A:T.Tensor((4,32*n),'float16'),B:T.Tensor((4,32*n),'float16'),C:T.Tensor((4,32*n),'float16')):
+        with T.Kernel(1,is_cpu=True):
+            x=T.alloc_shared((4,32),'float16')
+            y=T.alloc_shared((4,32),'float16')
+            z=T.alloc_shared((4,32),'float16')
+            for i in T.serial(n):
+                T.ppl_copy(A[0,i*32],x)
+                if kind!='copy':
+                    T.ppl_copy(B[0,i*32],y)
+                    if kind=="mul":
+                        T.ppl_mul(z,x,y)
+                    else:
+                        T.ppl_add(z,x,y)
+                    if kind=='chain':
+                        T.ppl_add(x,z,y)
+                        T.ppl_copy(x,C[0,i*32])
+                    else:
+                        T.ppl_copy(z,C[0,i*32])
+                else:
+                    T.ppl_copy(x,C[0,i*32])
+    return example
+
+results=[]
+for kind,n in [('copy',1),('add',1),('chain',2),('add',5)]:
+    case=f'{kind}_n{n}';folder=WORK/case;folder.mkdir(exist_ok=True)
+    f=make(kind,n)
+    off=lower(f,target=TARGET,runtime_only=True,runtime_mode='cmodel')
+    on=lower(f,target=TARGET,runtime_only=True,runtime_mode='cmodel',rv_taskgraph='explain')
+    assert off.rv_analysis is None
+    assert off.kernel_source==on.kernel_source, 'explain altered C; no normalization allowed'
+    g=on.rv_analysis
+    (folder/'input.tir').write_text(f.script())
+    (folder/'off.c').write_text(off.kernel_source);(folder/'explain.c').write_text(on.kernel_source)
+    (folder/'taskgraph.json').write_text(json.dumps(g,indent=2)+'\n')
+    assert g['status']=='partial_explanation', g
+    for stage,ir in g['stages'].items(): (folder/(stage+'.tir')).write_text(ir)
+    assert any(e['domain']=='configuration' for e in g['edges'])
+    assert any(e['kind']=='RAW' and e['domain']=='logical' for e in g['edges'])
+    assert all('tpu_bdc_' not in c for c in (off.kernel_source,on.kernel_source))
+    if kind=='chain':
+        byid={t['name']:t for t in g['tasks']}
+        assert any(e['kind']=='RAW' and e['domain']=='logical' and
+                   byid[e['source']]['operation']==byid[e['destination']]['operation']=='tl.tpu.add' for e in g['edges'])
+    if n==5:
+        assert any(any(d[1]==4 for d in e['distance']) for e in g['edges']), 'cross-iteration distances lost'
+    assert any(a['native'] and a['native']['lanes']==64 for t in g['tasks'] for a in t['accesses'])
+    assert not any(e['status']=='satisfied_by_original_completion' for e in g['edges']), 'unknown SDK completion promoted'
+    results.append({'case':case,'tasks':len(g['tasks']),'edges':len(g['edges']),
+                    'off_explain_C_identical':True,'source_sha256':hashlib.sha256(on.kernel_source.encode()).hexdigest()})
+# A real, code-generatable operation outside the M1 whitelist stays unknown.
+f=make('mul',1)
+unknown=lower(f,target=TARGET,runtime_only=True,runtime_mode='cmodel',rv_taskgraph='explain')
+plain=lower(f,target=TARGET,runtime_only=True,runtime_mode='cmodel')
+assert unknown.kernel_source==plain.kernel_source
+assert any('unsupported_operation_or_implicit_scratch' in t['unknown'] for t in unknown.rv_analysis['tasks'])
+assert any(e['kind']=='UNKNOWN' for e in unknown.rv_analysis['edges'])
+assert any(e['kind']=='lifecycle' and e['position']=='after_function' and e['operation']=='rvt_sync_i' for e in unknown.rv_analysis['emission_events'])
+(WORK/'unsupported_mul.json').write_text(json.dumps(unknown.rv_analysis,indent=2)+'\n')
+# A failed analysis sidecar does not modify default codegen, nor assert no edges.
+mod=tvm.IRModule({'example':make('add',1)})
+failed=explain_safely(mod,mod,[])
+assert failed['status']=='analysis_failed' and not failed['reordering_enabled']
+import tilelang.engine.tpu_rv_effects as effects
+original=effects.explain
+def fail(*_):raise RuntimeError('injected analysis failure')
+effects.explain=fail
+f=make('add',1)
+a=lower(f,target=TARGET,runtime_only=True,runtime_mode='cmodel',rv_taskgraph='explain')
+b=lower(f,target=TARGET,runtime_only=True,runtime_mode='cmodel')
+assert a.rv_analysis['status']=='analysis_failed' and a.kernel_source==b.kernel_source
+effects.explain=original
+# Synthetic adapter negatives complement (and do not count as) real codegen cases.
+def region_fixture(offset=0, strides=None, dynamic=False):
+    src=tvm.tir.decl_buffer((4,32), 'float16', name='view', elem_offset=offset, strides=strides)
+    dst=tvm.tir.decl_buffer((4,32), 'float16', name='out')
+    index=tvm.tir.Var('dynamic_index', 'int32') if dynamic else tvm.tir.IntImm('int32',0)
+    def region(buf,mode,first):
+        return tvm.tir.call_intrin('handle',tvm.ir.Op.get('tl.region'),tvm.tir.BufferLoad(buf,[first,0]),mode,4,32)
+    call=tvm.tir.call_extern('handle','tl.tpu.copy',region(src,1,index),region(dst,2,0))
+    func=tvm.tir.PrimFunc([src.data,dst.data],tvm.tir.Evaluate(call),buffer_map={src.data:src,dst.data:dst}).with_attr('global_symbol','fixture')
+    mod=tvm.IRModule({'fixture':func})
+    # Empty emission intentionally leaves configuration unknown in this fixture.
+    event={'kind':'operation','task_id':'fixture/t0','operation':'tl.tpu.copy','emitted_c':''}
+    graph=explain_safely(mod,mod,[event])
+    assert graph['status']=='partial_explanation',graph
+    assert graph['tasks'][0]['accesses'][0]['region'] is None
+    assert 'dynamic_or_unknown_region' in graph['tasks'][0]['unknown']
+for kwargs in ({'offset':1},{'strides':[64,1]},{'dynamic':True}):
+    region_fixture(**kwargs)
+for target, mode in [(TARGET, 'schedule'), ('tpu -mcpu=bm1690e -tpu-programming-model=tpukernel', 'explain')]:
+    try:
+        lower(f,target=target,runtime_only=True,runtime_mode='cmodel',rv_taskgraph=mode)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('unsupported analysis mode/target was accepted')
+import os
+import resource
+IDENTITY['namespaces']={k:os.readlink('/proc/self/ns/'+k) for k in ('mnt','pid','net','ipc','user')}
+IDENTITY['peak_rss_kib']=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+IDENTITY['loaded_shared_objects']=sorted({line.split()[-1] for line in open('/proc/self/maps') if '.so' in line and '/' in line})
+assert not any(any(x in path.lower() for x in ('libtpuv7','emulator','libtorch','libcuda')) for path in IDENTITY['loaded_shared_objects'])
+(WORK/'identity.json').write_text(json.dumps(IDENTITY,indent=2)+'\n')
+(WORK/'results.json').write_text(json.dumps({'cases':results,'analysis_failure_preserves_C':True,'real_unsupported_mul_conservative':True,'synthetic_adapter_region_negatives':3,'device_execution':0,'cmodel_execution':0},indent=2)+'\n')
+print(json.dumps(results))

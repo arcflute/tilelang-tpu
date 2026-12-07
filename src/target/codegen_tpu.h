@@ -45,6 +45,11 @@ public:
   CodeGenTileLangTPU(std::string target_chip,
                      std::string target_programming_model);
   std::string Finish();
+  // Per-codegen-instance, opt-in observation; never writes to the C stream.
+  void EnableRVExplain() { rv_explain_ = true; }
+  Array<Map<String, String>> RVEvents() const { return rv_events_; }
+  void RecordRVEvent(Map<String, String> event);
+
   // CodeGenC overrides required by the TPU source ABI.
   void PrintFuncPrefix(std::ostream &os) final;
   void PrintExtraAttrs(const PrimFunc &f, std::ostream &os) final;
@@ -90,6 +95,11 @@ protected:
                        std::ostream &os) final; // NOLINT(*)
 
 private:
+  bool rv_explain_{false};
+  int rv_task_index_{0};
+  std::string rv_task_id_;
+  std::string rv_function_;
+  Array<Map<String, String>> rv_events_;
   struct SemanticTensorOperand {
     const VarNode *data_var{nullptr};
     std::string descriptor;

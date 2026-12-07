@@ -926,6 +926,7 @@ def lower(
     enable_host_codegen=False,
     enable_device_compile=False,
     runtime_mode: Optional[str] = None,
+    rv_taskgraph: str = "off",
 ) -> CompiledArtifact:
     '''
         enable_host_codegen: whether to enable host codegen, default is False, as we have our
@@ -934,6 +935,8 @@ def lower(
         own device codegen implementation in jit.
     '''
 
+    if rv_taskgraph not in ("off", "explain"):
+        raise ValueError("rv_taskgraph must be off or explain")
     mod = func_or_mod
     params = None
     if isinstance(func_or_mod, tir.PrimFunc):
@@ -962,9 +965,13 @@ def lower(
             raise ValueError("runtime_mode is only valid for a TPU target")
         validate_target_module_contract(mod, target)
 
+    if rv_taskgraph == "explain" and (not is_tpu or tpu_target.programming_model != "rv"):
+        raise ValueError("RV taskgraph explanation requires programming_model=rv")
+
     _is_host_call = get_host_call(is_device_c=is_cpu_device_backend(target))
     _is_device_call = get_device_call(is_device_c=is_cpu_device_backend(target))
 
+    rv_original_module = mod
     # Phase 1: Lower and legalize the IR
     mod = LowerAndLegalize(mod, target)
 
@@ -974,6 +981,7 @@ def lower(
         # Passes may introduce or rewrite extern calls. Validate the final TIR
         # contract before the TPU-specific address/effect analysis consumes it.
         validate_target_module_contract(mod, target)
+        rv_before_address = mod
         mod = AssignTPUAddresses(mod, target)
     host_mod = tir.transform.Filter(_is_host_call)(mod)
     device_mod = tir.transform.Filter(_is_device_call)(mod)
@@ -982,7 +990,14 @@ def lower(
         # TPU codegen needs the full module because host/device ownership is
         # represented by the generated TPU ABI rather than TVM's ordinary
         # device module split.
-        kernel_source = tvm._ffi.get_global_func("target.build.tilelang_tpu")(mod, target)
+        rv_analysis = None
+        if rv_taskgraph == "explain":
+            observed = tvm._ffi.get_global_func("target.build.tilelang_tpu_explain")(mod, target)
+            kernel_source = str(observed["source"])
+            from tilelang.engine.tpu_rv_effects import explain_safely
+            rv_analysis = explain_safely(rv_before_address, mod, observed["events"], rv_original_module)
+        else:
+            kernel_source = tvm._ffi.get_global_func("target.build.tilelang_tpu")(mod, target)
         return CompiledArtifact(
             host_mod,
             device_mod,
@@ -990,6 +1005,7 @@ def lower(
             kernel_source,
             tpu_target=tpu_target,
             tpu_runtime=tpu_runtime,
+            rv_analysis=rv_analysis,
         )
 
     # Preserve the normal TileLang backend dispatch.  TPU capability/config

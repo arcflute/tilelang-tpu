@@ -112,3 +112,5 @@ class CompiledArtifact:
         tvm.runtime.Module] = None  # Runtime module for execution, may be lazily initialized
     tpu_target: Optional["TPUTargetSpec"] = None
     tpu_runtime: Optional["TPURuntimeConfig"] = None
+
+    rv_analysis: Optional[dict] = None  # explain-only sidecar; never a scheduling plan

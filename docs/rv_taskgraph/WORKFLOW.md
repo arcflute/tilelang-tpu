@@ -1,0 +1,59 @@
+# Development workflow
+
+* `origin`: `https://github.com/arcflute/tilelang-tpu.git` (formal fork).
+* `upstream`: `https://github.com/TongmingLAIC/tilelang-tpu.git`.
+* `baseline/sg2260e-rv-77401cb6`: immutable fixed upstream RV starting commit.
+* `feature/rv-taskgraph-pipeline`: ordinary additive development commits.
+* Future upstream PR target: `feature/sg2260e-rv-support`. M1 creates no PR.
+
+Keep checkout, private evidence and build directories separate. Do not modify
+an unrelated dirty worktree or use its generated library without identity/ABI
+checks. Builds use one job; CPU tests use one worker and one numeric-library
+thread. No SDK cross compilation, runtime loading, model/device execution or
+profiler is needed for this milestone.
+
+For each batch: record baseline/source/library identities, implement the scoped
+change, run meaningful offline integration/negative tests, perform semantic and
+delivery reviews, then stage an explicit reviewed file list. Commit with the
+user's verified identity. Push normally and verify remote SHA. Never reset or
+force-push published project history. Private receipts retain errors and original
+logs; public commits contain source, tests and concise documentation only.
+
+## Compiler-only validation
+
+Build `tilelang_module` from this checkout against its pinned clean TVM
+submodule (`a8a54d2b1f43c23a47f2fc08779654918eae6464`). A matching CPU-only TVM
+prebuild may be reused after source/ABI/configuration verification. Do not reuse
+a differently patched TileLang library. CMake supports `TVM_SOURCE_DIR` and
+`TVM_PREBUILD_PATH`; build `--target tilelang_module --parallel 1`.
+
+```sh
+python3 -S -B testing/python/tpu/test_taskgraph_effects.py
+python -S -B testing/python/tpu/test_rv_taskgraph_integration.py \
+  --mode analyze --repo /path/to/checkout \
+  --compiler-lib /path/to/build/libtilelang_module.so \
+  --tvm-lib /path/to/prebuilt/libtvm.so \
+  --python-site /path/to/python/site-packages \
+  --work-dir /path/to/private/results
+```
+
+Use an isolated mount/IPC/network/PID namespace with a private `/dev` exposing
+no TPU devices and only the task output directory writable. The bootstrap also
+rejects SDK/device reads, subprocess/network activity and non-compiler `dlopen`,
+records loaded compiler identity and bypasses package convenience imports.
+`--mode` accepts only `analyze` before compiler import. Native ELF dependencies
+must be checked separately: Python audit hooks alone do not mediate native
+syscalls. Tests never execute generated C, including when selecting a runtime
+configuration name during lowering.
+
+The integration test uses real TIR, passes and codegen. It saves input/stage IR,
+C, structured graphs and source/library identity outside Git. Off/explain C is
+compared byte-for-byte, without normalization. No mock result counts as this
+integration check.
+
+## Monthly entry template
+
+Month / batch / baseline / implemented scope / actual offline validation /
+commit links / push verification / remaining limitations / next batch.
+Do not include SDK material, private source paths, raw device logs or historical
+performance samples in this public record.

@@ -218,6 +218,10 @@ void CodeGenTileLangTPU::EmitRVDescriptor(const std::string &tensor,
                                           int register_id, bool is_global,
                                           const std::string &dtype,
                                           bool hw_aligned) {
+  RecordRVEvent({{"kind", "descriptor"}, {"register", std::string(is_global ? "GR" : "TR") + std::to_string(register_id)},
+                 {"tensor", tensor}, {"access", "configure_and_use"},
+                 {"layout", hw_aligned ? "HW_ALIGN_LAYOUT" : "FREE_LAYOUT"},
+                 {"capture", "UNKNOWN"}});
   const bool is_float = dtype == "DT_FP32" || dtype == "DT_FP16" ||
                         dtype == "DT_BFP16" || dtype == "DT_FP8E5M2" ||
                         dtype == "DT_FP8E4M3";

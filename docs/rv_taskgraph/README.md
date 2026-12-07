@@ -1,0 +1,89 @@
+# RV task graph project: M0–M1
+
+This project targets the BM1690E / SG2260E RV programming model. M1 provides
+**analysis infrastructure only**. It does not pipeline, reorder instructions,
+remove synchronization, allocate versions or infer trusted costs/concurrency.
+Chip name equivalence does not equate SDK versions or runtime backends.
+
+The baseline is exactly `77401cb6f767c3d7dd3ca25510ff9b0cc67b8c1e` from
+[TongmingLAIC/tilelang-tpu](https://github.com/TongmingLAIC/tilelang-tpu/tree/77401cb6f767c3d7dd3ca25510ff9b0cc67b8c1e).
+The separate experimental conservative synchronization patch is **not** included.
+No historical hardware/model result is attributed to this checkout.
+
+## Explain interface
+
+```python
+artifact = lower(func, target="tpu -mcpu=bm1690e -tpu-programming-model=rv",
+                 runtime_only=True, rv_taskgraph="explain")
+print(artifact.rv_analysis["summary"])
+```
+
+`rv_taskgraph="off"` is the default and returns no sidecar. `explain` observes
+the same lowering and native address assignment and invokes codegen once.
+The returned C follows the original path; this API does not execute it.
+`runtime_only=True` here skips parameter conversion, not a device launch option.
+Use the compiler-only test bootstrap below for an environment without runtime
+imports. The ordinary package's convenience imports are not audited by M1.
+
+* `lower.py` snapshots input, before-address and after-address IR.
+* `codegen_tpu.cc` records the actual native allocation and semantic-call C
+  fragment; `codegen_rv.cc` records descriptor construction at emission.
+* `rt_mod_tpu.cc` returns source and events from the same codegen instance.
+  There is no global callback, second compilation or injected C annotation.
+* `tpu_rv_effects.py` joins structurally identical calls across address
+  assignment and checks static emission IDs/operation names. It extracts
+  configuration calls from the captured emission, not an opcode/register table.
+* `taskgraph.py` constructs logical, physical and configuration constraints.
+  It imports no backend/runtime. Verification checks identity, effects and the
+  complete required closure, including unchanged iteration distance vectors.
+
+Static origin IDs are assigned to canonical semantic calls **before address
+assignment**, after target legalization/optimization. Frontend input IR is
+retained separately; a missing source span stays unknown. No claim is made of
+stable IDs across arbitrary future optimizing transformations.
+
+## Graph meaning and limits
+
+Supported effects: FP16 GMEM-to-LMEM Copy, local Add and LMEM-to-GMEM Copy.
+Rectangular logical regions are distinct from native **per-lane** allocation
+envelopes. The latter retain alignment, padding inclusion, lanes, bank geometry
+and original allocation/version identity. Overlapping envelopes are conservative;
+they do not prove bank contention or flatten lanes into one address space.
+Global arguments may alias unless the actual IR supplies `tir.noalias`.
+Views with nonzero/unknown element offsets, explicit strides or inconsistent
+layouts for the same data variable use unknown regions rather than falsely
+comparable rectangles. Edges are conservative hazard closure, not exact reaching
+definitions; intervening writes may make some edges redundant.
+
+Graphs distinguish RAW/WAR/WAW, numerical order, logical alias relations,
+physical reuse and descriptor/configuration reuse. Sharing read-only data does
+not create a write hazard. A completion edge is marked satisfied only with an
+explicit scoped completion contract; observing a sync emission alone does not
+prove a blocking C-call or visibility contract. The compiler lifecycle's existing
+initialization, lane-mask configuration and final sync request are recorded.
+
+Finite static loops of at most eight iterations are expanded within a total
+128-instance analysis budget. Exact instance distance vectors are preserved,
+including distances greater than one. Dynamic/larger loops and unhandled effects
+are conservative, not evidence of independence. Analysis-budget exhaustion or
+identity mismatch returns `analysis_failed`, never an empty independence proof.
+The supported numerical operation order and rounding are not changed.
+
+SDK internal scratch/effects, descriptor capture, CSR ownership and completion
+visibility remain global unknown obligations. A resource name denotes an
+instruction class, not an independent hardware engine. All graphs are partial
+explanations, not legality certificates or scheduling permissions.
+
+## Reuse and next milestone
+
+The MIT `Access`/`Task`/`Edge` vocabulary, RAW/WAR/WAW closure and graph-validation
+principle are adapted from the earlier generic TileLang workload scheduler;
+copyright/license headers are retained. A small adapter was chosen because its
+phase planner assumes backend completion contracts and its allocation model is
+linear. That planner, cost model, poll/parallel mapping, buffer version planner
+and TPU-Kernel lowering are **not** migrated.
+
+M2 should first define RV completion/capability contracts, strengthen lexical
+allocation lifetime and loop reasoning, and independently verify proposed graph
+changes. Unknown effects must retain serial fallback. Candidate scheduling,
+early descriptor reuse, synchronization removal and trusted costs remain off.

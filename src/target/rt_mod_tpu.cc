@@ -25,12 +25,16 @@ namespace codegen {
 
 // Return source code for the complete chip/programming-model Target identity.
 // Host runtime and PPL SDK selection remain outside this codegen boundary.
-std::string BuildTileLangTPU(IRModule mod, Target target) {
+Map<String, ObjectRef> BuildTileLangTPUObserved(IRModule mod, Target target, bool explain) {
   bool output_ssa = false;
   tl::tpu::TargetSelection selection =
       tl::tpu::ResolveTarget(target, "TileLang TPU codegen");
   CodeGenTileLangTPU cg(selection.chip, selection.programming_model);
   cg.Init(output_ssa);
+  if (explain) {
+    ICHECK_EQ(selection.programming_model, "rv");
+    cg.EnableRVExplain();
+  }
 
   ICHECK_EQ(mod->functions.size(), 1U)
       << "TileLang TPU runtime codegen currently accepts exactly one PrimFunc "
@@ -51,8 +55,18 @@ std::string BuildTileLangTPU(IRModule mod, Target target) {
     cg.AddFunction(f);
   }
 
-  return cg.Finish();
+  String source = cg.Finish();
+  return {{"source", source}, {"events", cg.RVEvents()}};
 }
+
+std::string BuildTileLangTPU(IRModule mod, Target target) {
+  return Downcast<String>(BuildTileLangTPUObserved(mod, target, false).at("source"));
+}
+
+TVM_REGISTER_GLOBAL("target.build.tilelang_tpu_explain")
+    .set_body_typed([](IRModule mod, Target target) {
+      return BuildTileLangTPUObserved(mod, target, true);
+    });
 
 TVM_REGISTER_GLOBAL("target.build.tilelang_tpu")
     .set_body_typed(BuildTileLangTPU);
