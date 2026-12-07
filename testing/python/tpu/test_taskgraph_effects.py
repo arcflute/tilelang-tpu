@@ -16,7 +16,7 @@ def task(name,access=(),**kwargs):
     return T(name,name,'fixture',tuple(access),**kwargs)
 
 def native(address,lanes=64):
-    return {'address':address,'bytes_per_lane':64,'lanes':lanes,'layout':'per_lane'}
+    return {'address':address,'bytes_per_lane':64,'lanes':lanes,'layout':'per_lane','alignment':8,'capacity_per_lane':262144}
 
 class EffectsTests(unittest.TestCase):
     def edges(self,a,b,domain='logical'):
@@ -55,11 +55,11 @@ class EffectsTests(unittest.TestCase):
         self.assertEqual(result['program_legality'],'not_adjudicated')
         self.assertTrue(all(e['status']=='requires_order_or_completion' for e in result['edges']))
 
-    def test_original_scoped_completion_discharges_reuse(self):
+    def test_caller_completion_annotation_does_not_discharge_reuse(self):
         state=(A('state:TR8',3,'configuration'),)
         ts=[task('a',states=state),task('sync',completion={'proven':True,'scope':'all','evidence':'fixture explicit completion contract'}),task('b',states=state)]
         es=[e for e in g.diagnose(ts)['edges'] if e['domain']=='configuration']
-        self.assertTrue(es and all(e['status']=='satisfied_by_original_completion' for e in es))
+        self.assertTrue(es and all(e['status']=='requires_order_or_completion' for e in es))
 
     def test_sync_request_is_not_completion(self):
         ts=[task('a',[A('x',2)]),task('sync',completion={'proven':False,'scope':'all','evidence':'request only'}),task('b',[A('x',1)])]

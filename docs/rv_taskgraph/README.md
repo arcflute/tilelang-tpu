@@ -1,7 +1,8 @@
-# RV task graph project: M0–M1
+# RV task graph project: M0–M2
 
 This project targets the BM1690E / SG2260E RV programming model. M1 provides
-**analysis infrastructure only**. It does not pipeline, reorder instructions,
+**analysis infrastructure only**. M2 adds finite contract-relative plan checking
+([design and limits](M2_CONTRACTS_AND_PLANS.md)). It does not pipeline, reorder instructions,
 remove synchronization, allocate versions or infer trusted costs/concurrency.
 Chip name equivalence does not equate SDK versions or runtime backends.
 
@@ -36,6 +37,9 @@ imports. The ordinary package's convenience imports are not audited by M1.
 * `taskgraph.py` constructs logical, physical and configuration constraints.
   It imports no backend/runtime. Verification checks identity, effects and the
   complete required closure, including unchanged iteration distance vectors.
+  This is an explanation consistency check, not independent plan admission.
+* M2 adds `rv_contracts.py`, `rv_lifecycle.py` and `rv_plan_verify.py` for
+  scoped facts, finite event/ownership plans and independent cell/event checking.
 
 Static origin IDs are assigned to canonical semantic calls **before address
 assignment**, after target legalization/optimization. Frontend input IR is
@@ -57,9 +61,10 @@ definitions; intervening writes may make some edges redundant.
 
 Graphs distinguish RAW/WAR/WAW, numerical order, logical alias relations,
 physical reuse and descriptor/configuration reuse. Sharing read-only data does
-not create a write hazard. A completion edge is marked satisfied only with an
-explicit scoped completion contract; observing a sync emission alone does not
-prove a blocking C-call or visibility contract. The compiler lifecycle's existing
+not create a write hazard. Caller-provided completion annotations do not discharge graph constraints.
+M2 separately checks scoped release and visibility rights; observing a sync
+emission alone does not prove a blocking C-call or visibility contract. Waiting
+cannot erase unknown semantics or original numerical/data dependencies. The compiler lifecycle's existing
 initialization, lane-mask configuration and final sync request are recorded.
 
 Finite static loops of at most eight iterations are expanded within a total
@@ -83,7 +88,9 @@ phase planner assumes backend completion contracts and its allocation model is
 linear. That planner, cost model, poll/parallel mapping, buffer version planner
 and TPU-Kernel lowering are **not** migrated.
 
-M2 should first define RV completion/capability contracts, strengthen lexical
-allocation lifetime and loop reasoning, and independently verify proposed graph
-changes. Unknown effects must retain serial fallback. Candidate scheduling,
+M2 defines scoped capability/complete/reuse/visibility facts, lexical and
+asynchronous lifetime, and independent finite plan checking. Real completion
+contracts remain unadmitted; synthetic test assumptions cannot enable real RV
+execution. Original-order real plans are UNKNOWN, while deliberate known RAW
+violations are INVALID. Unknown effects must retain serial fallback. Candidate scheduling,
 early descriptor reuse, synchronization removal and trusted costs remain off.

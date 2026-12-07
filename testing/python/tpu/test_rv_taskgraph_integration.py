@@ -6,6 +6,8 @@ T,tvm,lower,WORK,IDENTITY=setup()
 import json
 import hashlib
 from tilelang.engine.tpu_rv_effects import explain_safely
+from tilelang.engine.rv_plan_verify import verify_plan
+from copy import deepcopy
 
 TARGET='tpu -mcpu=bm1690e -tpu-programming-model=rv'
 
@@ -58,8 +60,39 @@ for kind,n in [('copy',1),('add',1),('chain',2),('add',5)]:
         assert any(any(d[1]==4 for d in e['distance']) for e in g['edges']), 'cross-iteration distances lost'
     assert any(a['native'] and a['native']['lanes']==64 for t in g['tasks'] for a in t['accesses'])
     assert not any(e['status']=='satisfied_by_original_completion' for e in g['edges']), 'unknown SDK completion promoted'
+    verdict = g['plan_validation']
+    assert verdict['status'] == 'UNKNOWN', (case, verdict)
+    assert verdict['original_order_preserved'] and not verdict['hardware_execution_evidence']
+    assert g['lifecycle']['objects'] and any(o['lexical_scope'] not in (None, 'external', 'UNKNOWN')
+                                           for o in g['lifecycle']['objects'].values())
+    assert any(o['native'] and 'allocation_iterations' in o['native'] for o in g['lifecycle']['objects'].values())
+    for key in ('lifecycle', 'plan', 'capability_contract', 'plan_validation'):
+        (folder/(key+'.json')).write_text(json.dumps(g[key],indent=2)+'\n')
+    def check_plan(plan):
+        return verify_plan(g['lifecycle'], plan, g['capability_contract'], g['verification_context']).as_dict()
+    # A deliberate RAW violation must beat the real target's unknown contracts.
+    q = deepcopy(g['plan'])
+    first = next(e for e in q['dependencies'] if e['kind'] == 'RAW' and e['certainty'] == 'exact')
+    names = [e['task'] for e in q['events'] if e['kind'] == 'issue']
+    i,j = names.index(first['source']), names.index(first['destination'])
+    names[i],names[j] = names[j],names[i]
+    q['events'] = [e for n in names for e in q['events'] if e.get('task') == n] + [e for e in q['events'] if e['kind']=='wait']
+    bad = check_plan(q)
+    assert bad['status'] == 'INVALID' and any(e['rule']=='original_semantic_order_violated' for e in bad['violations'])
+    (folder/'rejected_raw_plan.json').write_text(json.dumps({'plan':q,'result':bad},indent=2)+'\n')
+    if kind != 'copy':
+        # The first two loads have independent logical storage, but share actual
+        # emitted configuration registers. No real capture proof: UNKNOWN.
+        q = deepcopy(g['plan']); names = [e['task'] for e in q['events'] if e['kind']=='issue']
+        names[0],names[1] = names[1],names[0]
+        q['events'] = [e for n in names for e in q['events'] if e.get('task')==n] + [e for e in q['events'] if e['kind']=='wait']
+        limited = check_plan(q)
+        assert limited['status']=='UNKNOWN', limited
+        assert any(e['rule']=='configuration_overwritten_in_flight' for e in limited['obligations'])
+        (folder/'independent_load_reorder_unknown.json').write_text(json.dumps({'plan':q,'result':limited},indent=2)+'\n')
     results.append({'case':case,'tasks':len(g['tasks']),'edges':len(g['edges']),
-                    'off_explain_C_identical':True,'source_sha256':hashlib.sha256(on.kernel_source.encode()).hexdigest()})
+                    'off_explain_C_identical':True,'original_plan_status':verdict['status'],
+                    'obligations':len(verdict['obligations']),'RAW_counterexample':'INVALID','source_sha256':hashlib.sha256(on.kernel_source.encode()).hexdigest()})
 # A real, code-generatable operation outside the M1 whitelist stays unknown.
 f=make('mul',1)
 unknown=lower(f,target=TARGET,runtime_only=True,runtime_mode='cmodel',rv_taskgraph='explain')

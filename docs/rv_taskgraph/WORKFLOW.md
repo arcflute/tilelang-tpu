@@ -4,7 +4,7 @@
 * `upstream`: `https://github.com/TongmingLAIC/tilelang-tpu.git`.
 * `baseline/sg2260e-rv-77401cb6`: immutable fixed upstream RV starting commit.
 * `feature/rv-taskgraph-pipeline`: ordinary additive development commits.
-* Future upstream PR target: `feature/sg2260e-rv-support`. M1 creates no PR.
+* Future upstream PR target: `feature/sg2260e-rv-support`. M0–M2 create no PR.
 
 Keep checkout, private evidence and build directories separate. Do not modify
 an unrelated dirty worktree or use its generated library without identity/ABI
@@ -29,6 +29,7 @@ a differently patched TileLang library. CMake supports `TVM_SOURCE_DIR` and
 
 ```sh
 python3 -S -B testing/python/tpu/test_taskgraph_effects.py
+python3 -S -B testing/python/tpu/test_rv_plan_verify.py
 python -S -B testing/python/tpu/test_rv_taskgraph_integration.py \
   --mode analyze --repo /path/to/checkout \
   --compiler-lib /path/to/build/libtilelang_module.so \
@@ -57,3 +58,13 @@ Month / batch / baseline / implemented scope / actual offline validation /
 commit links / push verification / remaining limitations / next batch.
 Do not include SDK material, private source paths, raw device logs or historical
 performance samples in this public record.
+
+The M2 adapter fixture runner `test_rv_plan_adapter.py` accepts the same guarded
+CLI arguments as the integration test. It checks real TIR scope/control handling
+but is counted separately from full codegen cases. M2 changes Python analysis
+only; an unchanged, identity-matched M1 CPU compiler library can be reused.
+No historical model/device evidence follows from that reuse.
+
+Do not substitute synthetic contracts into real contexts. Record all four
+validation input fingerprints and revalidate after any input/plan/contract/context
+change. Keep independent validation separate from future proposal production.

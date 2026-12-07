@@ -1,0 +1,128 @@
+# Copyright (c) Tile-AI Corporation.
+# Licensed under the MIT License.
+"""Small compiler-only capability vocabulary. No runtime or SDK imports.
+
+There is deliberately no admitted real completion contract in this milestone.
+Evidence labels are not credentials: user-supplied strings/booleans cannot
+establish a hardware guarantee. Synthetic facts require a synthetic context.
+"""
+from copy import deepcopy
+import hashlib
+import json
+
+STATUSES = ("EVIDENCE_SUPPORTED", "LIMITED_OBSERVATION", "SYNTHETIC", "UNKNOWN")
+SCOPE_KEYS = ("target", "programming_model", "sdk_id", "code_id", "runtime_mode")
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                     allow_nan=False).encode()).hexdigest()
+
+
+def fact(value=None, status="UNKNOWN", evidence=()):
+    return {"value": value, "status": status, "evidence": list(evidence)}
+
+
+def unknown_contract(scope, operations=()):
+    return {
+        "schema": 1, "id": "rv-unadmitted-completion-v1", "kind": "real",
+        "scope": deepcopy(scope),
+        "instruction_classes": {op: fact() for op in operations},
+        "operation_effects": {op: fact("compiler-visible effects only", "LIMITED_OBSERVATION",
+                                        ["current IR and emitted C sidecar"]) for op in operations},
+        "facts": {name: fact() for name in ("effects_complete", "asynchronous", "issue_order",
+                    "configuration_capture_at_issue", "physical_resource_mapping", "backend_mapping")},
+        "waits": {"all": {"coverage": "explicit_prior_tasks", "classes": ["tensor_dma", "tensor_arithmetic"],
+                           "facts": {name: fact() for name in ("execution_complete", "source_reusable",
+                                      "target_reusable", "target_visible_to", "configuration_reusable")}}},
+    }
+
+
+def synthetic_contract(scope, operations=("copy", "add")):
+    """Explicit offline fixture. Rejectable even if copied onto a real target."""
+    c = unknown_contract(scope, operations)
+    c.update(id="synthetic-async-test-v1", kind="synthetic")
+    c["instruction_classes"] = {op: fact("tensor_dma" if op == "copy" else "tensor_arithmetic" if op == "add" else None,
+                                             "SYNTHETIC", ["test assumption"]) for op in operations}
+    c["operation_effects"] = {op: fact(True, "SYNTHETIC", ["test assumption"]) for op in operations}
+    c["facts"] = {name: fact(value, "SYNTHETIC", ["test assumption"]) for name, value in {
+        "effects_complete": True, "asynchronous": True, "issue_order": "submission_only",
+        "configuration_capture_at_issue": False, "physical_resource_mapping": None,
+        "backend_mapping": False}.items()}
+    c["waits"]["all"]["facts"] = {name: fact(value, "SYNTHETIC", ["test assumption"]) for name, value in {
+        "execution_complete": True, "source_reusable": True, "target_reusable": True,
+        "target_visible_to": ["device", "host"], "configuration_reusable": True}.items()}
+    return c
+
+
+def check_contract(contract, context):
+    """Validate labels/values/scope before interpreting any asserted facts."""
+    invalid, unknown = [], []
+    if not isinstance(contract, dict) or not isinstance(context, dict):
+        return ["invalid_contract_schema"], []
+    if contract.get("schema") != 1 or contract.get("kind") not in ("real", "synthetic"):
+        invalid.append("invalid_contract_schema")
+    scope = contract.get("scope", {})
+    if not isinstance(scope, dict) or not isinstance(context.get("scope"), dict):
+        return ["invalid_scope_schema"], []
+    if set(scope) != set(SCOPE_KEYS) or set(context["scope"]) != set(SCOPE_KEYS):
+        invalid.append("incomplete_scope_schema")
+    elif scope != context["scope"]:
+        invalid.append("target_sdk_code_or_mode_mismatch")
+    if any(v is not None and not isinstance(v, str) for v in scope.values()):
+        invalid.append("invalid_scope_value")
+    synthetic_context = (context.get("domain") == "synthetic_test" and
+                         str(scope.get("target", "")).startswith("synthetic:") and
+                         scope.get("runtime_mode") == "synthetic")
+    if contract.get("kind") == "synthetic" and not synthetic_context:
+        invalid.append("synthetic_contract_on_real_target")
+    if contract.get("kind") == "real" and context.get("domain") != "real":
+        invalid.append("contract_domain_mismatch")
+    for key in SCOPE_KEYS:
+        if scope.get(key) in (None, "", "UNKNOWN"):
+            unknown.append("unbound_scope:" + key)
+    for field in ("facts", "operation_effects", "instruction_classes", "waits"):
+        if not isinstance(contract.get(field), dict):
+            return invalid + ["invalid_contract_" + field], unknown
+    all_facts = (list(contract["facts"].items()) + [("operation_effect", f) for f in contract["operation_effects"].values()]
+                 + [("instruction_class", f) for f in contract["instruction_classes"].values()])
+    for wait in contract["waits"].values():
+        if not isinstance(wait, dict) or not isinstance(wait.get("facts"), dict):
+            return invalid + ["invalid_wait_schema"], unknown
+        if wait.get("coverage") != "explicit_prior_tasks":
+            invalid.append("unsupported_wait_coverage")
+        if not isinstance(wait.get("classes"), list) or not all(isinstance(x, str) for x in wait["classes"]):
+            invalid.append("invalid_wait_classes")
+        all_facts.extend(wait["facts"].items())
+    booleans = {"effects_complete", "asynchronous", "configuration_capture_at_issue", "backend_mapping",
+                "execution_complete", "source_reusable", "target_reusable", "configuration_reusable"}
+    for name, f in all_facts:
+        if (not isinstance(f, dict) or f.get("status") not in STATUSES or not isinstance(f.get("evidence"), list)
+                or not all(isinstance(x, str) and x for x in f["evidence"])):
+            invalid.append("invalid_fact")
+            continue
+        if f["status"] == "SYNTHETIC" and contract.get("kind") != "synthetic":
+            invalid.append("synthetic_fact_on_real_target")
+        v = f.get("value")
+        if name == "instruction_class" and v is not None and not isinstance(v, str):
+            invalid.append("invalid_instruction_class")
+        if name in booleans and v is not None and type(v) is not bool:
+            invalid.append("invalid_fact_value:" + name)
+        if name == "target_visible_to" and v is not None and (not isinstance(v, list) or
+                not all(x in ("device", "host") for x in v)):
+            invalid.append("invalid_fact_value:target_visible_to")
+        if name == "issue_order" and v not in (None, "submission_only"):
+            unknown.append("unsupported_issue_order_contract")
+    return sorted(set(invalid)), sorted(set(unknown))
+
+
+def known(f, contract):
+    """Only synthetic assumptions are currently admitted for full semantics.
+
+    Real source observations are retained, but there is no reviewed, version-
+    matched semantic evidence registry here. Adding one requires another review.
+    """
+    if (isinstance(f, dict) and contract.get("kind") == "synthetic" and
+            f.get("status") == "SYNTHETIC" and f.get("evidence")):
+        return f.get("value")
+    return None

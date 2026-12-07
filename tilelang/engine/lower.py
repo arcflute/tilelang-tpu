@@ -995,7 +995,11 @@ def lower(
             observed = tvm._ffi.get_global_func("target.build.tilelang_tpu_explain")(mod, target)
             kernel_source = str(observed["source"])
             from tilelang.engine.tpu_rv_effects import explain_safely
-            rv_analysis = explain_safely(rv_before_address, mod, observed["events"], rv_original_module)
+            import hashlib
+            rv_analysis = explain_safely(rv_before_address, mod, observed["events"], rv_original_module,
+                                        {"target": str(target), "programming_model": "rv", "sdk_id": None,
+                                         "code_id": "generated-C-sha256:" + hashlib.sha256(kernel_source.encode()).hexdigest(),
+                                         "runtime_mode": tpu_runtime.runtime_mode})
         else:
             kernel_source = tvm._ffi.get_global_func("target.build.tilelang_tpu")(mod, target)
         return CompiledArtifact(

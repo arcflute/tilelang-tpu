@@ -5,6 +5,9 @@ import re
 from collections import Counter
 from tvm import tir, arith, ir
 from .taskgraph import Access, Task, diagnose, verify_graph
+from .rv_contracts import digest, fact, unknown_contract
+from .rv_lifecycle import program_from_tasks, original_plan
+from .rv_plan_verify import verify_plan
 
 
 def _name(call):
@@ -19,7 +22,53 @@ def _calls(func):
     return result
 
 
-def explain(before, after, events, original=None):
+def _allocation_scopes(module, stage):
+    """Record lexical allocation scopes at a named IR stage, without flattening
+    them into asynchronous lifetimes. Keep Vars privately for identity joins.
+    """
+    result, variables = [], []
+    if module is None:
+        return result, variables
+    for _, func in module.functions.items():
+        fname = str(func.attrs.get("global_symbol", "anonymous"))
+        def add(var, dtype, shape, node, loops):
+            key = f"{fname}/{stage}/allocation{len(result)}"
+            result.append({"id": key, "buffer": var.name, "dtype": str(dtype),
+                           "shape": [str(x) for x in shape], "enclosing_loops": list(loops),
+                           "stage": stage, "scope_kind": type(node).__name__,
+                           "release_semantics": "lexical scope only; no asynchronous completion claim"})
+            variables.append((var, key))
+        def visit(node, loops):
+            if isinstance(node, tir.For):
+                visit(node.body, loops + ({"var": node.loop_var.name, "min": str(node.min),
+                      "extent": str(node.extent), "kind": str(node.kind)},))
+            elif isinstance(node, tir.Allocate):
+                add(node.buffer_var, node.dtype, node.extents, node, loops)
+                visit(node.body, loops)
+            elif isinstance(node, tir.BlockRealize):
+                visit(node.block, loops)
+            elif isinstance(node, tir.Block):
+                for b in node.alloc_buffers:
+                    add(b.data, b.dtype, b.shape, node, loops)
+                if node.init is not None:
+                    visit(node.init, loops)
+                visit(node.body, loops)
+            elif isinstance(node, tir.SeqStmt):
+                for child in node.seq:
+                    visit(child, loops)
+            elif isinstance(node, tir.IfThenElse):
+                visit(node.then_case, loops)
+                if node.else_case is not None:
+                    visit(node.else_case, loops)
+            elif hasattr(node, "body"):
+                # Enumeration only. The semantic walker separately rejects
+                # unknown wrappers rather than inferring their execution.
+                visit(node.body, loops)
+        visit(func.body, ())
+    return result, variables
+
+
+def explain(before, after, events, original=None, context=None):
     """Join semantic calls, native allocation and observed C++ emission once.
 
     Static loops are expanded only within a small analysis budget. Unknown
@@ -31,6 +80,9 @@ def explain(before, after, events, original=None):
     allocs = {e["buffer"]: e for e in records if e["kind"] == "allocation"}
     allocation_counts = Counter(e["buffer"] for e in records if e["kind"] == "allocation")
     tasks, notes = [], []
+    input_scopes, input_variables = _allocation_scopes(original, "input")
+    before_scopes, _ = _allocation_scopes(before, "before_address")
+    after_scopes, _ = _allocation_scopes(after, "after_address")
     for gv, func in after.functions.items():
         fname = str(func.attrs["global_symbol"])
         old = before[gv]
@@ -57,6 +109,12 @@ def explain(before, after, events, original=None):
                              tuple(str(x) for x in b.strides), str(b.elem_offset))
                 layouts.setdefault(b.data, set()).add(signature)
         tir.stmt_functor.post_order_visit(func.body, register_layout)
+        active_allocations = {}
+        lexical_scopes = {}
+        def register_scope(node):
+            if isinstance(node, (tir.Allocate, tir.Block)):
+                lexical_scopes[node] = f"{fname}/scope{len(lexical_scopes)}"
+        tir.stmt_functor.post_order_visit(func.body, register_scope)
         noalias = bool(func.attrs.get("tir.noalias", False))
         analyzer = arith.Analyzer()
         def integer(expr, bindings):
@@ -83,20 +141,27 @@ def explain(before, after, events, original=None):
                     integer(b.elem_offset, bindings) != 0 or len(layouts.get(b.data, ())) != 1):
                 bounds = None
             native = None
+            scope_info = active_allocations.get(b.data)
+            storage = scope_info["instance"] if scope_info else buffers[b.data]
             key = b.data.name
             if local and key in allocs and allocation_counts[key] == 1:
                 a = allocs[key]
                 native = {k: int(a[k]) for k in ("address", "bytes_per_lane", "lanes", "alignment", "bank_bytes", "bank_count")}
-                native.update(layout=a["layout"], allocation=buffers[b.data],
+                native.update(layout=a["layout"], allocation=storage,
+                              lexical_scope=scope_info["scope"] if scope_info else "UNKNOWN",
+                              allocation_iterations=list(scope_info["iterations"]) if scope_info else [],
                               envelope="all_lanes_conservative", version="original_unversioned",
                               logical_shape=[str(x) for x in b.shape], dtype=str(b.dtype),
                               padding="included_in_native_per_lane_envelope",
-                              lifetime="original_IR_allocation_scope; no early reuse proof",
+                              lifetime="lowered_IR_allocation_scope; no early reuse proof",
                               source="observed native allocator attribute + codegen native size helper")
+                candidates = [scope for var, scope in input_variables if var.same_as(b.data)]
+                native["input_lexical_scope"] = candidates[0] if len(candidates) == 1 else None
+                native["input_scope_link_basis"] = "same_TIR_Var_identity" if len(candidates) == 1 else "UNKNOWN: no unique Var identity across lowering"
                 native["banks_touched_per_lane_envelope"] = list(range(native["address"] // native["bank_bytes"],
                     (native["address"] + native["bytes_per_lane"] - 1) // native["bank_bytes"] + 1))
             space = "LMEM" if local else "GMEM" if b.scope() == "global" else "UNKNOWN"
-            return Access(buffers[b.data], int(expr.args[1].value), space,
+            return Access(storage, int(expr.args[1].value), space,
                           tuple(bounds) if bounds is not None else None, not local and not noalias, native)
         def walk(stmt, bindings, iterations, uncertainty):
             if len(tasks) >= 128:
@@ -108,7 +173,10 @@ def explain(before, after, events, original=None):
                 # Stable loop identity depends on the IR node, not expansion order.
                 loop = loop_ids[stmt.loop_var]
                 lo, size = integer(stmt.min, bindings), integer(stmt.extent, bindings)
-                if lo is None or size is None or not 0 <= size <= 8:
+                if stmt.kind not in (tir.ForKind.SERIAL, tir.ForKind.UNROLLED) or stmt.thread_binding is not None or stmt.annotations:
+                    notes.append("unsupported loop kind/binding/annotations: " + loop)
+                    walk(stmt.body, bindings, iterations, uncertainty + ("unsupported_loop_semantics",))
+                elif lo is None or size is None or not 0 <= size <= 8:
                     notes.append("unexpanded loop: " + loop)
                     walk(stmt.body, bindings, iterations, uncertainty + ("unknown_or_large_loop_relation",))
                 else:
@@ -168,19 +236,75 @@ def explain(before, after, events, original=None):
                                    "after_address_ir": str(call), "span": str(call.span),
                                    "emitted_c": c, "descriptors": descriptors,
                                    "sdk_internal_effects": "UNKNOWN", "configuration_capture": "UNKNOWN",
+                                   "execution_condition": "UNKNOWN" if uncertainty else "finite_unconditional",
                                    "implicit_scratch": "none_emitted_for_supported_Copy_Add; SDK internals UNKNOWN"}, resource))
-            elif isinstance(stmt, tir.BlockRealize):
-                walk(stmt.block, bindings, iterations, uncertainty)
-            elif isinstance(stmt, tir.Block):
-                if stmt.init is not None:
-                    walk(stmt.init, bindings, iterations, uncertainty)
+            elif isinstance(stmt, tir.Allocate):
+                condition = integer(stmt.condition, bindings)
+                if condition == 0:
+                    return
+                extra = () if condition == 1 else ("allocation_condition_unknown",)
+                if stmt.annotations:
+                    extra += ("allocation_annotations_unknown",)
+                prior = active_allocations.get(stmt.buffer_var)
+                base = buffers[stmt.buffer_var]
+                scope_id = lexical_scopes[stmt]
+                suffix = ",".join(f"{k}={v}" for k, v in iterations)
+                active_allocations[stmt.buffer_var] = {
+                    "scope": scope_id, "iterations": iterations,
+                    "instance": base + "@" + scope_id + ("[" + suffix + "]" if suffix else "")}
+                walk(stmt.body, bindings, iterations, uncertainty + extra)
+                if prior is None:
+                    active_allocations.pop(stmt.buffer_var)
+                else:
+                    active_allocations[stmt.buffer_var] = prior
+            elif isinstance(stmt, tir.DeclBuffer):
                 walk(stmt.body, bindings, iterations, uncertainty)
-            elif hasattr(stmt, "body"):
+            elif isinstance(stmt, tir.LetStmt):
                 env = dict(bindings)
-                if isinstance(stmt, tir.LetStmt):
-                    env[stmt.var] = tir.stmt_functor.substitute(stmt.value, bindings)
-                extra = ("unsupported_control_or_effect",) if isinstance(stmt, tir.While) else ()
+                env[stmt.var] = tir.stmt_functor.substitute(stmt.value, bindings)
+                calls_in_value = []
+                tir.stmt_functor.post_order_visit(stmt.value, lambda n: calls_in_value.append(n) if isinstance(n, tir.Call) else None)
+                extra = ("let_value_effects_unknown",) if calls_in_value else ()
                 walk(stmt.body, env, iterations, uncertainty + extra)
+            elif isinstance(stmt, tir.BlockRealize):
+                condition = integer(stmt.predicate, bindings)
+                if condition == 0:
+                    return
+                extra = () if condition == 1 else ("block_predicate_unknown",)
+                env = dict(bindings)
+                if len(stmt.iter_values) != len(stmt.block.iter_vars):
+                    extra += ("block_binding_mismatch",)
+                else:
+                    for iv, value in zip(stmt.block.iter_vars, stmt.iter_values):
+                        if iv.iter_type != tir.IterVar.DataPar:
+                            extra += ("unsupported_block_iterator",)
+                        bound = integer(value, bindings)
+                        lo = integer(iv.dom.min, bindings) if iv.dom is not None else None
+                        size = integer(iv.dom.extent, bindings) if iv.dom is not None else None
+                        if bound is None or lo is None or size is None or not lo <= bound < lo + size:
+                            extra += ("block_binding_domain_unknown_or_invalid",)
+                        env[iv.var] = tir.stmt_functor.substitute(value, bindings)
+                walk(stmt.block, env, iterations, uncertainty + extra)
+            elif isinstance(stmt, tir.Block):
+                extra = ()
+                if stmt.init is not None or stmt.match_buffers or stmt.annotations:
+                    extra += ("unsupported_block_effects",)
+                prior = dict(active_allocations)
+                for b in stmt.alloc_buffers:
+                    if b.data not in buffers:
+                        buffers[b.data] = f"{fname}/buffer{len(buffers)}:{b.data.name}"
+                    scope_id = lexical_scopes[stmt]
+                    suffix = ",".join(f"{k}={v}" for k, v in iterations)
+                    active_allocations[b.data] = {"scope": scope_id, "iterations": iterations,
+                        "instance": buffers[b.data] + "@" + scope_id + ("[" + suffix + "]" if suffix else "")}
+                if stmt.init is not None:
+                    walk(stmt.init, bindings, iterations, uncertainty + extra)
+                walk(stmt.body, bindings, iterations, uncertainty + extra)
+                active_allocations.clear(); active_allocations.update(prior)
+            elif hasattr(stmt, "body"):
+                note = "unsupported statement wrapper: " + type(stmt).__name__
+                notes.append(note)
+                walk(stmt.body, bindings, iterations, uncertainty + (note,))
             else:
                 # Unknown statements are barriers to inference, not absent work.
                 note = "unhandled statement: " + type(stmt).__name__
@@ -213,12 +337,28 @@ def explain(before, after, events, original=None):
                          f"\nSatisfied by an original scoped completion contract: {satisfied}. "
                          "Other constraints restrict reordering; they do not diagnose the existing program as incorrect."
                          "\nSDK internal effects/capture/visibility remain unknown; no concurrency or performance conclusion.")
+    scope = dict(context or {"target": None, "programming_model": "rv", "sdk_id": None,
+                             "code_id": digest(records), "runtime_mode": None})
+    contract = unknown_contract(scope, sorted({t.operation for t in tasks}))
+    for t in tasks:
+        contract["instruction_classes"][t.operation] = fact(t.resource, "LIMITED_OBSERVATION",
+                                                             ["actual semantic call and emitted RV C fragment"])
+    program = program_from_tasks(tasks, scope, obligations=graph["global_obligations"] + notes,
+                                 final_wait=any(e["kind"] == "lifecycle" and e.get("position") == "after_function"
+                                                and e.get("operation") == "rvt_sync_i" for e in records))
+    plan = original_plan(program)
+    verification_context = {"domain": "real", "scope": scope}
+    result = verify_plan(program, plan, contract, verification_context)
+    graph.update(lexical_allocation_stages={"input": input_scopes, "before_address": before_scopes, "after_address": after_scopes},
+                 lifecycle=program, plan=plan, capability_contract=contract,
+                 verification_context=verification_context, plan_validation=result.as_dict())
+    graph["summary"] += "\nFinite original-plan check: " + result.as_dict()["status"] + "; no plan applied."
     return graph
 
 
-def explain_safely(before, after, events, original=None):
+def explain_safely(before, after, events, original=None, context=None):
     try:
-        return explain(before, after, events, original)
+        return explain(before, after, events, original, context)
     except Exception as exc:
         return {"schema_version": 1, "mode": "explain", "status": "analysis_failed",
                 "reordering_enabled": False, "program_legality": "not_adjudicated",
