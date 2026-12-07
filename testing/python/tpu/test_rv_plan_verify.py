@@ -17,6 +17,7 @@ sys.modules[pkg.__name__] = pkg
 G = importlib.import_module(pkg.__name__ + '.taskgraph')
 C = importlib.import_module(pkg.__name__ + '.rv_contracts')
 L = importlib.import_module(pkg.__name__ + '.rv_lifecycle')
+R = importlib.import_module(pkg.__name__ + '.rv_resources')
 V = importlib.import_module(pkg.__name__ + '.rv_plan_verify')
 A, T = G.Access, G.Task
 SCOPE = {'target': 'synthetic:rv-event-tests', 'programming_model': 'rv', 'sdk_id': 'fixture-v1',
@@ -46,7 +47,10 @@ def prepare(tasks, waits=True):
     p = L.program_from_tasks(tasks, SCOPE)
     q = L.original_plan(p, wait_each=waits)
     c = C.synthetic_contract(SCOPE)
-    return p, q, c, deepcopy(CTX)
+    ctx=deepcopy(CTX)
+    cap,_=R.original_capacity(p)
+    ctx['resources']=R.resource_context(p,capacity=cap or 262144,budget=cap or 262144,reserved=[],synthetic=True)
+    return p, q, c, ctx
 
 
 def run(args):
@@ -246,7 +250,7 @@ class PlanTests(unittest.TestCase):
             self.assertStatus(args, 'INVALID', 'target_sdk_code_or_mode_mismatch')
         args = prepare([task('a')]); args[3]['domain'] = 'real'
         self.assertStatus(args, 'INVALID', 'synthetic_contract_on_real_target')
-        args = list(prepare([task('a')])); args[2] = C.unknown_contract(SCOPE); args[3]['domain'] = 'real'
+        args = list(prepare([task('a')])); args[2] = C.unknown_contract(SCOPE); args[3]['domain'] = 'real'; args[3].pop('resources')
         self.assertStatus(args, 'UNKNOWN')
 
     def test_invalid_dominates_unknown(self):
@@ -362,7 +366,7 @@ class PlanTests(unittest.TestCase):
 
     def test_incomparable_bank_geometry_is_not_disjoint(self):
         x=access('x',2,0)
-        y=replace(access('y',2,128),native=native(128,bank_bytes=8192))
+        y=replace(access('y',2,128),native=native(128,bank_bytes=8192,bank_count=32))
         self.assertEqual(G.physical_relation(x,y),'unknown_native_layout')
         self.assertStatus(prepare([task('x',[x]),task('y',[y])]),'UNKNOWN','physical_value_preservation')
 

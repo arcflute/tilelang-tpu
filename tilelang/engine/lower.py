@@ -927,6 +927,8 @@ def lower(
     enable_device_compile=False,
     runtime_mode: Optional[str] = None,
     rv_taskgraph: str = "off",
+    rv_plan_preview: str = "off",
+    rv_plan_preview_limits: Optional[dict] = None,
 ) -> CompiledArtifact:
     '''
         enable_host_codegen: whether to enable host codegen, default is False, as we have our
@@ -935,6 +937,10 @@ def lower(
         own device codegen implementation in jit.
     '''
 
+    if rv_plan_preview not in ("off", "bounded"):
+        raise ValueError("rv_plan_preview must be off or bounded (compiler-only)")
+    if rv_plan_preview != "off" and rv_taskgraph != "explain":
+        raise ValueError("bounded plan preview requires rv_taskgraph=explain")
     if rv_taskgraph not in ("off", "explain"):
         raise ValueError("rv_taskgraph must be off or explain")
     mod = func_or_mod
@@ -1000,6 +1006,11 @@ def lower(
                                         {"target": str(target), "programming_model": "rv", "sdk_id": None,
                                          "code_id": "generated-C-sha256:" + hashlib.sha256(kernel_source.encode()).hexdigest(),
                                          "runtime_mode": tpu_runtime.runtime_mode})
+            if rv_plan_preview == "bounded" and rv_analysis.get("status") == "partial_explanation":
+                from tilelang.engine.rv_plan_proposals import preview_safely
+                rv_analysis["plan_preview"] = preview_safely(
+                    rv_analysis["lifecycle"], rv_analysis["capability_contract"],
+                    rv_analysis["verification_context"], limits=rv_plan_preview_limits)
         else:
             kernel_source = tvm._ffi.get_global_func("target.build.tilelang_tpu")(mod, target)
         return CompiledArtifact(

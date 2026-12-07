@@ -8,6 +8,7 @@ from .taskgraph import Access, Task, diagnose, verify_graph
 from .rv_contracts import digest, fact, unknown_contract
 from .rv_lifecycle import program_from_tasks, original_plan
 from .rv_plan_verify import verify_plan
+from .rv_resources import resource_context
 
 
 def _name(call):
@@ -347,7 +348,7 @@ def explain(before, after, events, original=None, context=None):
                                  final_wait=any(e["kind"] == "lifecycle" and e.get("position") == "after_function"
                                                 and e.get("operation") == "rvt_sync_i" for e in records))
     plan = original_plan(program)
-    verification_context = {"domain": "real", "scope": scope}
+    verification_context = {"domain": "real", "scope": scope, "resources": resource_context(program)}
     result = verify_plan(program, plan, contract, verification_context)
     graph.update(lexical_allocation_stages={"input": input_scopes, "before_address": before_scopes, "after_address": after_scopes},
                  lifecycle=program, plan=plan, capability_contract=contract,

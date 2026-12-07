@@ -1,4 +1,4 @@
-# RV task graph project: M0–M2
+# RV task graph project: M0–M3
 
 This project targets the BM1690E / SG2260E RV programming model. M1 provides
 **analysis infrastructure only**. M2 adds finite contract-relative plan checking
@@ -94,3 +94,13 @@ contracts remain unadmitted; synthetic test assumptions cannot enable real RV
 execution. Original-order real plans are UNKNOWN, while deliberate known RAW
 violations are INVALID. Unknown effects must retain serial fallback. Candidate scheduling,
 early descriptor reuse, synchronization removal and trusted costs remain off.
+
+## M3 bounded preview
+
+[M3 design](M3_PROPOSALS.md) records the M2 capacity correction, independent
+local-version renaming checks and two bounded structural proposal policies.
+`rv_plan_preview="bounded"` is opt-in and compiler-only; default `"off"` preserves
+codegen. It does not apply plans or change synchronization. Real contract/resource
+gaps remain UNKNOWN; explicit synthetic projections are separate test models.
+Original dependency evidence remains intact even when a local storage WAR/WAW
+receives an independent version/lifetime proof.

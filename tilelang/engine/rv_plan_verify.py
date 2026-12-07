@@ -14,6 +14,7 @@ from itertools import product
 import json
 from .rv_contracts import check_contract, digest, known
 from .taskgraph import Access, native_metadata, physical_relation, region_relation
+from .rv_resources import bounds, union_bytes
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,10 @@ class _Checker:
         self.required = set()
         self.total_cells = 0
         self.config_definitions = {}
+        self.renaming = []
+        self.resources = {}
+        self.metrics = {"peak_live_bytes_per_lane": 0, "peak_in_flight_tasks": 0, "wait_events": 0, "live_bytes_complete": True}
+        self.value_flow = []
 
     def report(self, level, rule, tasks=(), storage=None, condition=None, detail=None):
         row = {"rule": rule, "tasks": list(tasks), "storage_or_state": storage,
@@ -200,6 +205,11 @@ class _Checker:
                 self.report("UNKNOWN", "instruction_class_contract_missing", [t["name"]])
             if known(self.c.get("operation_effects", {}).get(t["operation"]), self.c) is not True:
                 self.report("UNKNOWN", "operation_contract_missing", [t["name"]], detail=t["operation"])
+        self.resources, bad, gaps = bounds(p, self.ctx)
+        for rule in bad:
+            self.report("INVALID", rule)
+        for rule in gaps:
+            self.report("UNKNOWN", rule)
         seen_versions = set()
         native_identities = {}
         for aid, alloc in q["allocations"].items():
@@ -234,11 +244,32 @@ class _Checker:
                 if base and new and not bad:
                     # Address/version can change in a hypothetical plan. Geometry
                     # cannot be silently changed; the native allocator remains authoritative.
-                    for key in ("bytes_per_lane", "lanes", "layout", "alignment", "bank_bytes", "bank_count", "padding"):
+                    for key in ("bytes_per_lane", "lanes", "layout", "alignment", "bank_bytes", "bank_count", "capacity_per_lane", "padding"):
                         if base.get(key) != new.get(key):
                             self.report("INVALID", "native_geometry_changed", storage=aid, detail=key)
+                if new and not native_metadata(new)[0]:
+                    address, size = new.get("address"), new.get("bytes_per_lane")
+                    if address is not None and size is not None:
+                        cap = self.resources['capacity']
+                        if cap is not None and address + size > cap:
+                            self.report("INVALID", "address_exceeds_trusted_capacity", storage=aid)
+                        for lo, hi in self.resources['reserved'] or ():
+                            if address < hi and lo < address + size:
+                                self.report("INVALID", "allocation_hits_reserved_area", storage=aid)
             elif alloc.get("native") is not None:
                 self.report("UNKNOWN", "unsupported_nonlocal_native_mapping", storage=aid)
+        family_addresses = defaultdict(set)
+        for aid, allocation in q['allocations'].items():
+            obj=p['objects'][allocation['object']]
+            if obj['space']=='LMEM' and allocation.get('native'):
+                family=(obj.get('native') or {}).get('input_lexical_scope') or allocation['object']
+                address=allocation['native'].get('address')
+                if type(address) is int:family_addresses[family].add(address)
+        if any(len(xs)>2 for xs in family_addresses.values()):
+            self.report('INVALID','input_allocation_family_slot_limit_exceeded')
+        versions = Counter(obj for obj, _ in seen_versions if p["objects"][obj]["space"] == "LMEM")
+        if any(n > self.resources['versions'] for n in versions.values()):
+            self.report("INVALID", "local_version_limit_exceeded")
         for t in p["tasks"]:
             bindings = q["bindings"][t["name"]]
             self.require(isinstance(bindings, list) and len(bindings) == len(t["accesses"]), "invalid_binding_count")
@@ -327,7 +358,28 @@ class _Checker:
             if (a, b, kind, storage, delta) not in claims:
                 self.report("INVALID", "required_dependency_missing_or_changed", [a, b], storage, detail={"kind": kind, "distance": delta})
             if pos.get(a, -1) >= pos.get(b, -1):
-                self.report("INVALID", "original_semantic_order_violated", [a, b], storage, detail={"kind": kind, "distance": delta})
+                # Audit dependencies remain immutable. Only a local storage
+                # anti/output dependency may be discharged by version binding
+                # AND the subsequent independent value/lifetime interpreter.
+                pairs = []
+                if kind in ("WAR", "WAW") and self.p["objects"].get(storage, {}).get("space") == "LMEM":
+                    for i, x in enumerate(self.tasks[a]["accesses"]):
+                        for j, y in enumerate(self.tasks[b]["accesses"]):
+                            if x["storage"] != storage or y["storage"] != storage:
+                                continue
+                            if not y["mode"] & 2 or not x["mode"] & (1 if kind == "WAR" else 2):
+                                continue
+                            if region_relation(x["region"],y["region"]) == "proven_disjoint":
+                                continue
+                            pairs.append((self.q["bindings"][a][i], self.q["bindings"][b][j]))
+                if pairs and all(x != y for x, y in pairs):
+                    self.renaming.append({"source":a,"destination":b,"kind":kind,"storage":storage,
+                                          "distance":delta,"bindings":pairs,
+                                          "proof": "conditional on independently checked reaching values, resources and lifetimes"})
+                else:
+                    self.report("INVALID", "original_semantic_order_violated", [a, b], storage, detail={"kind": kind, "distance": delta})
+        self.value_flow = [{"reader":n,"access":i,"cell":cell,"original_value":value}
+                           for (n,i,cell),value in self.expected.items()]
         # Alias uncertainty cannot become independence even with all waits.
         accesses = [(t["name"], a) for t in self.p["tasks"] for a in t["accesses"]]
         for i, (n, a) in enumerate(accesses):
@@ -349,11 +401,52 @@ class _Checker:
             exact = exact and all(self.unconditional(n) for n in names)
             if ok:
                 return
-            self.report("INVALID" if async_known and exact else "UNKNOWN", rule, names, storage, condition)
+            self.report("INVALID" if async_known and exact and ok is False else "UNKNOWN", rule, names, storage, condition)
         def default_value(aid):
             alloc = self.q["allocations"][aid]
             obj = self.p["objects"][alloc["object"]]
             return ("external", alloc["object"]) if obj["initial"] and alloc["version"] == 0 and aid not in clobbered else None
+        def check_budget(event_index):
+            active = set()
+            certain = async_known
+            for lease in leases:
+                a, rights = lease['access'], lease['rights']
+                if not self.unconditional(rights['task']) or any(rights[k] is None for k in ('source_free','done','target_free')):
+                    certain = False
+                if ((a['mode'] & 1 and not rights['source_free']) or
+                        (a['mode'] & 2 and not (rights['done'] and rights['target_free']))):
+                    active.add(lease['allocation'])
+            for (n, i, cell), expected in self.expected.items():
+                if n in issued or expected is None:
+                    continue
+                aid = self.q['bindings'][n][i]
+                if contents.get((aid,cell)) == expected:
+                    active.add(aid)
+            intervals, geometry = [], set()
+            for aid in active:
+                alloc = self.q['allocations'][aid]
+                if alloc['space'] != 'LMEM':
+                    continue
+                native = alloc['native']
+                bad, gaps = native_metadata(native)
+                if bad or gaps:
+                    self.metrics["live_bytes_complete"] = False
+                    continue
+                geometry.add((native['layout'], native['lanes'], native.get('bank_bytes'), native.get('bank_count')))
+                intervals.append((native['address'], native['address'] + native['bytes_per_lane']))
+            if len(geometry) > 1:
+                self.metrics['live_bytes_complete'] = False
+                self.report('UNKNOWN','incomparable_budget_geometry')
+                return
+            occupied = union_bytes(intervals)
+            self.metrics['peak_live_bytes_per_lane'] = max(self.metrics['peak_live_bytes_per_lane'],occupied)
+            self.metrics['peak_in_flight_tasks'] = max(self.metrics['peak_in_flight_tasks'],sum(not x['done'] for x in issued.values()))
+            limit = self.resources['budget']
+            if limit is not None and occupied > limit:
+                self.report('INVALID' if certain else 'UNKNOWN','live_allocation_budget_exceeded',storage=','.join(sorted(active)),
+                            detail={'event':event_index,'occupied_per_lane':occupied,'budget_per_lane':limit})
+            if not certain:self.metrics['live_bytes_complete'] = False
+            self.trace.append({'kind':'live_reservations','event':event_index,'allocations':sorted(active),'bytes_per_lane':occupied})
         for event_index, e in enumerate(self.q["events"]):
             kind = e.get("kind")
             if kind in ("issue", "configure"):
@@ -376,7 +469,7 @@ class _Checker:
                 if n in issued:
                     continue  # duplicate diagnosed above; do not double reserve
                 rights = {"task": n, "done": False, "source_free": False, "target_free": False,
-                          "visible": [], "cfg_free": capture is True}
+                          "visible": [], "visibility_unknown": False, "cfg_free": capture if capture is not None else None}
                 issued[n] = rights
                 for state in t["states"]:
                     if state["mode"] & 2 and configured.get(state["storage"]) != n:
@@ -409,7 +502,7 @@ class _Checker:
                         reaching = (old_id != aid or self.cells[n, i] is None or
                                     any(self.expected.get((n, i, cell)) == ("task", status["task"]) for cell in self.cells[n, i]))
                         if old["mode"] & 2 and a["mode"] & 1 and reaching:
-                            need("device" in status["visible"], "read_before_target_visible", pair, label, "target_visible_to:device", exact)
+                            need(True if "device" in status["visible"] else None if status["visibility_unknown"] else False, "read_before_target_visible", pair, label, "target_visible_to:device", exact)
                         if old["mode"] & 2 and a["mode"] & 2:
                             need(status["target_free"] and status["done"], "target_overwrite_in_flight", pair, label,
                                  "execution_complete AND target_reusable", exact)
@@ -447,6 +540,7 @@ class _Checker:
                 self.trace.append({"event": event_index, "kind": "issue", "task": n, "allocations": bindings,
                                    "completion": "not inferred from issue"})
             elif kind == "wait":
+                self.metrics["wait_events"] += 1
                 covers = e.get("covers")
                 self.require(isinstance(covers, list) and all(isinstance(x, str) for x in covers)
                              and len(covers) == len(set(covers)), "invalid_wait_coverage")
@@ -464,11 +558,16 @@ class _Checker:
                     s = issued[n]
                     for field, prop in (("execution_complete", "done"), ("source_reusable", "source_free"),
                                         ("target_reusable", "target_free"), ("configuration_reusable", "cfg_free")):
-                        if known(rule["facts"].get(field), self.c) is True:
+                        value = known(rule["facts"].get(field), self.c)
+                        if value is True:
                             s[prop] = True
+                        elif value is None and s[prop] is False:
+                            s[prop] = None
                     visible = known(rule["facts"].get("target_visible_to"), self.c)
                     if isinstance(visible, list):
                         s["visible"] = sorted(set(s["visible"] + visible))
+                    else:
+                        s["visibility_unknown"] = True
                 self.trace.append({"event": event_index, "kind": "wait", "covers": covers,
                                    "semantic_unknowns_retained": True})
             elif kind == "release":
@@ -487,10 +586,11 @@ class _Checker:
                 released.add(aid)
             else:
                 self.report("UNKNOWN", "unsupported_plan_event", detail=kind)
+            check_budget(event_index)
         for n, s in issued.items():
             need(s["done"], "completion_not_established", [n], None, "execution_complete")
             if any(a["space"] == "GMEM" and a["mode"] & 2 for a in self.tasks[n]["accesses"]):
-                need("host" in s["visible"], "final_output_not_visible", [n], None, "target_visible_to:host")
+                need(True if "host" in s["visible"] else None if s["visibility_unknown"] else False, "final_output_not_visible", [n], None, "target_visible_to:host")
         self.trace.append({"kind": "final_reservations", "tasks": list(issued.values()), "released": sorted(released)})
 
     def run(self):
@@ -522,6 +622,8 @@ def verify_plan(program, plan, contract, context):
     except (TypeError, KeyError, AttributeError, ValueError) as exc:
         # Malformed external plan data must never be accepted or crash lowering.
         checker.report("INVALID", "malformed_input", detail=type(exc).__name__ + ": " + str(exc))
+    for proof in checker.renaming:
+        proof['status'] = 'REJECTED' if checker.invalid else 'UNRESOLVED' if checker.unknown else 'PROVEN_UNDER_CONTRACT'
     payload = {"schema": 1,
                "status": "INVALID" if checker.invalid else "UNKNOWN" if checker.unknown else "VALID_UNDER_CONTRACT",
                "violations": checker.invalid, "obligations": checker.unknown,
@@ -531,5 +633,8 @@ def verify_plan(program, plan, contract, context):
                "contract_id": args[2].get("id") if isinstance(args[2], dict) else None,
                "scope": args[3].get("scope") if isinstance(args[3], dict) else None,
                "lifecycle_events": checker.trace, "input_fingerprints": fingerprints,
+               "renaming_checks": checker.renaming, "value_flow": checker.value_flow,
+               "structural_metrics": checker.metrics,
+               "metrics_domain": "declared finite model; not hardware timing or engine overlap",
                "summary": "Finite contract-relative check; no plan applied, no performance or hardware conclusion."}
     return ValidationResult(json.dumps(payload, sort_keys=True), fingerprints)

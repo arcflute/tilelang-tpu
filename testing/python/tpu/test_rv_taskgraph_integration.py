@@ -7,6 +7,9 @@ import json
 import hashlib
 from tilelang.engine.tpu_rv_effects import explain_safely
 from tilelang.engine.rv_plan_verify import verify_plan
+from tilelang.engine.rv_plan_proposals import propose_plans, synthetic_projection
+from tilelang.engine.rv_resources import original_capacity
+from tilelang.engine.rv_contracts import digest
 from copy import deepcopy
 
 TARGET='tpu -mcpu=bm1690e -tpu-programming-model=rv'
@@ -41,6 +44,12 @@ for kind,n in [('copy',1),('add',1),('chain',2),('add',5)]:
     f=make(kind,n)
     off=lower(f,target=TARGET,runtime_only=True,runtime_mode='cmodel')
     on=lower(f,target=TARGET,runtime_only=True,runtime_mode='cmodel',rv_taskgraph='explain')
+    preview=lower(f,target=TARGET,runtime_only=True,runtime_mode='cmodel',rv_taskgraph='explain',rv_plan_preview='bounded')
+    assert preview.kernel_source==off.kernel_source, 'preview altered C'
+    assert preview.rv_analysis['plan_preview']['candidates'][0]['verification']['status']=='UNKNOWN'
+    assert preview.rv_analysis['plan_preview']['stopped'], 'real missing budget must not become synthetic assumptions'
+    (folder/'preview.c').write_text(preview.kernel_source)
+    (folder/'real_preview.json').write_text(json.dumps(preview.rv_analysis['plan_preview'],indent=2)+'\n')
     assert off.rv_analysis is None
     assert off.kernel_source==on.kernel_source, 'explain altered C; no normalization allowed'
     g=on.rv_analysis
@@ -90,8 +99,24 @@ for kind,n in [('copy',1),('add',1),('chain',2),('add',5)]:
         assert limited['status']=='UNKNOWN', limited
         assert any(e['rule']=='configuration_overwritten_in_flight' for e in limited['obligations'])
         (folder/'independent_load_reorder_unknown.json').write_text(json.dumps({'plan':q,'result':limited},indent=2)+'\n')
+    # Explicit model projection: separately indexed, never attached as real capability.
+    original_hash=digest(g['lifecycle'])
+    comparisons=[]
+    for budget in (192,384):
+        projected,contract,context=synthetic_projection(g['lifecycle'],capacity=original_capacity(g['lifecycle'])[0],budget=budget)
+        plans=propose_plans(projected,contract,context,max_steps=512)
+        assert all(c['verification']['status']=='VALID_UNDER_CONTRACT' for c in plans['candidates']), plans
+        assert len(plans['candidates'])==3, plans['stopped']
+        record={'domain':'synthetic_test','source_program_digest':original_hash,'projected_program':projected,
+                'contract':contract,'context':context,'preview':plans}
+        (folder/('synthetic_budget_'+str(budget)+'.json')).write_text(json.dumps(record,indent=2)+'\n')
+        comparisons.append({'budget_per_lane':budget,'strategies':[
+            {'strategy':c['strategy'],'order':[e['task'] for e in c['plan']['events'] if e['kind']=='issue'],
+             'metrics':c['verification']['structural_metrics'],'status':c['verification']['status']} for c in plans['candidates']]})
+    assert digest(g['lifecycle'])==original_hash, 'projection modified real program'
+    (folder/'plan_comparisons.json').write_text(json.dumps(comparisons,indent=2)+'\n')
     results.append({'case':case,'tasks':len(g['tasks']),'edges':len(g['edges']),
-                    'off_explain_C_identical':True,'original_plan_status':verdict['status'],
+                    'off_explain_C_identical':True,'preview_C_identical':True,'synthetic_comparison_budgets':[192,384],'original_plan_status':verdict['status'],
                     'obligations':len(verdict['obligations']),'RAW_counterexample':'INVALID','source_sha256':hashlib.sha256(on.kernel_source.encode()).hexdigest()})
 # A real, code-generatable operation outside the M1 whitelist stays unknown.
 f=make('mul',1)
@@ -115,6 +140,17 @@ a=lower(f,target=TARGET,runtime_only=True,runtime_mode='cmodel',rv_taskgraph='ex
 b=lower(f,target=TARGET,runtime_only=True,runtime_mode='cmodel')
 assert a.rv_analysis['status']=='analysis_failed' and a.kernel_source==b.kernel_source
 effects.explain=original
+import tilelang.engine.rv_plan_proposals as proposals
+saved_propose=proposals.propose_plans
+def fail_preview(*_,**__):raise RuntimeError('injected preview failure')
+proposals.propose_plans=fail_preview
+preview_failed=lower(f,target=TARGET,runtime_only=True,runtime_mode='cmodel',rv_taskgraph='explain',rv_plan_preview='bounded')
+assert preview_failed.kernel_source==b.kernel_source and preview_failed.rv_analysis['plan_preview']['status']=='proposal_failed'
+proposals.propose_plans=saved_propose
+preview_budget=lower(f,target=TARGET,runtime_only=True,runtime_mode='cmodel',rv_taskgraph='explain',rv_plan_preview='bounded',rv_plan_preview_limits={'max_candidates':0})
+assert preview_budget.kernel_source==b.kernel_source and preview_budget.rv_analysis['plan_preview']['status']=='INVALID_ANALYSIS_BUDGET'
+bad_limit_type=lower(f,target=TARGET,runtime_only=True,runtime_mode='cmodel',rv_taskgraph='explain',rv_plan_preview='bounded',rv_plan_preview_limits=['invalid'])
+assert bad_limit_type.kernel_source==b.kernel_source and bad_limit_type.rv_analysis['plan_preview']['status']=='INVALID_ANALYSIS_BUDGET'
 # Synthetic adapter negatives complement (and do not count as) real codegen cases.
 def region_fixture(offset=0, strides=None, dynamic=False):
     src=tvm.tir.decl_buffer((4,32), 'float16', name='view', elem_offset=offset, strides=strides)
