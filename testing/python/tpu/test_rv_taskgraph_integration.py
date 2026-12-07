@@ -9,6 +9,7 @@ from tilelang.engine.tpu_rv_effects import explain_safely
 from tilelang.engine.rv_plan_verify import verify_plan
 from tilelang.engine.rv_plan_proposals import propose_plans, synthetic_projection
 from tilelang.engine.rv_resources import original_capacity
+from tilelang.engine.rv_async_proposals import propose_async_plans, async_synthetic_projection
 from tilelang.engine.rv_contracts import digest
 from copy import deepcopy
 
@@ -45,6 +46,12 @@ for kind,n in [('copy',1),('add',1),('chain',2),('add',5)]:
     off=lower(f,target=TARGET,runtime_only=True,runtime_mode='cmodel')
     on=lower(f,target=TARGET,runtime_only=True,runtime_mode='cmodel',rv_taskgraph='explain')
     preview=lower(f,target=TARGET,runtime_only=True,runtime_mode='cmodel',rv_taskgraph='explain',rv_plan_preview='bounded')
+    async_preview=lower(f,target=TARGET,runtime_only=True,runtime_mode='cmodel',rv_taskgraph='explain',rv_plan_preview='async_bounded')
+    assert async_preview.kernel_source==off.kernel_source, 'async preview altered C'
+    assert async_preview.rv_analysis['plan_preview']['candidates'][0]['verification']['status']=='UNKNOWN'
+    assert len(async_preview.rv_analysis['plan_preview']['candidates'])==1
+    (folder/'async_preview.c').write_text(async_preview.kernel_source)
+    (folder/'real_async_preview.json').write_text(json.dumps(async_preview.rv_analysis['plan_preview'],indent=2)+'\n')
     assert preview.kernel_source==off.kernel_source, 'preview altered C'
     assert preview.rv_analysis['plan_preview']['candidates'][0]['verification']['status']=='UNKNOWN'
     assert preview.rv_analysis['plan_preview']['stopped'], 'real missing budget must not become synthetic assumptions'
@@ -113,10 +120,36 @@ for kind,n in [('copy',1),('add',1),('chain',2),('add',5)]:
         comparisons.append({'budget_per_lane':budget,'strategies':[
             {'strategy':c['strategy'],'order':[e['task'] for e in c['plan']['events'] if e['kind']=='issue'],
              'metrics':c['verification']['structural_metrics'],'status':c['verification']['status']} for c in plans['candidates']]})
+    async_comparisons=[]
+    for budget,capture,coverage in ((192,False,'all_prior_tasks'),(384,False,'all_prior_tasks'),
+                                     (384,True,'all_prior_tasks'),(384,True,'explicit_prior_tasks')):
+        projected,contract,context=async_synthetic_projection(g['lifecycle'],
+            capacity=original_capacity(g['lifecycle'])[0],budget=budget,outstanding=2,
+            wait_coverage=coverage,capture_at_issue=capture)
+        plans=propose_async_plans(projected,contract,context)
+        assert len(plans['candidates'])==3, plans['stopped']
+        assert all(c['verification']['status']=='VALID_UNDER_CONTRACT' for c in plans['candidates']), plans
+        assert all(t['states']==o['states'] for t,o in zip(projected['tasks'],g['lifecycle']['tasks'])), 'shared configuration silently privatized'
+        record={'domain':'synthetic_test','source_program_digest':original_hash,'projected_program':projected,
+                'contract':contract,'context':context,'preview':plans}
+        if capture and kind!='copy':
+            opposite=deepcopy(contract);opposite['facts']['configuration_capture_at_issue']['value']=False
+            result=verify_plan(projected,plans['candidates'][1]['plan'],opposite,context).as_dict()
+            assert result['status']=='INVALID' and any(x['rule']=='configuration_overwritten_in_flight' for x in result['violations'])
+            record['same_plan_without_capture_assumption']=result
+        label=f'async_budget_{budget}_capture_{capture}_{coverage}'
+        (folder/(label+'.json')).write_text(json.dumps(record,indent=2)+'\n')
+        async_comparisons.append({'budget':budget,'capture_at_issue':capture,'coverage':coverage,'outstanding':2,
+            'strategies':[{'strategy':c['strategy'],'order':[e['task'] for e in c['plan']['events'] if e['kind']=='issue'],
+                'waits':[e for e in c['plan']['events'] if e['kind']=='wait'],
+                'metrics':c['verification']['structural_metrics'],'status':c['verification']['status'],
+                'numerical_dependencies_retained':c['plan']['dependencies']==g['plan']['dependencies']}
+                for c in plans['candidates']]})
+    (folder/'async_comparisons.json').write_text(json.dumps(async_comparisons,indent=2)+'\n')
     assert digest(g['lifecycle'])==original_hash, 'projection modified real program'
     (folder/'plan_comparisons.json').write_text(json.dumps(comparisons,indent=2)+'\n')
     results.append({'case':case,'tasks':len(g['tasks']),'edges':len(g['edges']),
-                    'off_explain_C_identical':True,'preview_C_identical':True,'synthetic_comparison_budgets':[192,384],'original_plan_status':verdict['status'],
+                    'off_explain_C_identical':True,'preview_C_identical':True,'async_preview_C_identical':True,'async_projection_combinations':4,'synthetic_comparison_budgets':[192,384],'original_plan_status':verdict['status'],
                     'obligations':len(verdict['obligations']),'RAW_counterexample':'INVALID','source_sha256':hashlib.sha256(on.kernel_source.encode()).hexdigest()})
 # A real, code-generatable operation outside the M1 whitelist stays unknown.
 f=make('mul',1)
@@ -151,6 +184,16 @@ preview_budget=lower(f,target=TARGET,runtime_only=True,runtime_mode='cmodel',rv_
 assert preview_budget.kernel_source==b.kernel_source and preview_budget.rv_analysis['plan_preview']['status']=='INVALID_ANALYSIS_BUDGET'
 bad_limit_type=lower(f,target=TARGET,runtime_only=True,runtime_mode='cmodel',rv_taskgraph='explain',rv_plan_preview='bounded',rv_plan_preview_limits=['invalid'])
 assert bad_limit_type.kernel_source==b.kernel_source and bad_limit_type.rv_analysis['plan_preview']['status']=='INVALID_ANALYSIS_BUDGET'
+import tilelang.engine.rv_async_proposals as async_proposals
+saved_async=async_proposals.propose_async_plans
+async_proposals.propose_async_plans=fail_preview
+async_failed=lower(f,target=TARGET,runtime_only=True,runtime_mode='cmodel',rv_taskgraph='explain',rv_plan_preview='async_bounded')
+assert async_failed.kernel_source==b.kernel_source and async_failed.rv_analysis['plan_preview']['status']=='proposal_failed'
+async_proposals.propose_async_plans=saved_async
+for limits in ({'max_steps':0}, {'max_candidates':1}, ['invalid']):
+    guarded=lower(f,target=TARGET,runtime_only=True,runtime_mode='cmodel',rv_taskgraph='explain',rv_plan_preview='async_bounded',rv_plan_preview_limits=limits)
+    assert guarded.kernel_source==b.kernel_source
+    assert guarded.rv_analysis['plan_preview']['status'] in ('INVALID_ANALYSIS_BUDGET','BOUNDED_OR_BLOCKED')
 # Synthetic adapter negatives complement (and do not count as) real codegen cases.
 def region_fixture(offset=0, strides=None, dynamic=False):
     src=tvm.tir.decl_buffer((4,32), 'float16', name='view', elem_offset=offset, strides=strides)

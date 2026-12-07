@@ -4,7 +4,7 @@
 * `upstream`: `https://github.com/TongmingLAIC/tilelang-tpu.git`.
 * `baseline/sg2260e-rv-77401cb6`: immutable fixed upstream RV starting commit.
 * `feature/rv-taskgraph-pipeline`: ordinary additive development commits.
-* Future upstream PR target: `feature/sg2260e-rv-support`. M0–M3 create no PR.
+* Future upstream PR target: `feature/sg2260e-rv-support`. M0–M4 create no PR.
 
 Keep checkout, private evidence and build directories separate. Do not modify
 an unrelated dirty worktree or use its generated library without identity/ABI
@@ -31,6 +31,7 @@ a differently patched TileLang library. CMake supports `TVM_SOURCE_DIR` and
 python3 -S -B testing/python/tpu/test_taskgraph_effects.py
 python3 -S -B testing/python/tpu/test_rv_plan_verify.py
 python3 -S -B testing/python/tpu/test_rv_plan_proposals.py
+python3 -S -B testing/python/tpu/test_rv_async_proposals.py
 python -S -B testing/python/tpu/test_rv_taskgraph_integration.py \
   --mode analyze --repo /path/to/checkout \
   --compiler-lib /path/to/build/libtilelang_module.so \
@@ -75,3 +76,11 @@ contexts immutable and report real and explicitly projected synthetic results
 separately. Recheck after any plan, contract or resource-context change. A stopped
 heuristic is not an exhaustive no-solution result, and fewer waits are not a
 hardware performance claim.
+
+M4 `async_bounded` has a separate generator state for in-flight reservations.
+Keep its global-only and selective synthetic wait models separate from any real
+backend API. Explicit command credits count issued commands without established
+completion, not engines. The completion oracle runs only tiny synthetic objects;
+its state cap must remain explicit and exhaustion must not be reported as safety.
+The integration runner also checks the opposite configuration-capture control
+while retaining the actual compiler-observed shared descriptor identities.

@@ -1,4 +1,4 @@
-# RV task graph project: M0–M3
+# RV task graph project: M0–M4
 
 This project targets the BM1690E / SG2260E RV programming model. M1 provides
 **analysis infrastructure only**. M2 adds finite contract-relative plan checking
@@ -104,3 +104,13 @@ codegen. It does not apply plans or change synchronization. Real contract/resour
 gaps remain UNKNOWN; explicit synthetic projections are separate test models.
 Original dependency evidence remains intact even when a local storage WAR/WAW
 receives an independent version/lifetime proof.
+
+## M4 asynchronous offline preview
+
+`rv_plan_preview="async_bounded"` adds dependency/resource waits and multiple
+in-flight tasks under explicit contracts. M3 `bounded` remains the full-wait
+control; all modes remain compiler-only and default off. The real target keeps
+unknown contracts and cannot apply these proposals. See [M4 design and limits](M4_ASYNC_PROPOSALS.md)
+for command credits, wait granularity, configuration controls and independent
+completion-order enumeration. No RV instruction, synchronization, hardware cost
+or device behavior is changed.

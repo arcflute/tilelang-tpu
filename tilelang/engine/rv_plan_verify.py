@@ -408,6 +408,14 @@ class _Checker:
             return ("external", alloc["object"]) if obj["initial"] and alloc["version"] == 0 and aid not in clobbered else None
         def check_budget(event_index):
             active = set()
+            pending = [n for n, rights in issued.items() if rights['done'] is not True]
+            self.metrics['peak_in_flight_tasks'] = max(self.metrics['peak_in_flight_tasks'], len(pending))
+            credit = self.resources.get('outstanding')
+            if credit is not None and len(pending) > credit:
+                definite = [n for n in pending if issued[n]['done'] is False and self.unconditional(n)]
+                certain_pending = async_known and len(definite) > credit
+                self.report('INVALID' if certain_pending else 'UNKNOWN', 'outstanding_command_limit_exceeded', pending,
+                            detail={'event':event_index, 'outstanding':len(pending), 'limit':credit})
             certain = async_known
             for lease in leases:
                 a, rights = lease['access'], lease['rights']
@@ -468,6 +476,10 @@ class _Checker:
                     continue
                 if n in issued:
                     continue  # duplicate diagnosed above; do not double reserve
+                for a, b, dependency, storage, _ in self.required:
+                    if b == n and dependency == 'numerical_order':
+                        need(issued.get(a, {}).get('done', False), 'numerical_predecessor_not_complete',
+                             [a, n], storage, 'execution_complete for explicit original numerical order')
                 rights = {"task": n, "done": False, "source_free": False, "target_free": False,
                           "visible": [], "visibility_unknown": False, "cfg_free": capture if capture is not None else None}
                 issued[n] = rights
@@ -548,6 +560,9 @@ class _Checker:
                 if rule is None:
                     self.report("UNKNOWN", "unknown_wait_rule", detail=e.get("rule"))
                     continue
+                if rule.get("coverage") == "all_prior_tasks" and set(covers) != set(issued):
+                    self.report("INVALID", "global_wait_coverage_mismatch", detail={"declared":covers,"required":list(issued)})
+                    continue  # Do not grant selective rights for a global-only wait.
                 for n in covers:
                     if n not in issued:
                         self.report("INVALID", "wait_does_not_cover_prior_issue", [n])
@@ -636,5 +651,7 @@ def verify_plan(program, plan, contract, context):
                "renaming_checks": checker.renaming, "value_flow": checker.value_flow,
                "structural_metrics": checker.metrics,
                "metrics_domain": "declared finite model; not hardware timing or engine overlap",
+               "outstanding_definition": "issued without established execution completion; not executing engines",
+               "resource_limits": checker.resources,
                "summary": "Finite contract-relative check; no plan applied, no performance or hardware conclusion."}
     return ValidationResult(json.dumps(payload, sort_keys=True), fingerprints)

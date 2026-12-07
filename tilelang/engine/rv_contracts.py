@@ -38,10 +38,11 @@ def unknown_contract(scope, operations=()):
     }
 
 
-def synthetic_contract(scope, operations=("copy", "add")):
+def synthetic_contract(scope, operations=("copy", "add"), *, wait_coverage="explicit_prior_tasks"):
     """Explicit offline fixture. Rejectable even if copied onto a real target."""
     c = unknown_contract(scope, operations)
     c.update(id="synthetic-async-test-v1", kind="synthetic")
+    c["waits"]["all"]["coverage"] = wait_coverage
     c["instruction_classes"] = {op: fact("tensor_dma" if op == "copy" else "tensor_arithmetic" if op == "add" else None,
                                              "SYNTHETIC", ["test assumption"]) for op in operations}
     c["operation_effects"] = {op: fact(True, "SYNTHETIC", ["test assumption"]) for op in operations}
@@ -89,7 +90,7 @@ def check_contract(contract, context):
     for wait in contract["waits"].values():
         if not isinstance(wait, dict) or not isinstance(wait.get("facts"), dict):
             return invalid + ["invalid_wait_schema"], unknown
-        if wait.get("coverage") != "explicit_prior_tasks":
+        if wait.get("coverage") not in ("explicit_prior_tasks", "all_prior_tasks"):
             invalid.append("unsupported_wait_coverage")
         if not isinstance(wait.get("classes"), list) or not all(isinstance(x, str) for x in wait["classes"]):
             invalid.append("invalid_wait_classes")

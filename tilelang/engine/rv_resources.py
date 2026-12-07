@@ -25,7 +25,7 @@ def original_capacity(program):
     return min(values) if values and not inconsistent else None, inconsistent
 
 
-def resource_context(program, *, budget=None, capacity=None, reserved=None, synthetic=False):
+def resource_context(program, *, budget=None, capacity=None, reserved=None, synthetic=False, outstanding=None):
     """Build a NEW trusted input from the original program plus explicit policy.
 
     Callers must retain this input independently from a candidate. In real mode
@@ -42,6 +42,8 @@ def resource_context(program, *, budget=None, capacity=None, reserved=None, synt
             'capacity_per_lane': f(capacity, 'synthetic capacity assumption' if synthetic else 'original compiler allocation model; not physical-board capacity'),
             'budget_per_lane': f(budget, 'explicit task allocation budget'),
             'reserved_per_lane': f(reserved, 'explicit reserved address intervals'),
+            'outstanding_commands': f(outstanding, 'explicit bound on issued commands without established execution completion; NOT engines'),
+            'outstanding_definition': 'issued_without_execution_completion',
             'max_versions_per_object': 2, 'max_addresses_per_input_family': 2,
             'interpretation': 'same per-lane coordinate system; budget counts live reservation union, not historical allocation sum'}
 
@@ -54,12 +56,14 @@ def bounds(program, context):
     if inconsistent:
         errors.append('inconsistent_original_capacity')
     if not isinstance(r, dict):
-        return {'capacity': ceiling, 'budget': None, 'reserved': None, 'versions': 2}, errors, ['resource_context_missing']
+        return {'capacity': ceiling, 'budget': None, 'reserved': None, 'outstanding': None, 'versions': 2}, errors, ['resource_context_missing']
     if r.get('schema') != 1 or r.get('scope') != program['scope'] or r.get('program_digest') != digest(program):
         errors.append('resource_context_identity_mismatch')
     result = {}
-    for field, key in [('capacity_per_lane','capacity'), ('budget_per_lane','budget'), ('reserved_per_lane','reserved')]:
+    for field, key in [('capacity_per_lane','capacity'), ('budget_per_lane','budget'), ('reserved_per_lane','reserved'), ('outstanding_commands','outstanding')]:
         f = r.get(field)
+        if field == 'outstanding_commands' and field not in r:
+            gaps.append('resource_unknown:' + field); result[key] = None; continue
         if not isinstance(f, dict) or f.get('status') not in ('SYNTHETIC','LIMITED_OBSERVATION','EVIDENCE_SUPPORTED','UNKNOWN'):
             errors.append('invalid_resource_fact:' + field); result[key] = None; continue
         if f['status'] == 'SYNTHETIC' and context.get('domain') != 'synthetic_test':
@@ -67,13 +71,18 @@ def bounds(program, context):
         v = f.get('value')
         if f['status'] == 'UNKNOWN' or not f.get('evidence') or v is None:
             gaps.append('resource_unknown:' + field); result[key] = None; continue
-        if key in ('capacity','budget'):
+        if key in ('capacity','budget','outstanding'):
             if type(v) is not int or v <= 0:
                 errors.append('invalid_resource_value:' + field); v = None
         elif not isinstance(v, list) or any(not isinstance(x, (list,tuple)) or len(x)!=2 or
                 any(type(y) is not int for y in x) or not 0 <= x[0] < x[1] for x in v):
             errors.append('invalid_reserved_intervals'); v = None
         result[key] = v
+    if 'outstanding_definition' not in r:
+        gaps.append('outstanding_definition_unknown')
+        result['outstanding'] = None
+    elif r['outstanding_definition'] != 'issued_without_execution_completion':
+        errors.append('unsupported_outstanding_definition')
     if ceiling is not None:
         if result['capacity'] is not None and result['capacity'] > ceiling:
             errors.append('resource_ceiling_relaxes_original')

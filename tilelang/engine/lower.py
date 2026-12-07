@@ -937,8 +937,8 @@ def lower(
         own device codegen implementation in jit.
     '''
 
-    if rv_plan_preview not in ("off", "bounded"):
-        raise ValueError("rv_plan_preview must be off or bounded (compiler-only)")
+    if rv_plan_preview not in ("off", "bounded", "async_bounded"):
+        raise ValueError("rv_plan_preview must be off, bounded, or async_bounded (compiler-only)")
     if rv_plan_preview != "off" and rv_taskgraph != "explain":
         raise ValueError("bounded plan preview requires rv_taskgraph=explain")
     if rv_taskgraph not in ("off", "explain"):
@@ -1006,8 +1006,11 @@ def lower(
                                         {"target": str(target), "programming_model": "rv", "sdk_id": None,
                                          "code_id": "generated-C-sha256:" + hashlib.sha256(kernel_source.encode()).hexdigest(),
                                          "runtime_mode": tpu_runtime.runtime_mode})
-            if rv_plan_preview == "bounded" and rv_analysis.get("status") == "partial_explanation":
-                from tilelang.engine.rv_plan_proposals import preview_safely
+            if rv_plan_preview != "off" and rv_analysis.get("status") == "partial_explanation":
+                if rv_plan_preview == "async_bounded":
+                    from tilelang.engine.rv_async_proposals import preview_safely
+                else:
+                    from tilelang.engine.rv_plan_proposals import preview_safely
                 rv_analysis["plan_preview"] = preview_safely(
                     rv_analysis["lifecycle"], rv_analysis["capability_contract"],
                     rv_analysis["verification_context"], limits=rv_plan_preview_limits)

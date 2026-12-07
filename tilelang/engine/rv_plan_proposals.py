@@ -248,7 +248,8 @@ def synthetic_projection(program, *, capacity, budget):
                  'native envelopes are exact full-all-lane occupancies in this model',
                  'all waits grant execution/source/target/visibility/configuration rights',
                  'no reserved regions in the synthetic address space',
-                 'capacity and live-byte budget are supplied test parameters, not hardware measurements']
+                 'capacity and live-byte budget are supplied test parameters, not hardware measurements',
+                 'synthetic outstanding-command limit is 32; no engine-count or execution-overlap assertion']
     p['scope']={'target':'synthetic:rv-structure-projection','programming_model':'rv','sdk_id':'synthetic:no-sdk',
                 'code_id':'projection:'+source_digest,'runtime_mode':'synthetic'}
     p['projection']={'source_program_digest':source_digest,'source_scope':deepcopy(program['scope']),
@@ -265,6 +266,6 @@ def synthetic_projection(program, *, capacity, budget):
     for t in p['tasks']:
         c['instruction_classes'][t['operation']]=fact(t['resource'],'SYNTHETIC',['explicit structure projection assumption'])
     ctx={'domain':'synthetic_test','scope':deepcopy(p['scope']),
-         'resources':resource_context(p,capacity=capacity,budget=budget,reserved=[],synthetic=True)}
+         'resources':resource_context(p,capacity=capacity,budget=budget,reserved=[],synthetic=True,outstanding=32)}
     assert digest(program)==source_digest
     return p,c,ctx

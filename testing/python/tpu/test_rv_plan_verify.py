@@ -49,7 +49,7 @@ def prepare(tasks, waits=True):
     c = C.synthetic_contract(SCOPE)
     ctx=deepcopy(CTX)
     cap,_=R.original_capacity(p)
-    ctx['resources']=R.resource_context(p,capacity=cap or 262144,budget=cap or 262144,reserved=[],synthetic=True)
+    ctx['resources']=R.resource_context(p,capacity=cap or 262144,budget=cap or 262144,reserved=[],synthetic=True,outstanding=32)
     return p, q, c, ctx
 
 
