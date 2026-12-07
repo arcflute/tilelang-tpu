@@ -200,10 +200,17 @@ def explain(before, after, events, original=None, context=None):
                 if emission["operation"] != operation:
                     raise ValueError("IR/emission operation identity mismatch")
                 unknown = list(uncertainty)
-                operands, resource = [], "unknown"
+                operands, operand_origins, resource = [], [], "unknown"
                 if operation in ("tl.tpu.copy", "tl.tpu.add"):
                     for operand in call.args[1:]:
                         operands.append(access(operand, bindings))
+                        b = operand.args[0].buffer
+                        operand_origins.append({
+                            "data_var": b.data.name, "buffer_name": b.name,
+                            "dtype": str(b.dtype),
+                            "logical_shape": [int(x.value) if isinstance(x, tir.IntImm) else str(x) for x in b.shape],
+                            "parameter_index": next((i for i, param in enumerate(func.params)
+                                if param in func.buffer_map and func.buffer_map[param].data.same_as(b.data)), None)})
                     if any(str(a.args[0].buffer.dtype) != "float16" for a in call.args[1:]):
                         unknown.append("dtype_outside_M1_FP16_scope")
                     resource = "tensor_dma" if operation.endswith("copy") else "tensor_arithmetic"
@@ -236,6 +243,7 @@ def explain(before, after, events, original=None, context=None):
                                   {"before_address_ir": str(old_calls[calls.index(call)]),
                                    "after_address_ir": str(call), "span": str(call.span),
                                    "emitted_c": c, "descriptors": descriptors,
+                                   "operand_origins": operand_origins,
                                    "sdk_internal_effects": "UNKNOWN", "configuration_capture": "UNKNOWN",
                                    "execution_condition": "UNKNOWN" if uncertainty else "finite_unconditional",
                                    "implicit_scratch": "none_emitted_for_supported_Copy_Add; SDK internals UNKNOWN"}, resource))

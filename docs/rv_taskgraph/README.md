@@ -1,4 +1,4 @@
-# RV task graph project: M0–M4
+# RV task graph project: M0–M5
 
 This project targets the BM1690E / SG2260E RV programming model. M1 provides
 **analysis infrastructure only**. M2 adds finite contract-relative plan checking
@@ -114,3 +114,14 @@ unknown contracts and cannot apply these proposals. See [M4 design and limits](M
 for command credits, wait granularity, configuration controls and independent
 completion-order enumeration. No RV instruction, synchronization, hardware cost
 or device behavior is changed.
+
+## M5 non-executable backend mapping description
+
+`rv_mapping_preview="describe"` requires `rv_taskgraph="explain"` and defaults
+to off. Scoped evidence admission, immutable event descriptions and an independent
+mapping checker now connect plans to the actual final Copy/Add C and native
+allocation/configuration observations. Real structure can match while semantic
+admission remains UNKNOWN; no real guarantee provider or executable mapping is
+enabled. See [M5 design and limits](M5_EVIDENCE_AND_MAPPING.md). Synthetic mapping
+tests consume automatically proposed M4 plans and retain separate host/device
+visibility and reuse rights. All five diagnostic modes preserve C byte-for-byte.

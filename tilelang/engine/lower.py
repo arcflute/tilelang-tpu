@@ -929,6 +929,8 @@ def lower(
     rv_taskgraph: str = "off",
     rv_plan_preview: str = "off",
     rv_plan_preview_limits: Optional[dict] = None,
+    rv_mapping_preview: str = "off",
+    rv_mapping_source_identity: Optional[dict] = None,
 ) -> CompiledArtifact:
     '''
         enable_host_codegen: whether to enable host codegen, default is False, as we have our
@@ -937,6 +939,10 @@ def lower(
         own device codegen implementation in jit.
     '''
 
+    if rv_mapping_preview not in ("off", "describe"):
+        raise ValueError("rv_mapping_preview must be off or describe (non-executable diagnostic)")
+    if rv_mapping_preview != "off" and rv_taskgraph != "explain":
+        raise ValueError("mapping description requires rv_taskgraph=explain")
     if rv_plan_preview not in ("off", "bounded", "async_bounded"):
         raise ValueError("rv_plan_preview must be off, bounded, or async_bounded (compiler-only)")
     if rv_plan_preview != "off" and rv_taskgraph != "explain":
@@ -1014,6 +1020,9 @@ def lower(
                 rv_analysis["plan_preview"] = preview_safely(
                     rv_analysis["lifecycle"], rv_analysis["capability_contract"],
                     rv_analysis["verification_context"], limits=rv_plan_preview_limits)
+            if rv_mapping_preview != "off":
+                from tilelang.engine.rv_backend_mapping import preview_safely as mapping_preview
+                rv_analysis["mapping_preview"] = mapping_preview(rv_analysis, kernel_source, rv_mapping_source_identity)
         else:
             kernel_source = tvm._ffi.get_global_func("target.build.tilelang_tpu")(mod, target)
         return CompiledArtifact(

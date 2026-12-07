@@ -4,7 +4,7 @@
 * `upstream`: `https://github.com/TongmingLAIC/tilelang-tpu.git`.
 * `baseline/sg2260e-rv-77401cb6`: immutable fixed upstream RV starting commit.
 * `feature/rv-taskgraph-pipeline`: ordinary additive development commits.
-* Future upstream PR target: `feature/sg2260e-rv-support`. M0–M4 create no PR.
+* Future upstream PR target: `feature/sg2260e-rv-support`. M0–M5 create no PR.
 
 Keep checkout, private evidence and build directories separate. Do not modify
 an unrelated dirty worktree or use its generated library without identity/ABI
@@ -32,6 +32,7 @@ python3 -S -B testing/python/tpu/test_taskgraph_effects.py
 python3 -S -B testing/python/tpu/test_rv_plan_verify.py
 python3 -S -B testing/python/tpu/test_rv_plan_proposals.py
 python3 -S -B testing/python/tpu/test_rv_async_proposals.py
+python3 -S -B testing/python/tpu/test_rv_backend_mapping.py
 python -S -B testing/python/tpu/test_rv_taskgraph_integration.py \
   --mode analyze --repo /path/to/checkout \
   --compiler-lib /path/to/build/libtilelang_module.so \
@@ -84,3 +85,12 @@ completion, not engines. The completion oracle runs only tiny synthetic objects;
 its state cap must remain explicit and exhaustion must not be reported as safety.
 The integration runner also checks the opposite configuration-capture control
 while retaining the actual compiler-observed shared descriptor identities.
+
+M5 `test_rv_mapping_integration.py` uses the same guarded CLI as the compiler
+integration test and checks four real cases in off/explain/bounded/async_bounded/
+mapping modes. Bind the actual CPU library and loaded-source identity in the
+diagnostic, and retain raw C, input/stage IR and mapping/evidence outside Git.
+Do not treat a source digest, wrapper observation or self-written evidence label
+as a hardware guarantee. Mapping snapshots are non-executable. Recheck after
+program/plan/contract/resource/evidence/rule/C/provenance changes; never replace
+a selective wait with a global name while keeping the old validation result.
