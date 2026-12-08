@@ -4,7 +4,7 @@
 
 No filesystem/runtime access. The caller supplies observations; their presence
 or a matching hash is not a semantic review. Real guarantee admission is pinned
-in this module, never supplied by a candidate. M5 admits NO real guarantees.
+in reviewed providers, never supplied by a candidate. Board guarantees remain closed.
 """
 from copy import deepcopy
 from dataclasses import dataclass
@@ -18,7 +18,7 @@ PROVIDER_VERSION = 'rv-evidence-admission-v1'
 # field, value and review basis. There is no runtime registration escape hatch.
 _REVIEWED_REAL_RECORDS = ()
 KINDS = ('CODE_OBSERVATION', 'WRAPPER_OBSERVATION', 'LIMITED_EXPERIMENT',
-         'REVIEWED_GUARANTEE', 'SYNTHETIC_ASSUMPTION', 'COMPILER_POLICY')
+         'REVIEWED_GUARANTEE', 'REVIEWED_MODEL_GUARANTEE', 'SYNTHETIC_ASSUMPTION', 'COMPILER_POLICY')
 WAIT_RIGHTS = ('execution_complete', 'source_reusable', 'target_reusable',
                'device_visible', 'host_visible', 'configuration_reusable')
 
@@ -70,10 +70,13 @@ def collect_evidence(program, contract, context, *, code=None, records=()):
         source = context if resource else contract
         synthetic = contract['kind'] == 'synthetic' and context.get('domain') == 'synthetic_test' and f.get('status') == 'SYNTHETIC'
         policy = field == 'resources.budget_per_lane' and not synthetic
+        from .rv_model_contracts import valid_provider
+        model = (valid_provider(contract,context) and contract['provider']['program_digest']==digest(program)
+                 and f.get('status')=='EVIDENCE_SUPPORTED' and field!='waits.all.host_visible')
         rows.append({'id': field, 'field': field, 'value': deepcopy(f.get('value')),
                      'claim': field + ' has the separately stated value', 'operations': operations,
                      'scope': deepcopy(program['scope']),
-                     'kind': 'SYNTHETIC_ASSUMPTION' if synthetic else 'COMPILER_POLICY' if policy else 'CODE_OBSERVATION',
+                     'kind': 'SYNTHETIC_ASSUMPTION' if synthetic else 'REVIEWED_MODEL_GUARANTEE' if model else 'COMPILER_POLICY' if policy else 'CODE_OBSERVATION',
                      'source': {'uri': 'context' if resource else 'contract', 'sha256': digest(source),
                                 'locator': field, 'summary': 'explicit finite assumption' if synthetic else 'unadmitted input observation'},
                      'supported_scope': 'this exact finite program and identity only',
@@ -131,6 +134,16 @@ def admit_evidence(program, contract, context, bundle, code=None):
             else:
                 grants[field] = deepcopy(record['value']); status = 'ADMITTED_SYNTHETIC_ONLY'
                 reason = 'exact finite synthetic input; not a real guarantee'
+        elif record['kind'] == 'REVIEWED_MODEL_GUARANTEE':
+            from .rv_model_contracts import valid_provider
+            if (valid_provider(contract,context) and contract['provider']['program_digest']==digest(program)
+                    and field in fields and fields[field]['status']=='EVIDENCE_SUPPORTED'
+                    and field!='waits.all.host_visible' and source['sha256']==digest(contract)
+                    and digest(record.get('value'))==digest(fields[field]['value'])):
+                grants[field]=deepcopy(record['value']);status='ADMITTED_MODEL_ONLY'
+                reason='exact partial Copy model implementation provider; no hardware or host permission'
+            else:
+                invalid.append('model_evidence_scope_or_claim_mismatch');status='REJECTED_MODEL'
         elif record['kind'] == 'REVIEWED_GUARANTEE':
             # No current record qualifies. A future provider change must pin the
             # whole claim, its reviewed field/value and exact applicability.

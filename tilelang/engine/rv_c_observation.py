@@ -198,6 +198,7 @@ def inspect_c(program, code, *, stage_waits=False):
         if re.sub(r'[\s;]','',remaining): raise UnsupportedC('unrecognized wrapper statement')
         if starts[0]['args']!=[''] or len(waits[0]['args'])!=2:
             raise UnsupportedC('wrapper call argument format')
+        result['loop'] = {'variable':loop[1], 'minimum':int(loop[2]), 'extent':int(loop[3])-int(loop[2]), 'body_start':lstart, 'body_end':lend} if loop else None
         result['wrapper_wait'] = waits[0]
         result['function_body_offset'] = begin+1
         result['wrapper_offset'] = end+1

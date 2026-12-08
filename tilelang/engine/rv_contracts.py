@@ -2,7 +2,7 @@
 # Licensed under the MIT License.
 """Small compiler-only capability vocabulary. No runtime or SDK imports.
 
-There is deliberately no admitted real completion contract in this milestone.
+Only an exact, partial model Copy provider is admitted for non-synthetic facts.
 Evidence labels are not credentials: user-supplied strings/booleans cannot
 establish a hardware guarantee. Synthetic facts require a synthetic context.
 """
@@ -114,16 +114,22 @@ def check_contract(contract, context):
             invalid.append("invalid_fact_value:target_visible_to")
         if name == "issue_order" and v not in (None, "submission_only"):
             unknown.append("unsupported_issue_order_contract")
+    if 'provider' in contract:
+        from .rv_model_contracts import valid_provider
+        if not valid_provider(contract, context): invalid.append('model_provider_identity_or_conditions_mismatch')
     return sorted(set(invalid)), sorted(set(unknown))
 
 
 def known(f, contract):
-    """Only synthetic assumptions are currently admitted for full semantics.
+    """Synthetic fixtures or exact reviewed model fields; no label-only trust.
 
-    Real source observations are retained, but there is no reviewed, version-
-    matched semantic evidence registry here. Adding one requires another review.
+    Board facts remain unadmitted. Partial model rights do not establish complete
+    effects, host visibility, capture-at-issue or general resource capabilities.
     """
     if (isinstance(f, dict) and contract.get("kind") == "synthetic" and
             f.get("status") == "SYNTHETIC" and f.get("evidence")):
         return f.get("value")
+    if isinstance(f, dict) and 'provider' in contract:
+        from .rv_model_contracts import admitted_value
+        return admitted_value(f, contract)
     return None

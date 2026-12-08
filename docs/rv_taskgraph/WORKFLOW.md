@@ -4,13 +4,16 @@
 * `upstream`: `https://github.com/TongmingLAIC/tilelang-tpu.git`.
 * `baseline/sg2260e-rv-77401cb6`: immutable fixed upstream RV starting commit.
 * `feature/rv-taskgraph-pipeline`: ordinary additive development commits.
-* Future upstream PR target: `feature/sg2260e-rv-support`. M0–M6 create no PR.
+* Future upstream PR target: `feature/sg2260e-rv-support`. M0–M8 create no PR.
 
 Keep checkout, private evidence and build directories separate. Do not modify
 an unrelated dirty worktree or use its generated library without identity/ABI
 checks. Builds use one job; CPU tests use one worker and one numeric-library
-thread. No SDK cross compilation, runtime loading, model/device execution or
-profiler is needed for this milestone.
+thread. The public validation route is compiler-only: it needs no SDK loading,
+model/device execution or profiler. Separately authorized private model batches
+must bind their exact artifacts and isolation, reserve the complete entry before
+initialization and retain their own persistent limits. A compiler verdict or a
+new chat never resets those limits or authorizes hardware access.
 
 For each batch: record baseline/source/library identities, implement the scoped
 change, run meaningful offline integration/negative tests, perform semantic and

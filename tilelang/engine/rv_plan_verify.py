@@ -90,6 +90,19 @@ class _Checker:
             x, y = dict(a, native=allocs[aid]["native"]), dict(b, native=allocs[bid]["native"])
             relation = physical_relation(Access(**x), Access(**y))
             if relation == "possible_per_lane_overlap":
+                # Distinct loop allocation instances can retain the SAME native
+                # coordinate mapping. This is not a flattened-envelope proof:
+                # require the original TIR allocation identity and every layout
+                # dimension, then compare logical coordinates in that mapping.
+                nx, ny = x['native'], y['native']
+                keys = ('input_lexical_scope','lexical_scope','address','lanes',
+                        'layout','logical_shape','dtype','alignment','padding',
+                        'bytes_per_lane','bank_bytes','bank_count')
+                if (nx.get('input_lexical_scope') and
+                        nx.get('input_scope_link_basis') == ny.get('input_scope_link_basis') == 'same_TIR_Var_identity' and
+                        nx.get('layout') == 'native_shape4_hw_aligned_per_lane' and
+                        all(nx.get(k) == ny.get(k) and nx.get(k) is not None for k in keys)):
+                    return region_relation(a['region'], b['region'])
                 # Exact, full envelope occupancy is permitted only as a test
                 # assumption. Real allocator envelopes are NOT exact accesses.
                 if (self.c["kind"] == "synthetic" and
@@ -197,6 +210,15 @@ class _Checker:
             self.report("INVALID", rule)
         for rule in gaps:
             self.report("UNKNOWN", rule)
+        if 'provider' in self.c:
+            from .rv_loop_lowering import copy_loop_geometry
+            try:
+                copy_loop_geometry(p)
+                if self.c['provider']['program_digest'] != digest(p):
+                    raise ValueError('program identity changed')
+            except (ValueError, KeyError, TypeError, IndexError):
+                self.report('INVALID','model_provider_program_scope_mismatch')
+                return False
         # Never interpret a synthetic or mismatched contract after schema errors.
         if bad:
             return False
@@ -592,6 +614,10 @@ class _Checker:
                     visible = known(rule["facts"].get("target_visible_to"), self.c)
                     if isinstance(visible, list):
                         s["visible"] = sorted(set(s["visible"] + visible))
+                        if 'provider' in self.c:
+                            # A partial model guarantee is not a negative claim
+                            # about consumers outside its admitted visibility set.
+                            s['visibility_unknown'] = True
                     else:
                         s["visibility_unknown"] = True
                 self.trace.append({"event": event_index, "kind": "wait", "covers": covers,

@@ -941,8 +941,8 @@ def lower(
         own device codegen implementation in jit.
     '''
 
-    if rv_lowering_preview not in ("off", "draft", "model_text"):
-        raise ValueError("rv_lowering_preview only supports off, draft or model_text; no apply mode")
+    if rv_lowering_preview not in ("off", "draft", "model_text", "model_loop"):
+        raise ValueError("rv_lowering_preview only supports off, draft, model_text or model_loop; no apply mode")
     if rv_lowering_preview != "off" and rv_taskgraph != "explain":
         raise ValueError("lowering draft requires rv_taskgraph=explain")
     if rv_mapping_preview not in ("off", "describe"):
@@ -1036,6 +1036,11 @@ def lower(
             if rv_lowering_preview == "model_text":
                 from tilelang.engine.rv_serial_lowering import preview_model_text_safely
                 rv_analysis["lowering_preview"] = preview_model_text_safely(
+                    rv_analysis, kernel_source, rv_original_module, mod, target,
+                    rv_mapping_source_identity, rv_model_build_identity)
+            if rv_lowering_preview == "model_loop":
+                from tilelang.engine.rv_loop_lowering import preview_loop_safely
+                rv_analysis["lowering_preview"] = preview_loop_safely(
                     rv_analysis, kernel_source, rv_original_module, mod, target,
                     rv_mapping_source_identity, rv_model_build_identity)
         else:

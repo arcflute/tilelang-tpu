@@ -146,3 +146,12 @@ an independent checker inspects the resulting C. Default C and the original
 unbound draft remain unchanged. Compilation, isolated experiment admission,
 kernel semantics and host obligations are separate decisions. See
 [M7 design and limits](M7_MODEL_BINDING.md). No hardware or concurrency mode is enabled.
+
+## M8 finite serial model Copy loops
+
+`rv_lowering_preview="model_loop"` retains a static loop with `N=1..8`, original
+native addresses and full waits after each Copy. Iteration-specific public
+events feed native emission and an independent actual-C/lifetime check. Exact
+partial model contracts and separate R/C experiment admission do not establish
+board or full-chain validity. Normal C remains unchanged. See
+[M8 design and limits](M8_LOOP_MODEL.md); no concurrent pipeline is enabled.

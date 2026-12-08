@@ -158,7 +158,7 @@ def lower_bound_model_text(program, plan, contract, context, validation, referen
           'unbound':[], 'meaning':'scoped model experiment text; compilation and execution require separate admission'}
     return QuarantinedRVCandidate(json.dumps(data,sort_keys=True)),ctx,v
 
-def check_ir_scope(original, addressed):
+def check_ir_scope(original, addressed, *, max_iterations=1):
     """Conservative input grammar. Do not silently fold unsupported control."""
     from tvm import tir
     if len(original.functions) != 1 or len(addressed.functions) != 1:
@@ -170,7 +170,8 @@ def check_ir_scope(original, addressed):
             for s in n.seq: walk(s)
         elif isinstance(n, tir.For):
             if (n.kind not in (tir.ForKind.SERIAL, tir.ForKind.UNROLLED) or n.thread_binding is not None or
-                    n.annotations or not literal(n.min, 0) or not literal(n.extent, 1)):
+                    n.annotations or not literal(n.min, 0) or not isinstance(n.extent, tir.IntImm) or
+                    not 1 <= int(n.extent.value) <= max_iterations):
                 raise ValueError('pilot requires one static iteration and single core')
             walk(n.body)
         elif isinstance(n, tir.BlockRealize):

@@ -61,7 +61,7 @@ Map<String, ObjectRef> BuildTileLangTPUObserved(IRModule mod, Target target, boo
   if (draft.defined()) {
     // Unconditional, first directive: even defining the placeholder parameters
     // cannot turn this artifact into a compilable kernel.
-    if (std::string(draft.value()[2].at("rule")) == "rvt-model-serial-copy-v1") {
+    if (std::string(draft.value()[2].at("rule")) != "rvt-global-unbound-v1") {
       source = String("#ifndef TILELANG_RV_EXPLICIT_PRIVATE_BUILD\n"
                       "#error TILELANG_RV_BOUND_TEXT_REQUIRES_PRIVATE_BUILD_ADMISSION\n"
                       "#endif\n") + source;
@@ -98,6 +98,16 @@ TVM_REGISTER_GLOBAL("target.describe.tilelang_rv_model_bound_text")
       ICHECK_EQ(events.size(), 6U);
       ICHECK_EQ(std::string(events[2].at("rule")), "rvt-model-serial-copy-v1");
       ICHECK_EQ(std::string(events[5].at("rule")), "rvt-model-serial-copy-v1");
+      return BuildTileLangTPUObserved(mod, target, true, events);
+    });
+
+// Finite serial loop text: a separate rule; old single-tile APIs stay strict.
+TVM_REGISTER_GLOBAL("target.describe.tilelang_rv_model_loop_text")
+    .set_body_typed([](IRModule mod, Target target, Array<Map<String, String>> events) {
+      ICHECK_GE(events.size(), 7U);
+      ICHECK_LE(events.size(), 49U);
+      ICHECK_EQ(events.size() % 6, 1U);
+      ICHECK_EQ(std::string(events[2].at("rule")), "rvt-model-loop-copy-v1");
       return BuildTileLangTPUObserved(mod, target, true, events);
     });
 
