@@ -125,3 +125,15 @@ admission remains UNKNOWN; no real guarantee provider or executable mapping is
 enabled. See [M5 design and limits](M5_EVIDENCE_AND_MAPPING.md). Synthetic mapping
 tests consume automatically proposed M4 plans and retain separate host/device
 visibility and reuse rights. All five diagnostic modes preserve C byte-for-byte.
+
+## M6 serial lowering prototype
+
+`rv_lowering_preview="draft"` is opt-in and returns a separate, unadmitted
+Copy-only text artifact with unbound wait parameters and an unconditional compile
+rejection. The public plan drives native addressed-IR emission; an independent
+checker inspects the actual candidate C. Default full-chain validation still
+requires host visibility; an explicit kernel context exports bound host
+obligations without hiding pending kernel uses. Normal C remains byte-identical
+in all diagnostic modes. See [M6 scope and boundary](M6_SERIAL_LOWERING.md).
+No real guarantee provider, executable candidate, SDK build or device entry is
+enabled by this prototype.

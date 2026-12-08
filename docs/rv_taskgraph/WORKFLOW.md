@@ -4,7 +4,7 @@
 * `upstream`: `https://github.com/TongmingLAIC/tilelang-tpu.git`.
 * `baseline/sg2260e-rv-77401cb6`: immutable fixed upstream RV starting commit.
 * `feature/rv-taskgraph-pipeline`: ordinary additive development commits.
-* Future upstream PR target: `feature/sg2260e-rv-support`. M0–M5 create no PR.
+* Future upstream PR target: `feature/sg2260e-rv-support`. M0–M6 create no PR.
 
 Keep checkout, private evidence and build directories separate. Do not modify
 an unrelated dirty worktree or use its generated library without identity/ABI
@@ -94,3 +94,15 @@ Do not treat a source digest, wrapper observation or self-written evidence label
 as a hardware guarantee. Mapping snapshots are non-executable. Recheck after
 program/plan/contract/resource/evidence/rule/C/provenance changes; never replace
 a selective wait with a global name while keeping the old validation result.
+
+M6 `test_rv_lowering_integration.py` accepts the same guarded CPU-only CLI.
+The native codegen observation changed: rebuild the affected CPU objects with
+one job and bind the resulting library identity before testing. Do not reuse an
+M5 TileLang library for the new draft FFI. Preserve the pinned TVM ABI. The unit
+entry `test_rv_validation_boundary.py` uses only the standard library.
+
+Keep candidate text outside normal executable artifact selection, and retain
+its unconditional compile rejection and unresolved parameters. Never turn a
+fresh hash or kernel-only certificate into execution permission. Recheck the
+actual candidate after every rule, evidence, code or validation-goal change.
+M6 opens no model/device or SDK compilation path and creates no upstream PR.

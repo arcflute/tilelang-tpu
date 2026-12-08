@@ -15,6 +15,7 @@ import json
 from .rv_contracts import check_contract, digest, known
 from .taskgraph import Access, native_metadata, physical_relation, region_relation
 from .rv_resources import bounds, union_bytes
+from .rv_validation_boundary import validation_goal
 
 
 @dataclass(frozen=True)
@@ -52,6 +53,9 @@ class _Checker:
         self.resources = {}
         self.metrics = {"peak_live_bytes_per_lane": 0, "peak_in_flight_tasks": 0, "wait_events": 0, "live_bytes_complete": True}
         self.value_flow = []
+        self.goal = None
+        self.handoff_outputs = []
+        self.serial_completion_proved = False
 
     def report(self, level, rule, tasks=(), storage=None, condition=None, detail=None):
         row = {"rule": rule, "tasks": list(tasks), "storage_or_state": storage,
@@ -119,6 +123,7 @@ class _Checker:
     def schemas(self):
         p, q = self.p, self.q
         self.require(all(isinstance(x, dict) for x in (p, q, self.c, self.ctx)), "input_not_mapping")
+        self.goal = validation_goal(self.ctx)
         self.require(p.get("schema") == q.get("schema") == 1, "unsupported_schema")
         self.require(q.get("compiler_only") is True and q.get("applied_to_IR") is False,
                      "plan_not_compiler_only")
@@ -397,6 +402,7 @@ class _Checker:
         facts = self.c.get("facts", {})
         async_known = known(facts.get("asynchronous"), self.c) is True
         capture = known(facts.get("configuration_capture_at_issue"), self.c)
+        serial = True
         def need(ok, rule, names, storage, condition, exact=True):
             exact = exact and all(self.unconditional(n) for n in names)
             if ok:
@@ -476,6 +482,11 @@ class _Checker:
                     continue
                 if n in issued:
                     continue  # duplicate diagnosed above; do not double reserve
+                if any(s['done'] is not True for s in issued.values()): serial = False
+                if self.goal['scope']=='kernel' and self.goal['serial_original_storage']:
+                    for prior in issued.values():
+                        need(prior['done'], 'serial_scope_predecessor_not_complete', [prior['task'], n],
+                             None, 'execution_complete before next serial issue')
                 for a, b, dependency, storage, _ in self.required:
                     if b == n and dependency == 'numerical_order':
                         need(issued.get(a, {}).get('done', False), 'numerical_predecessor_not_complete',
@@ -604,14 +615,48 @@ class _Checker:
             check_budget(event_index)
         for n, s in issued.items():
             need(s["done"], "completion_not_established", [n], None, "execution_complete")
-            if any(a["space"] == "GMEM" and a["mode"] & 2 for a in self.tasks[n]["accesses"]):
+            if self.goal['scope']=='full_chain' and any(a["space"] == "GMEM" and a["mode"] & 2 for a in self.tasks[n]["accesses"]):
                 need(True if "host" in s["visible"] else None if s["visibility_unknown"] else False, "final_output_not_visible", [n], None, "target_visible_to:host")
+        if self.goal['scope']=='kernel':
+            # Kernel return ends local allocation/configuration ownership. These
+            # obligations cannot be transferred to the host visibility boundary.
+            for lease in leases:
+                a,s,aid=lease['access'],lease['rights'],lease['allocation']
+                if a['mode'] & 1:
+                    need(s['source_free'],'kernel_exit_pending_source',[s['task']],aid,'source_reusable')
+                if a['mode'] & 2:
+                    need(False if False in (s['done'], s['target_free']) else None if None in (s['done'], s['target_free']) else True,'kernel_exit_pending_write',[s['task']],aid,'execution_complete AND target_reusable')
+            for state,users in cfg_leases.items():
+                for s in users:
+                    need(s['cfg_free'],'kernel_exit_pending_configuration',[s['task']],state,'configuration captured or configuration_reusable')
+            for n,s in issued.items():
+                for i,a in enumerate(self.tasks[n]['accesses']):
+                    if a['space']!='GMEM' or not a['mode'] & 2: continue
+                    aid=self.q['bindings'][n][i]
+                    cells=self.cells[n,i]
+                    final_cells=None if cells is None else [list(cell) for cell in cells if contents.get((aid,cell))==('task',n)]
+                    if final_cells==[]:continue
+                    self.handoff_outputs.append({'object':a['storage'],'allocation':aid,
+                        'version':self.q['allocations'][aid]['version'],'region':a['region'],
+                        'final_cells':final_cells,'final_producer':n,'origin':self.tasks[n]['origin'],
+                        'kernel_guarantees':dict(s),'host_required':['host_visibility'] if 'host' not in s['visible'] else [],
+                        'target_reuse_before_host_overwrite':s['target_free']})
+        self.serial_completion_proved=serial and all(s['done'] is True for s in issued.values())
         self.trace.append({"kind": "final_reservations", "tasks": list(issued.values()), "released": sorted(released)})
 
     def run(self):
         if self.schemas():
             self.semantics()
             self.events()
+            if self.goal['scope']=='kernel' and self.goal['serial_original_storage']:
+                unchanged=(self.original_order and all(a['version']==0 and a['native']==self.p['objects'][a['object']]['native']
+                    for a in self.q['allocations'].values()))
+                if not unchanged:self.report('INVALID','serial_scope_storage_or_order_changed')
+                if unchanged and self.serial_completion_proved:
+                    # This is a structural demand bound, NOT a queue-capacity
+                    # fact. Other unknown resources/effects are retained.
+                    self.unknown=[r for r in self.unknown if r['rule'] not in
+                                  ('resource_unknown:outstanding_commands','outstanding_definition_unknown')]
 
 
 def verify_plan(program, plan, contract, context):
@@ -653,5 +698,14 @@ def verify_plan(program, plan, contract, context):
                "metrics_domain": "declared finite model; not hardware timing or engine overlap",
                "outstanding_definition": "issued without established execution completion; not executing engines",
                "resource_limits": checker.resources,
+               "validation_goal": checker.goal,
+               "derived_serial_demand": {"max_outstanding":1,"hardware_capacity_claim":False,
+                   "basis":"prior operation completion proved before each issue and at exit"} if checker.serial_completion_proved else None,
                "summary": "Finite contract-relative check; no plan applied, no performance or hardware conclusion."}
+    if checker.goal and checker.goal['scope']=='kernel':
+        payload['host_handoff']={'schema':1,'inputs':list(fingerprints),'code_identity':checker.goal['code_identity'],
+            'outputs':checker.handoff_outputs,'kernel_status':payload['status'],
+            'host_status':'NO_VALID_KERNEL_HANDOFF' if checker.invalid else 'UNPROVEN' if any(x['host_required'] for x in checker.handoff_outputs) else 'ESTABLISHED_UNDER_CONTRACT_ONLY',
+            'kernel_obligations_retained':checker.unknown,'kernel_violations_retained':checker.invalid,'execution_allowed':False,'full_chain_ready':False,
+            'meaning':'kernel validation does not verify a host runtime or authorize execution'}
     return ValidationResult(json.dumps(payload, sort_keys=True), fingerprints)

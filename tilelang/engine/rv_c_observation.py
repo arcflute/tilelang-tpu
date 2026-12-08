@@ -75,7 +75,7 @@ def _number(expr, env):
     return visit(tree)
 
 
-def inspect_c(program, code):
+def inspect_c(program, code, *, stage_waits=False):
     """Independently relate actual final calls/arguments to IR and native data."""
     bad, gaps, instances = [], [], {}
     result = {'violations': bad, 'obligations': gaps, 'instances': instances, 'structure': 'UNKNOWN'}
@@ -173,7 +173,7 @@ def inspect_c(program, code):
             raise UnsupportedC('unrecognized lane mask setup')
         for call in actual_calls:
             if any(lo <= call['offset'] < hi for lo,hi in spans.values()): continue
-            if call['name'] != 'rvt_cfg_lanemask': bad.append('unmatched_actual_RV_call:' + call['name'])
+            if call['name'] != 'rvt_cfg_lanemask' and not (stage_waits and call['name']=='rvt_sync_i'): bad.append('unmatched_actual_RV_call:' + call['name'])
         wrapper = source[end+1:]
         wrapper_calls = calls(wrapper)
         starts = [c for c in wrapper_calls if c['name']=='rvt_kernel_start']
@@ -199,6 +199,9 @@ def inspect_c(program, code):
         if starts[0]['args']!=[''] or len(waits[0]['args'])!=2:
             raise UnsupportedC('wrapper call argument format')
         result['wrapper_wait'] = waits[0]
+        result['function_body_offset'] = begin+1
+        result['wrapper_offset'] = end+1
+        result['body_waits'] = [c for c in actual_calls if c['name']=='rvt_sync_i']
         expected_order = []
         origins = sorted(spans,key=lambda k:spans[k][0])
         if loop:

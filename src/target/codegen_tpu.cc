@@ -62,6 +62,35 @@ void CodeGenTileLangTPU::RecordRVEvent(Map<String, String> event) {
   rv_events_.push_back(event);
 }
 
+void CodeGenTileLangTPU::EnableRVDraft(const Array<Map<String, String>>& events) {
+  ICHECK_EQ(target_programming_model_, "rv");
+  // Public-plan lowering currently admits only configure/issue/wait groups,
+  // with original-order Copy and one wait per group. No scheduling here.
+  ICHECK_EQ(events.size(), 6U);
+  for (size_t i = 0; i < events.size(); ++i) {
+    const auto& e = events[i];
+    const std::string kind = e.at("kind");
+    ICHECK_EQ(kind, i % 3 == 0 ? "configure" : i % 3 == 1 ? "issue" : "wait");
+    if (kind == "wait") {
+      ICHECK_EQ(std::string(e.at("rule")), "rvt-global-unbound-v1");
+      ICHECK_EQ(std::string(e.at("tag")), "TILELANG_RV_UNBOUND_TAG_" + std::to_string(i / 3));
+      ICHECK_EQ(std::string(e.at("engine")), "TILELANG_RV_UNBOUND_ENGINE_" + std::to_string(i / 3));
+    }
+  }
+  rv_draft_ = true;
+  rv_draft_events_ = events;
+  EnableRVExplain();
+}
+
+void CodeGenTileLangTPU::EmitRVDraftWait(size_t index) {
+  const auto& e = rv_draft_events_[index];
+  PrintIndent();
+  stream << "rvt_sync_i(" << e.at("tag") << ", " << e.at("engine") << ");\n";
+  RecordRVEvent({{"kind", "candidate_wait"}, {"plan_index", std::to_string(index)},
+                 {"rule", e.at("rule")}, {"tag", e.at("tag")}, {"engine", e.at("engine")},
+                 {"binding", "UNBOUND"}});
+}
+
 void CodeGenTileLangTPU::PrintFuncPrefix(std::ostream &) {}
 
 class TPUExternUsageExtractor : public tir::StmtExprVisitor {
@@ -629,6 +658,7 @@ void CodeGenTileLangTPU::VisitExpr_(const CallNode *op, std::ostream &os) {
     observation.finish = [this, previous, operation, start]() {
       RecordRVEvent({{"kind", "operation"}, {"operation", operation},
                      {"emitted_c", stream.str().substr(start)}});
+      if (rv_draft_ && rv_task_index_ == 1) EmitRVDraftWait(2);
       rv_task_id_ = previous;
     };
   }
@@ -706,6 +736,13 @@ void CodeGenTileLangTPU::VisitExpr_(const CallNode *op, std::ostream &os) {
     const auto *op_name_node = op->args[0].as<StringImmNode>();
     ICHECK(op_name_node) << "TPU call_extern function name must be a StringImm";
     std::string op_name = op_name_node->value;
+    if (rv_draft_) {
+      ICHECK_EQ(op_name, "tl.tpu.copy") << "RV lowering draft supports Copy only";
+      ICHECK_LE(rv_task_index_, 2);
+      const size_t i = (rv_task_index_ - 1) * 3;
+      ICHECK_EQ(std::string(rv_draft_events_[i].at("task")), rv_task_id_);
+      ICHECK_EQ(std::string(rv_draft_events_[i + 1].at("task")), rv_task_id_);
+    }
     ICHECK(op_name.rfind("ppl.", 0) != 0)
         << "The internal ppl.* TIR ABI has been removed; use tl.tpu.* for "
            "portable core operations or tl.tpukernel.* for TPU-Kernel-only "
@@ -1818,6 +1855,9 @@ void CodeGenTileLangTPU::AddFunction(const PrimFunc &f) {
   }
   if (target_programming_model_ == "tpukernel") {
     this->stream << "  tpu_poll();\n";
+  } else if (rv_draft_) {
+    ICHECK_EQ(rv_task_index_, 2);
+    EmitRVDraftWait(5);
   } else if (use_compiler_owned_rv_lifecycle) {
     this->stream << "  rvt_sync_i(0xdeadbeef, 0);\n";
     RecordRVEvent({{"kind", "lifecycle"}, {"position", "after_function"},

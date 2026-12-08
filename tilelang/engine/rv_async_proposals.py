@@ -13,6 +13,7 @@ from .rv_resources import bounds, union_bytes
 from .rv_plan_proposals import _Stop, _flow, _family, _events, synthetic_projection
 from .rv_plan_verify import verify_plan
 from .taskgraph import native_metadata, region_relation
+from .rv_validation_boundary import validation_goal
 
 
 class _Blocked(Exception):
@@ -22,9 +23,10 @@ class _Blocked(Exception):
 
 class _Builder:
     """Producer state: issued != completed != reusable != dead logical value."""
-    def __init__(self, program, baseline, contract, resource, policy, max_steps):
+    def __init__(self, program, baseline, contract, resource, policy, max_steps, goal):
         self.p, self.q, self.c, self.r = program, deepcopy(baseline), contract, resource
         self.policy, self.max_steps, self.steps = policy, max_steps, 0
+        self.visibility_consumers = {'device'} if goal['scope']=='kernel' else {'device','host'}
         self.tasks = {t['name']: t for t in program['tasks']}
         self.names = list(self.tasks)
         self.reads, self.uses, self.writes = _flow(program)
@@ -88,7 +90,7 @@ class _Builder:
                     all(t['resource'] in rule['classes'] for t in self.tasks.values()) and
                     all(known(rule['facts'].get(k), self.c) is True for k in
                         ('execution_complete', 'source_reusable', 'target_reusable', 'configuration_reusable')) and
-                    set(known(rule['facts'].get('target_visible_to'), self.c) or ()) >= {'device', 'host'}):
+                    set(known(rule['facts'].get('target_visible_to'), self.c) or ()) >= self.visibility_consumers):
                 return name
         raise _Stop('wait_rights_or_granularity_unavailable')
 
@@ -232,7 +234,7 @@ class _Builder:
 
     def fully_reusable(self, n):
         s = self.rights[n]
-        return all(s[k] is True for k in ('complete', 'source', 'target', 'config')) and {'host', 'device'} <= set(s['visible'])
+        return all(s[k] is True for k in ('complete', 'source', 'target', 'config')) and self.visibility_consumers <= set(s['visible'])
 
     def issue(self, name, fit, record=True):
         bindings, allocs, self.slots, self.locations, self.remaining, accesses, occupied, pressure = fit
@@ -364,7 +366,7 @@ def propose_async_plans(program, contract, context, *, max_candidates=3, max_ste
                 raise _Stop('resource_or_contract_unavailable:' + ','.join(bad + gaps + cbad + cgaps))
             if program['obligations']:
                 raise _Stop('unresolved_program_obligations')
-            q, notes = _Builder(program, baseline, contract, resource, policy, max_steps).generate()
+            q, notes = _Builder(program, baseline, contract, resource, policy, max_steps, validation_goal(context)).generate()
             append(policy, q, notes)
         except _Stop as exc:
             out['stopped'].append({'strategy': policy, 'reason': str(exc), 'fallback': 'original_path_unapplied'})

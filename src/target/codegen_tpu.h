@@ -47,6 +47,8 @@ public:
   std::string Finish();
   // Per-codegen-instance, opt-in observation; never writes to the C stream.
   void EnableRVExplain() { rv_explain_ = true; }
+  // Separate, non-executable prototype entry. Never enabled by normal codegen.
+  void EnableRVDraft(const Array<Map<String, String>>& events);
   Array<Map<String, String>> RVEvents() const { return rv_events_; }
   void RecordRVEvent(Map<String, String> event);
 
@@ -100,6 +102,9 @@ private:
   std::string rv_task_id_;
   std::string rv_function_;
   Array<Map<String, String>> rv_events_;
+  bool rv_draft_{false};
+  Array<Map<String, String>> rv_draft_events_;
+  void EmitRVDraftWait(size_t index);
   struct SemanticTensorOperand {
     const VarNode *data_var{nullptr};
     std::string descriptor;

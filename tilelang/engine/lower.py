@@ -931,6 +931,7 @@ def lower(
     rv_plan_preview_limits: Optional[dict] = None,
     rv_mapping_preview: str = "off",
     rv_mapping_source_identity: Optional[dict] = None,
+    rv_lowering_preview: str = "off",
 ) -> CompiledArtifact:
     '''
         enable_host_codegen: whether to enable host codegen, default is False, as we have our
@@ -939,6 +940,10 @@ def lower(
         own device codegen implementation in jit.
     '''
 
+    if rv_lowering_preview not in ("off", "draft"):
+        raise ValueError("rv_lowering_preview only supports off or quarantined draft; no apply mode")
+    if rv_lowering_preview != "off" and rv_taskgraph != "explain":
+        raise ValueError("lowering draft requires rv_taskgraph=explain")
     if rv_mapping_preview not in ("off", "describe"):
         raise ValueError("rv_mapping_preview must be off or describe (non-executable diagnostic)")
     if rv_mapping_preview != "off" and rv_taskgraph != "explain":
@@ -1023,6 +1028,10 @@ def lower(
             if rv_mapping_preview != "off":
                 from tilelang.engine.rv_backend_mapping import preview_safely as mapping_preview
                 rv_analysis["mapping_preview"] = mapping_preview(rv_analysis, kernel_source, rv_mapping_source_identity)
+            if rv_lowering_preview == "draft":
+                from tilelang.engine.rv_serial_lowering import preview_safely as lowering_preview
+                rv_analysis["lowering_preview"] = lowering_preview(
+                    rv_analysis, kernel_source, rv_original_module, mod, target, rv_mapping_source_identity)
         else:
             kernel_source = tvm._ffi.get_global_func("target.build.tilelang_tpu")(mod, target)
         return CompiledArtifact(
