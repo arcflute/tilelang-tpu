@@ -132,6 +132,32 @@ def lower_candidate(program, plan, contract, context, validation, reference, evi
     return QuarantinedRVCandidate(json.dumps(data, sort_keys=True)), final_context, final_validation
 
 
+
+def lower_bound_model_text(program, plan, contract, context, validation, reference, evidence, rules, emit):
+    """Separate model text entry. The old unbound rule/export is unchanged."""
+    from .rv_model_binding import validate_bound_rules, MODEL_GUARD
+    require_current(program, plan, contract, context, validation)
+    validate_bound_rules(rules, program['scope'])
+    native_events=[]
+    for i,e in enumerate(plan['events']):
+        row={'kind':e['kind']}
+        if e['kind']=='wait': row.update(rule=rules['version'], **rules['parameters'][i//3])
+        else: row['task']=e['task']
+        native_events.append(row)
+    emitted=emit(native_events);text=str(emitted['source'])
+    if not text.startswith(MODEL_GUARD): raise ValueError('missing native private-build guard')
+    code_identity={'reference_C':raw_sha(reference['source']), 'candidate_C':raw_sha(text),
+                   'rules':digest(rules), 'evidence':digest(evidence), 'producer':digest(reference['producer'])}
+    ctx=kernel_context(context,code_identity=code_identity,serial_original_storage=True)
+    v=verify_plan(program,plan,contract,ctx)
+    data={'schema':1,'kind':'BOUND_MODEL_TEXT','candidate_source':text,'candidate_sha256':raw_sha(text),
+          'parameters_bound':True,'executable':False,'execution_allowed':False,'automatic_application_allowed':False,
+          'inputs':[digest(x) for x in (program,plan,contract,ctx,reference,evidence,rules)],
+          'code_identity':code_identity,'validation':v.as_dict(),'host_handoff':v.as_dict().get('host_handoff'),
+          'native_events':[{str(k):str(v) for k,v in e.items()} for e in emitted['events']],
+          'unbound':[], 'meaning':'scoped model experiment text; compilation and execution require separate admission'}
+    return QuarantinedRVCandidate(json.dumps(data,sort_keys=True)),ctx,v
+
 def check_ir_scope(original, addressed):
     """Conservative input grammar. Do not silently fold unsupported control."""
     from tvm import tir
@@ -199,3 +225,31 @@ def preview_safely(analysis, reference_source, original, addressed, target, sour
         return {'status': 'lowering_not_available', 'compiler_only': True, 'applied_to_IR': False,
                 'execution_allowed': False, 'original_C_fallback': True,
                 'diagnostics': [type(exc).__name__ + ': ' + str(exc)]}
+
+
+def preview_model_text_safely(analysis, source, original, addressed, target, source_identity, builds):
+    """Actual compile-chain diagnostic. Never selects SDK build/runtime paths."""
+    try:
+        import tvm
+        from .rv_model_binding import model_inputs, bound_rules
+        from .rv_lowering_check import check_candidate
+        check_ir_scope(original,addressed)
+        p,c,ctx=model_inputs(analysis['lifecycle'],analysis['verification_context'],builds)
+        q=serial_plan(p)
+        reference={'source':source,'events':analysis['emission_events'],'format':'rv-copy-add-C-v1',
+                   'producer':{'identity':deepcopy(source_identity),'addressed_IR':digest(addressed.script()),
+                               'input_IR':digest(original.script()),'original_scope':deepcopy(analysis['lifecycle']['scope'])}}
+        evidence=collect_evidence(p,c,ctx,code=reference).as_dict()
+        rules=bound_rules(p['scope'],builds)
+        ctx=kernel_context(ctx,code_identity={'reference_C':raw_sha(source)},serial_original_storage=True)
+        v=verify_plan(p,q,c,ctx)
+        emit=tvm._ffi.get_global_func('target.describe.tilelang_rv_model_bound_text')
+        candidate,ctx,v=lower_bound_model_text(p,q,c,ctx,v,reference,evidence,rules,
+                                              lambda events:emit(addressed,target,events))
+        checked=check_candidate(p,q,c,ctx,v,reference,evidence,rules,candidate)
+        return {'status':'BOUND_MODEL_TEXT','program':p,'contract':c,'context':ctx,'plan':q,
+                'reference':reference,'evidence':evidence,'rules':rules,'candidate':candidate.as_dict(),'check':checked,
+                'compiler_only':True,'execution_allowed':False,'hardware_allowed':False,'original_C_fallback':True}
+    except Exception as exc:
+        return {'status':'lowering_not_available','execution_allowed':False,'original_C_fallback':True,
+                'diagnostics':[type(exc).__name__+': '+str(exc)]}

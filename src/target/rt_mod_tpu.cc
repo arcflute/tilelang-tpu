@@ -61,7 +61,13 @@ Map<String, ObjectRef> BuildTileLangTPUObserved(IRModule mod, Target target, boo
   if (draft.defined()) {
     // Unconditional, first directive: even defining the placeholder parameters
     // cannot turn this artifact into a compilable kernel.
-    source = String("#error TILELANG_RV_UNADMITTED_CANDIDATE_DO_NOT_COMPILE\n") + source;
+    if (std::string(draft.value()[2].at("rule")) == "rvt-model-serial-copy-v1") {
+      source = String("#ifndef TILELANG_RV_EXPLICIT_PRIVATE_BUILD\n"
+                      "#error TILELANG_RV_BOUND_TEXT_REQUIRES_PRIVATE_BUILD_ADMISSION\n"
+                      "#endif\n") + source;
+    } else {
+      source = String("#error TILELANG_RV_UNADMITTED_CANDIDATE_DO_NOT_COMPILE\n") + source;
+    }
   }
   return {{"source", source}, {"events", cg.RVEvents()}};
 }
@@ -80,6 +86,18 @@ TVM_REGISTER_GLOBAL("target.build.tilelang_tpu")
 
 TVM_REGISTER_GLOBAL("target.describe.tilelang_rv_lowering_draft")
     .set_body_typed([](IRModule mod, Target target, Array<Map<String, String>> events) {
+      ICHECK_EQ(events.size(), 6U);
+      ICHECK_EQ(std::string(events[2].at("rule")), "rvt-global-unbound-v1");
+      ICHECK_EQ(std::string(events[5].at("rule")), "rvt-global-unbound-v1");
+      return BuildTileLangTPUObserved(mod, target, true, events);
+    });
+
+// Explicit text export only. Not reachable through normal kernel_source.
+TVM_REGISTER_GLOBAL("target.describe.tilelang_rv_model_bound_text")
+    .set_body_typed([](IRModule mod, Target target, Array<Map<String, String>> events) {
+      ICHECK_EQ(events.size(), 6U);
+      ICHECK_EQ(std::string(events[2].at("rule")), "rvt-model-serial-copy-v1");
+      ICHECK_EQ(std::string(events[5].at("rule")), "rvt-model-serial-copy-v1");
       return BuildTileLangTPUObserved(mod, target, true, events);
     });
 

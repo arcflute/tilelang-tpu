@@ -72,9 +72,16 @@ void CodeGenTileLangTPU::EnableRVDraft(const Array<Map<String, String>>& events)
     const std::string kind = e.at("kind");
     ICHECK_EQ(kind, i % 3 == 0 ? "configure" : i % 3 == 1 ? "issue" : "wait");
     if (kind == "wait") {
-      ICHECK_EQ(std::string(e.at("rule")), "rvt-global-unbound-v1");
-      ICHECK_EQ(std::string(e.at("tag")), "TILELANG_RV_UNBOUND_TAG_" + std::to_string(i / 3));
-      ICHECK_EQ(std::string(e.at("engine")), "TILELANG_RV_UNBOUND_ENGINE_" + std::to_string(i / 3));
+      if (std::string(e.at("rule")) == "rvt-model-serial-copy-v1") {
+        // Separate experimental format, not a hardware completion contract.
+        ICHECK_EQ(std::string(e.at("tag")), "3735928559");
+        ICHECK_EQ(std::string(e.at("engine")), "0");
+      } else {
+        ICHECK_EQ(std::string(e.at("rule")), "rvt-global-unbound-v1");
+        ICHECK_EQ(std::string(e.at("tag")), "TILELANG_RV_UNBOUND_TAG_" + std::to_string(i / 3));
+        ICHECK_EQ(std::string(e.at("engine")), "TILELANG_RV_UNBOUND_ENGINE_" + std::to_string(i / 3));
+      }
+      ICHECK_EQ(std::string(e.at("rule")), std::string(events[2].at("rule")));
     }
   }
   rv_draft_ = true;
@@ -88,7 +95,7 @@ void CodeGenTileLangTPU::EmitRVDraftWait(size_t index) {
   stream << "rvt_sync_i(" << e.at("tag") << ", " << e.at("engine") << ");\n";
   RecordRVEvent({{"kind", "candidate_wait"}, {"plan_index", std::to_string(index)},
                  {"rule", e.at("rule")}, {"tag", e.at("tag")}, {"engine", e.at("engine")},
-                 {"binding", "UNBOUND"}});
+                 {"binding", std::string(e.at("rule")) == "rvt-model-serial-copy-v1" ? "MODEL_ONLY" : "UNBOUND"}});
 }
 
 void CodeGenTileLangTPU::PrintFuncPrefix(std::ostream &) {}

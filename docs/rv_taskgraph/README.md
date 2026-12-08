@@ -1,4 +1,4 @@
-# RV task graph project: M0–M5
+# RV task graph project: M0–M7
 
 This project targets the BM1690E / SG2260E RV programming model. M1 provides
 **analysis infrastructure only**. M2 adds finite contract-relative plan checking
@@ -137,3 +137,12 @@ obligations without hiding pending kernel uses. Normal C remains byte-identical
 in all diagnostic modes. See [M6 scope and boundary](M6_SERIAL_LOWERING.md).
 No real guarantee provider, executable candidate, SDK build or device entry is
 enabled by this prototype.
+
+## M7 serial Copy model text
+
+The opt-in `rv_lowering_preview="model_text"` binds a separate model-only rule
+against exact reviewed build identities. Public events drive native emission;
+an independent checker inspects the resulting C. Default C and the original
+unbound draft remain unchanged. Compilation, isolated experiment admission,
+kernel semantics and host obligations are separate decisions. See
+[M7 design and limits](M7_MODEL_BINDING.md). No hardware or concurrency mode is enabled.

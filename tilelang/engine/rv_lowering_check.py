@@ -53,11 +53,16 @@ def check_candidate(program, plan, contract, context, validation, reference, evi
         if digest(d.get('validation')) != digest(fv): bad.append('candidate_validation_mismatch')
         if check_handoff(program, plan, contract, context, fresh, d.get('host_handoff'))['status'] != 'BOUND_HANDOFF':
             bad.append('missing_or_changed_host_handoff')
-        if (d.get('kind') != 'QUARANTINED_RV_DRAFT' or d.get('schema') != 1 or
-                any(d.get(k) is not False for k in ('parameters_bound', 'executable', 'execution_allowed', 'automatic_application_allowed'))):
+        bound = rules.get('version') == 'rvt-model-serial-copy-v1'
+        if (d.get('kind') != ('BOUND_MODEL_TEXT' if bound else 'QUARANTINED_RV_DRAFT') or d.get('schema') != 1 or
+                any(d.get(k) is not False for k in ('executable', 'execution_allowed', 'automatic_application_allowed'))):
             bad.append('quarantine_metadata_changed')
+        if d.get('parameters_bound') is not bound: bad.append('parameter_binding_metadata_changed')
         text = d['candidate_source']
         guard = '#error TILELANG_RV_UNADMITTED_CANDIDATE_DO_NOT_COMPILE\n'
+        if bound:
+            from .rv_model_binding import MODEL_GUARD
+            guard=MODEL_GUARD
         if not text.startswith(guard): bad.append('missing_unconditional_compile_rejection')
         if d.get('candidate_sha256') != raw_sha(text): bad.append('candidate_C_hash_changed')
         expected_code = {'reference_C': raw_sha(reference['source']), 'candidate_C': raw_sha(text),
@@ -69,7 +74,15 @@ def check_candidate(program, plan, contract, context, validation, reference, evi
             'api_observed': 'rvt_sync_i', 'coverage_requested': 'all_prior_tasks', 'coverage_admitted': None,
             'tag_rule': None, 'engine_rule': None, 'semantic_provider': None, 'parameters': parameters,
             'status': 'UNBOUND', 'execution_allowed': False}
-        if digest(rules) != digest(expected_rules) or d.get('unbound') != parameters:
+        if bound:
+            from .rv_model_binding import bound_rules, validate_bound_rules
+            try:
+                validate_bound_rules(rules,program['scope'])
+                expected_rules=bound_rules(program['scope'],rules.get('builds'))
+                parameters=expected_rules['parameters']
+            except (ValueError,TypeError):
+                bad.append('unreviewed_model_rule')
+        if digest(rules) != digest(expected_rules) or d.get('unbound') != ([] if bound else parameters):
             bad.append('unadmitted_rule_or_parameter_binding')
         ts = program['tasks']; names = [t['name'] for t in ts]
         if len(ts) != 2 or len(set(names)) != 2: raise UnsupportedC('two unique task instances required')
@@ -136,7 +149,7 @@ def check_candidate(program, plan, contract, context, validation, reference, evi
         if len(native_waits) != 2: bad.append('native_wait_observation_missing')
         for i, e in enumerate(native_waits[:2]):
             if any(e.get(k) != v for k, v in dict(parameters[i], plan_index=str(2+3*i),
-                rule='rvt-global-unbound-v1', binding='UNBOUND').items()): bad.append('native_wait_observation_mismatch')
+                rule=rules['version'], binding='MODEL_ONLY' if bound else 'UNBOUND').items()): bad.append('native_wait_observation_mismatch')
         out['guarantee_requirements'] = [
             {'before': 'second issue', 'right': 'execution_complete', 'tasks': names[:1],
              'reason': 'serial pilot requires completion, not just submission order'},
@@ -154,8 +167,9 @@ def check_candidate(program, plan, contract, context, validation, reference, evi
             {'right': 'physical_engine_parallelism/queue_depth', 'reason': 'serial completion structure only; no physical capacity fact invented'}]
         out['kernel_validation'] = fv['status']
         out['host_handoff'] = d.get('host_handoff')
-        out['structure'] = 'MISMATCH' if bad else 'UNKNOWN' if gaps else 'MATCHED_UNBOUND_WAIT_DRAFT'
-        gaps.extend(['wait tag/engine ownership, coverage and reuse are UNBOUND',
+        out['structure'] = 'MISMATCH' if bad else 'UNKNOWN' if gaps else 'MATCHED_BOUND_MODEL_TEXT' if bound else 'MATCHED_UNBOUND_WAIT_DRAFT'
+        out['complete_compilable_C'] = bool(bound and not bad and not gaps)
+        gaps.extend(['model parameters bound; hardware ownership/reuse remain unadmitted' if bound else 'wait tag/engine ownership, coverage and reuse are UNBOUND',
                      'reference observations do not admit source release/device visibility/configuration reuse',
                      'host runtime visibility is a separate unclosed handoff; no host runtime inspected'])
     except (KeyError, ValueError, TypeError, AttributeError, IndexError) as exc:
