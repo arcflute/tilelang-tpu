@@ -66,17 +66,19 @@ void CodeGenTileLangTPU::EnableRVDraft(const Array<Map<String, String>>& events)
   ICHECK_EQ(target_programming_model_, "rv");
   // Public-plan lowering currently admits only configure/issue/wait groups,
   // with original-order Copy and one wait per group. No scheduling here.
-  const bool loop = events.size() != 6U;
+  ICHECK_GE(events.size(), 6U);
+  const bool tail_elided = std::string(events[2].at("rule")) == "rvt-model-loop-tail-elision-v1";
+  const bool loop = tail_elided || events.size() != 6U;
   if (loop) {
-    ICHECK_GE(events.size(), 7U);
-    ICHECK_LE(events.size(), 49U);
-    ICHECK_EQ(events.size() % 6, 1U);
+    ICHECK_GE(events.size(), tail_elided ? 6U : 7U);
+    ICHECK_LE(events.size(), tail_elided ? 48U : 49U);
+    ICHECK_EQ(events.size() % 6, tail_elided ? 0U : 1U);
     ICHECK_EQ(std::string(events.back().at("kind")), "wait");
   }
   for (size_t i = 0; i < events.size(); ++i) {
     const auto& e = events[i];
     const std::string kind = e.at("kind");
-    ICHECK_EQ(kind, loop && i + 1 == events.size() ? "wait" :
+    ICHECK_EQ(kind, loop && !tail_elided && i + 1 == events.size() ? "wait" :
                        i % 3 == 0 ? "configure" : i % 3 == 1 ? "issue" : "wait");
     if (loop && kind != "wait") {
       ICHECK_EQ(std::string(e.at("iteration")), std::to_string(i / 6));
@@ -84,7 +86,8 @@ void CodeGenTileLangTPU::EnableRVDraft(const Array<Map<String, String>>& events)
       ICHECK_EQ(std::string(e.at("task")), std::string(events[(i / 3) * 3].at("task")));
     }
     if (kind == "wait") {
-      if (loop) ICHECK_EQ(std::string(e.at("rule")), "rvt-model-loop-copy-v1");
+      if (loop) ICHECK_EQ(std::string(e.at("rule")), tail_elided ?
+                        "rvt-model-loop-tail-elision-v1" : "rvt-model-loop-copy-v1");
       if (loop || std::string(e.at("rule")) == "rvt-model-serial-copy-v1") {
         // Separate experimental format, not a hardware completion contract.
         ICHECK_EQ(std::string(e.at("tag")), "3735928559");
@@ -679,7 +682,8 @@ void CodeGenTileLangTPU::VisitExpr_(const CallNode *op, std::ostream &os) {
       RecordRVEvent({{"kind", "operation"}, {"operation", operation},
                      {"emitted_c", stream.str().substr(start)}});
       if (rv_draft_) {
-        if (rv_draft_events_.size() != 6U) EmitRVDraftWait((rv_task_index_ - 1) * 3 + 2);
+        if (rv_draft_events_.size() != 6U || std::string(rv_draft_events_[2].at("rule")) == "rvt-model-loop-tail-elision-v1")
+          EmitRVDraftWait((rv_task_index_ - 1) * 3 + 2);
         else if (rv_task_index_ == 1) EmitRVDraftWait(2);
       }
       rv_task_id_ = previous;
@@ -763,8 +767,10 @@ void CodeGenTileLangTPU::VisitExpr_(const CallNode *op, std::ostream &os) {
       ICHECK_EQ(op_name, "tl.tpu.copy") << "RV lowering draft supports Copy only";
       ICHECK_LE(rv_task_index_, 2);
       const size_t i = (rv_task_index_ - 1) * 3;
-      ICHECK_EQ(std::string(rv_draft_events_[i].at(rv_draft_events_.size() == 6U ? "task" : "origin")), rv_task_id_);
-      ICHECK_EQ(std::string(rv_draft_events_[i + 1].at(rv_draft_events_.size() == 6U ? "task" : "origin")), rv_task_id_);
+      const bool loop = rv_draft_events_.size() != 6U ||
+          std::string(rv_draft_events_[2].at("rule")) == "rvt-model-loop-tail-elision-v1";
+      ICHECK_EQ(std::string(rv_draft_events_[i].at(loop ? "origin" : "task")), rv_task_id_);
+      ICHECK_EQ(std::string(rv_draft_events_[i + 1].at(loop ? "origin" : "task")), rv_task_id_);
     }
     ICHECK(op_name.rfind("ppl.", 0) != 0)
         << "The internal ppl.* TIR ABI has been removed; use tl.tpu.* for "
@@ -1683,7 +1689,9 @@ void CodeGenTileLangTPU::PrintVecElemLoadExpr(DataType t, int i,
 }
 
 void CodeGenTileLangTPU::AddFunction(const PrimFunc &f) {
-  if (rv_draft_ && rv_draft_events_.size() != 6U) {
+  const bool tail_elided = rv_draft_ &&
+      std::string(rv_draft_events_[2].at("rule")) == "rvt-model-loop-tail-elision-v1";
+  if (rv_draft_ && (tail_elided || rv_draft_events_.size() != 6U)) {
     size_t extent = 1, loops = 0;
     tir::PostOrderVisit(f->body, [&](const ObjectRef& node) {
       if (const auto* op = node.as<tir::ForNode>()) {
@@ -1696,7 +1704,7 @@ void CodeGenTileLangTPU::AddFunction(const PrimFunc &f) {
       }
     });
     ICHECK_LE(loops, 1U);
-    ICHECK_EQ(extent * 6 + 1, rv_draft_events_.size());
+    ICHECK_EQ(extent * 6 + (tail_elided ? 0 : 1), rv_draft_events_.size());
   }
   if (rv_explain_) {
     rv_function_ = f->GetAttr<String>(tvm::attr::kGlobalSymbol).value();
@@ -1895,7 +1903,7 @@ void CodeGenTileLangTPU::AddFunction(const PrimFunc &f) {
     this->stream << "  tpu_poll();\n";
   } else if (rv_draft_) {
     ICHECK_EQ(rv_task_index_, 2);
-    EmitRVDraftWait(rv_draft_events_.size() - 1);
+    if (!tail_elided) EmitRVDraftWait(rv_draft_events_.size() - 1);
   } else if (use_compiler_owned_rv_lifecycle) {
     this->stream << "  rvt_sync_i(0xdeadbeef, 0);\n";
     RecordRVEvent({{"kind", "lifecycle"}, {"position", "after_function"},

@@ -111,5 +111,14 @@ TVM_REGISTER_GLOBAL("target.describe.tilelang_rv_model_loop_text")
       return BuildTileLangTPUObserved(mod, target, true, events);
     });
 
+TVM_REGISTER_GLOBAL("target.describe.tilelang_rv_model_wait_elided_text")
+    .set_body_typed([](IRModule mod, Target target, Array<Map<String, String>> events) {
+      ICHECK_GE(events.size(), 6U);
+      ICHECK_LE(events.size(), 48U);
+      ICHECK_EQ(events.size() % 6, 0U);
+      ICHECK_EQ(std::string(events[2].at("rule")), "rvt-model-loop-tail-elision-v1");
+      return BuildTileLangTPUObserved(mod, target, true, events);
+    });
+
 } // namespace codegen
 } // namespace tvm

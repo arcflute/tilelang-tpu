@@ -1,4 +1,4 @@
-# RV task graph project: M0–M7
+# RV task graph project: M0–M9
 
 This project targets the BM1690E / SG2260E RV programming model. M1 provides
 **analysis infrastructure only**. M2 adds finite contract-relative plan checking
@@ -155,3 +155,13 @@ events feed native emission and an independent actual-C/lifetime check. Exact
 partial model contracts and separate R/C experiment admission do not establish
 board or full-chain validity. Normal C remains unchanged. See
 [M8 design and limits](M8_LOOP_MODEL.md); no concurrent pipeline is enabled.
+
+## M9 relative model tail-wait elimination
+
+`rv_lowering_preview="model_wait_elision"` produces a separate model-only
+candidate from public events. A conditional relative proof and independent
+actual-C check permit removing only the duplicate wrapper wait after the final
+body store wait. The original complete-wait candidate remains the control and
+fallback; ordinary C stays unchanged. Full kernel and host validity remain
+unclosed. See [M9 proof scope and limits](M9_WAIT_ELISION.md), including the
+explicit exclusions for runtime-failure and allocator-observation equivalence.

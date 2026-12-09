@@ -73,3 +73,35 @@ def admitted_value(f, contract):
     if any(f == x and x['status'] == 'EVIDENCE_SUPPORTED' for x in values):
         return deepcopy(f['value'])
     return None
+
+
+def repeated_wait_semantics(contract, context):
+    """Reviewed model-only *relative* behavior, separate from kernel validity.
+
+    Scope: defined, initialized model execution without interposed allocation,
+    injected runtime faults, concurrent submission or configuration writers.
+    Temporary balanced host allocation is not an observable tensor/engine effect.
+    The first successful wait joins any pending engine thread; without new work,
+    another lookup/lock/wait does not add a join or change the command counters.
+    This is NOT a statement that arbitrary waits or fault behaviors are pure.
+    """
+    if not valid_provider(contract, context):
+        raise ValueError('repeated wait requires the exact model Copy provider')
+    return {'version':'atomic-model-global-wait-repeat-v1',
+            'scope':deepcopy(contract['scope']), 'provider_digest':digest(contract),
+            'conditions':dict(CONDITIONS), 'api':'rvt_sync_i',
+            'parameters':{'tag':'3735928559','engine':'0'},
+            'implementation_basis':{
+                'builds':deepcopy(contract['provider']['builds']),
+                'symbols':['rvt_sync_i','wait_engine_done','tpu_vsdma_port_poll',
+                           'get_cur_nodechip_idx','TPUChip::getEngine','getTPUChipInstance']},
+            'wait_effects':{'command_submission':False,'counter_reset':False,
+                'tag_read_or_write':False,'configuration_write':False,
+                'vsdma':'wait_existing_counter_without_reset',
+                'engine_thread':'joined_by_first_successful_wait',
+                'temporary_allocation':'balanced_unescaped_host_snapshot'},
+            'observables':['tensor_memory','native_configuration','command_counters',
+                           'pending_engine_threads','kernel_return','host_handoff_obligations'],
+            'excluded':['allocator_call_statistics','interposition_or_fault_injection',
+                        'runtime_failure_equivalence','hardware','concurrent_external_mutation'],
+            'execution_allowed':False}

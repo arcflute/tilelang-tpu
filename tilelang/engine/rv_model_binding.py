@@ -103,7 +103,10 @@ def admit_private_build(candidate, checked, *, inputs_digest, toolchain_sha256, 
     """
     from .rv_lowering_check import check_candidate
     kind=candidate.as_dict().get('kind')
-    if kind=='BOUND_MODEL_LOOP_TEXT':
+    if kind=='BOUND_MODEL_WAIT_ELIDED_TEXT':
+        from .rv_wait_elision_check import check_wait_elision
+        fresh=check_wait_elision(*inspection_args)
+    elif kind=='BOUND_MODEL_LOOP_TEXT':
         from .rv_loop_check import check_loop_candidate
         fresh=check_loop_candidate(*inspection_args)
     else:
@@ -111,8 +114,10 @@ def admit_private_build(candidate, checked, *, inputs_digest, toolchain_sha256, 
     if digest(fresh) != digest(checked) or digest(inspection_args[-1].as_dict() if hasattr(inspection_args[-1],'as_dict') else inspection_args[-1]) != digest(candidate.as_dict()):
         raise PermissionError('stale or forged independent inspection')
     d = candidate.as_dict()
+    expected_structure={'BOUND_MODEL_WAIT_ELIDED_TEXT':'MATCHED_WAIT_ELIDED_MODEL_TEXT',
+                        'BOUND_MODEL_LOOP_TEXT':'MATCHED_BOUND_MODEL_LOOP_TEXT'}.get(kind,'MATCHED_BOUND_MODEL_TEXT')
     if (purpose not in ('model_library', 'static_cross_inspection') or
-            checked.get('structure') != ('MATCHED_BOUND_MODEL_LOOP_TEXT' if kind=='BOUND_MODEL_LOOP_TEXT' else 'MATCHED_BOUND_MODEL_TEXT') or checked.get('status') == 'INVALID' or
+            checked.get('structure') != expected_structure or checked.get('status') == 'INVALID' or
             checked.get('candidate_fingerprint') != digest(d) or
             inputs_digest != digest(checked.get('input_fingerprints')) or
             not re.fullmatch('[0-9a-f]{64}', toolchain_sha256)):

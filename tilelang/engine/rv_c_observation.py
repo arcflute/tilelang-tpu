@@ -75,7 +75,7 @@ def _number(expr, env):
     return visit(tree)
 
 
-def inspect_c(program, code, *, stage_waits=False):
+def inspect_c(program, code, *, stage_waits=False, wrapper_wait_required=True):
     """Independently relate actual final calls/arguments to IR and native data."""
     bad, gaps, instances = [], [], {}
     result = {'violations': bad, 'obligations': gaps, 'instances': instances, 'structure': 'UNKNOWN'}
@@ -179,9 +179,10 @@ def inspect_c(program, code, *, stage_waits=False):
         starts = [c for c in wrapper_calls if c['name']=='rvt_kernel_start']
         waits = [c for c in wrapper_calls if c['name']=='rvt_sync_i']
         invoke = re.search(r'\b'+re.escape(fname)+r'\((.*?)\);',wrapper,re.S)
-        if len(starts)!=1 or len(waits)!=1 or len(wrapper_calls)!=2 or not invoke:
+        expected_waits = 1 if wrapper_wait_required else 0
+        if len(starts)!=1 or len(waits)!=expected_waits or len(wrapper_calls)!=1+expected_waits or not invoke:
             raise UnsupportedC('wrapper lifecycle format')
-        if not starts[0]['offset'] < invoke.start() < waits[0]['offset']:
+        if not starts[0]['offset'] < invoke.start() or (waits and not invoke.start() < waits[0]['offset']):
             bad.append('wrapper_issue_wait_order')
         if arguments(invoke[1]) != ['api->'+name for name in param_names]: bad.append('wrapper_operand_order')
         # Keep a small explicit wrapper grammar. This is observation of this
@@ -196,10 +197,10 @@ def inspect_c(program, code, *, stage_waits=False):
         remaining=re.sub(r'tpu_kernel_api_main_inner_args_t\s*\*api\s*=\s*\(tpu_kernel_api_main_inner_args_t\*\)args\s*;', '',remaining)
         remaining=re.sub(r'\breturn\s+0\s*;', '',remaining)
         if re.sub(r'[\s;]','',remaining): raise UnsupportedC('unrecognized wrapper statement')
-        if starts[0]['args']!=[''] or len(waits[0]['args'])!=2:
+        if starts[0]['args']!=[''] or any(len(w['args'])!=2 for w in waits):
             raise UnsupportedC('wrapper call argument format')
         result['loop'] = {'variable':loop[1], 'minimum':int(loop[2]), 'extent':int(loop[3])-int(loop[2]), 'body_start':lstart, 'body_end':lend} if loop else None
-        result['wrapper_wait'] = waits[0]
+        result['wrapper_wait'] = waits[0] if waits else None
         result['function_body_offset'] = begin+1
         result['wrapper_offset'] = end+1
         result['body_waits'] = [c for c in actual_calls if c['name']=='rvt_sync_i']

@@ -4,7 +4,7 @@
 * `upstream`: `https://github.com/TongmingLAIC/tilelang-tpu.git`.
 * `baseline/sg2260e-rv-77401cb6`: immutable fixed upstream RV starting commit.
 * `feature/rv-taskgraph-pipeline`: ordinary additive development commits.
-* Future upstream PR target: `feature/sg2260e-rv-support`. M0–M8 create no PR.
+* Future upstream PR target: `feature/sg2260e-rv-support`. M0–M9 create no PR.
 
 Keep checkout, private evidence and build directories separate. Do not modify
 an unrelated dirty worktree or use its generated library without identity/ABI
@@ -109,3 +109,18 @@ its unconditional compile rejection and unresolved parameters. Never turn a
 fresh hash or kernel-only certificate into execution permission. Recheck the
 actual candidate after every rule, evidence, code or validation-goal change.
 M6 opens no model/device or SDK compilation path and creates no upstream PR.
+
+
+M9 `test_rv_wait_elision_integration.py` uses the guarded compiler-only CLI.
+Its work directory requires identity-checked starting C at
+`baseline/N{N}_W32/reference.c` and the M8 full-wait text at `candidate.c.txt`
+for N=1,2,5,8. Do not manufacture these references from the new candidate.
+It saves the current public-plan preview, actual C0/C1 and all IR stages.
+`test_rv_wait_elision.py` is a pure standard-library unit entry.
+
+Keep a relative wait proof separate from whole-kernel and host validation.
+Do not broaden its normal-execution observation scope or borrow its permission
+for hardware, other SDK builds, general failure behavior or allocator tracing.
+The C0/C1 budget domain is separate from the older R/C domain; the private
+operator owns persistent reservations before initialization and stops on the
+first failure or unknown state. No private model entry is published here.
