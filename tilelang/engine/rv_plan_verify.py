@@ -56,6 +56,7 @@ class _Checker:
         self.goal = None
         self.handoff_outputs = []
         self.serial_completion_proved = False
+        self.event_index = None
 
     def report(self, level, rule, tasks=(), storage=None, condition=None, detail=None):
         row = {"rule": rule, "tasks": list(tasks), "storage_or_state": storage,
@@ -64,6 +65,8 @@ class _Checker:
                             "iteration": self.tasks[n].get("iteration"),
                             "ir_source": self.tasks[n].get("source", {})}
                            for n in tasks if n in self.tasks]}
+        if self.ctx.get('wait_change_domain'):
+            row['event_index'] = self.event_index
         key = digest([level, rule, list(tasks), storage, condition, detail])
         if key not in self.keys:
             self.keys.add(key)
@@ -213,7 +216,12 @@ class _Checker:
         if 'provider' in self.c:
             from .rv_loop_lowering import copy_loop_geometry
             try:
-                copy_loop_geometry(p)
+                if self.c['provider'].get('version') == 'atomic-model-copy-issue-fields-v1':
+                    from .rv_copy_contracts import copy_subset
+                    if copy_subset(p) != self.c['provider']['configuration_states']:
+                        raise ValueError('configuration state identity changed')
+                else:
+                    copy_loop_geometry(p)
                 if self.c['provider']['program_digest'] != digest(p):
                     raise ValueError('program identity changed')
             except (ValueError, KeyError, TypeError, IndexError):
@@ -424,6 +432,7 @@ class _Checker:
         facts = self.c.get("facts", {})
         async_known = known(facts.get("asynchronous"), self.c) is True
         capture = known(facts.get("configuration_capture_at_issue"), self.c)
+        read_on_return = known(facts.get('configuration_read_complete_on_issue_return'), self.c)
         serial = True
         def need(ok, rule, names, storage, condition, exact=True):
             exact = exact and all(self.unconditional(n) for n in names)
@@ -484,6 +493,7 @@ class _Checker:
             if not certain:self.metrics['live_bytes_complete'] = False
             self.trace.append({'kind':'live_reservations','event':event_index,'allocations':sorted(active),'bytes_per_lane':occupied})
         for event_index, e in enumerate(self.q["events"]):
+            self.event_index = event_index
             kind = e.get("kind")
             if kind in ("issue", "configure"):
                 n = e.get("task")
@@ -515,6 +525,12 @@ class _Checker:
                              [a, n], storage, 'execution_complete for explicit original numerical order')
                 rights = {"task": n, "done": False, "source_free": False, "target_free": False,
                           "visible": [], "visibility_unknown": False, "cfg_free": capture if capture is not None else None}
+                # Events describe returned calls. Only the explicitly admitted
+                # configuration fields are released; no data/completion right
+                # follows from copying a descriptor into a command.
+                if (isinstance(read_on_return, list) and t['states'] and
+                        all(s['storage'] in read_on_return for s in t['states'])):
+                    rights['cfg_free'] = True
                 issued[n] = rights
                 for state in t["states"]:
                     if state["mode"] & 2 and configured.get(state["storage"]) != n:
@@ -639,6 +655,7 @@ class _Checker:
             else:
                 self.report("UNKNOWN", "unsupported_plan_event", detail=kind)
             check_budget(event_index)
+        self.event_index = len(self.q['events'])
         for n, s in issued.items():
             need(s["done"], "completion_not_established", [n], None, "execution_complete")
             if self.goal['scope']=='full_chain' and any(a["space"] == "GMEM" and a["mode"] & 2 for a in self.tasks[n]["accesses"]):

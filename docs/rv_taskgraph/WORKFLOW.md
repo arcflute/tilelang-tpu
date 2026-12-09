@@ -124,3 +124,13 @@ for hardware, other SDK builds, general failure behavior or allocator tracing.
 The C0/C1 budget domain is separate from the older R/C domain; the private
 operator owns persistent reservations before initialization and stops on the
 first failure or unknown state. No private model entry is published here.
+
+M10 runs no SDK compilation, model, runtime or device entry. Reuse the matched
+CPU compiler when native sources have not changed. New tests are
+`test_rv_body_wait_constraints.py` and `test_rv_body_wait_integration.py`.
+The integration CLI is the existing guarded CLI; its work directory also needs
+`baseline/lower_start.py` exported from the recorded starting commit, plus the
+identity-checked starting C fixtures described above. Never construct these
+baselines from candidate output. Keep model-only issue observations separate
+from synthetic resources, and do not turn a local configuration result into
+experiment permission. Public commits contain no SDK excerpts or private logs.

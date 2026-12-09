@@ -55,6 +55,9 @@ def model_copy_contract(program, context, builds):
 def valid_provider(contract, context=None):
     try:
         p = contract['provider']
+        if p.get('version') == 'atomic-model-copy-issue-fields-v1':
+            from .rv_copy_contracts import valid_issue_provider
+            return valid_issue_provider(contract, context)
         if digest(contract) != digest(_contract(contract['scope'], p['program_digest'], p['builds'])):
             return False
         return context is None or (context.get('domain') == 'real' and
@@ -85,7 +88,7 @@ def repeated_wait_semantics(contract, context):
     another lookup/lock/wait does not add a join or change the command counters.
     This is NOT a statement that arbitrary waits or fault behaviors are pure.
     """
-    if not valid_provider(contract, context):
+    if not valid_provider(contract, context) or contract.get('id') != PROVIDER:
         raise ValueError('repeated wait requires the exact model Copy provider')
     return {'version':'atomic-model-global-wait-repeat-v1',
             'scope':deepcopy(contract['scope']), 'provider_digest':digest(contract),

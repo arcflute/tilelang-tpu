@@ -71,7 +71,7 @@ def collect_evidence(program, contract, context, *, code=None, records=()):
         synthetic = contract['kind'] == 'synthetic' and context.get('domain') == 'synthetic_test' and f.get('status') == 'SYNTHETIC'
         policy = field == 'resources.budget_per_lane' and not synthetic
         from .rv_model_contracts import valid_provider
-        model = (valid_provider(contract,context) and contract['provider']['program_digest']==digest(program)
+        model = (not resource and valid_provider(contract,context) and contract['provider']['program_digest']==digest(program)
                  and f.get('status')=='EVIDENCE_SUPPORTED' and field!='waits.all.host_visible')
         rows.append({'id': field, 'field': field, 'value': deepcopy(f.get('value')),
                      'claim': field + ' has the separately stated value', 'operations': operations,
@@ -137,6 +137,7 @@ def admit_evidence(program, contract, context, bundle, code=None):
         elif record['kind'] == 'REVIEWED_MODEL_GUARANTEE':
             from .rv_model_contracts import valid_provider
             if (valid_provider(contract,context) and contract['provider']['program_digest']==digest(program)
+                    and not field.startswith('resources.')
                     and field in fields and fields[field]['status']=='EVIDENCE_SUPPORTED'
                     and field!='waits.all.host_visible' and source['sha256']==digest(contract)
                     and digest(record.get('value'))==digest(fields[field]['value'])):

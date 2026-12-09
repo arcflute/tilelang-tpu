@@ -10,6 +10,16 @@ from dataclasses import dataclass
 import json
 import re
 from .rv_contracts import digest
+
+
+def _reject_analysis_only(inputs):
+    """Diagnostic contracts cannot be repackaged as experiment inspection."""
+    if isinstance(inputs, dict):
+        if inputs.get('analysis_only') is True or 'wait_change_domain' in inputs:
+            raise PermissionError('body-wait analysis has no experiment permission')
+        for value in inputs.values(): _reject_analysis_only(value)
+    elif isinstance(inputs, (tuple, list)):
+        for value in inputs: _reject_analysis_only(value)
 from .rv_model_binding import check_builds, validate_bound_rules
 
 ENTRY_RULE = 'sdk-model-file-async-copy-event-v1'
@@ -39,6 +49,7 @@ def authorize_model_experiment(request, *, inspected_candidate, inspection_args)
     this API. The checked kernel remains UNKNOWN when facts are incomplete.
     Live isolation proof and binary identities are independent runner inputs.
     """
+    _reject_analysis_only(inspection_args)
     from .rv_lowering_check import check_candidate
     check_builds(request.get('builds'))
     if request.get('domain') != 'isolated_cmodel' or request.get('hardware_allowed') is not False:
@@ -116,6 +127,7 @@ class ModelCasePermit:
 
 def authorize_model_case(request, *, batch, inspected, inspection_args):
     """Separate normal-reference and loop-candidate inspection, same host recipe."""
+    _reject_analysis_only(inspection_args)
     from .rv_loop_check import check_loop_candidate, check_reference
     from .rv_evidence import raw_sha
     from .rv_lifecycle import original_plan
@@ -214,6 +226,7 @@ class WaitComparisonPermit:
 
 
 def authorize_wait_comparison(request, *, batch, inspected, inspection_args):
+    _reject_analysis_only(inspection_args)
     from .rv_wait_elision_check import check_wait_elision, _control, _rights
     from .rv_loop_lowering import copy_loop_geometry
     from .rv_model_contracts import CONDITIONS

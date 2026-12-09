@@ -165,3 +165,13 @@ body store wait. The original complete-wait candidate remains the control and
 fallback; ordinary C stays unchanged. Full kernel and host validity remain
 unclosed. See [M9 proof scope and limits](M9_WAIT_ELISION.md), including the
 explicit exclusions for runtime-failure and allocator-observation equivalence.
+
+## M10 body-wait obligations
+
+`rv_body_wait_analysis="obligations"` adds an explicitly non-executable analysis
+of wait deletion/delay and early configuration. It checks actual Copy IR/C and
+native allocations with a separate, partial model issue-field provider and the
+independent prefix verifier. Config field read completion, source release,
+visibility and command credit remain separate. All default and existing
+candidate C stays unchanged; no body-wait transformation is applied. See
+[M10 obligations and limits](M10_BODY_WAIT_OBLIGATIONS.md).

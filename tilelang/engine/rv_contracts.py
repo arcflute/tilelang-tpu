@@ -114,6 +114,10 @@ def check_contract(contract, context):
             invalid.append("invalid_fact_value:target_visible_to")
         if name == "issue_order" and v not in (None, "submission_only"):
             unknown.append("unsupported_issue_order_contract")
+        if name == 'configuration_read_complete_on_issue_return' and v is not None and (
+                not isinstance(v, list) or not all(isinstance(x, str) and x.startswith('state:') for x in v)
+                or len(set(v)) != len(v)):
+            invalid.append('invalid_configuration_read_complete_states')
     if 'provider' in contract:
         from .rv_model_contracts import valid_provider
         if not valid_provider(contract, context): invalid.append('model_provider_identity_or_conditions_mismatch')

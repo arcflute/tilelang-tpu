@@ -933,6 +933,7 @@ def lower(
     rv_mapping_source_identity: Optional[dict] = None,
     rv_lowering_preview: str = "off",
     rv_model_build_identity: Optional[dict] = None,
+    rv_body_wait_analysis: str = "off",
 ) -> CompiledArtifact:
     '''
         enable_host_codegen: whether to enable host codegen, default is False, as we have our
@@ -941,6 +942,10 @@ def lower(
         own device codegen implementation in jit.
     '''
 
+    if rv_body_wait_analysis not in ('off', 'obligations'):
+        raise ValueError('rv_body_wait_analysis is off or obligations; no apply mode')
+    if rv_body_wait_analysis != 'off' and rv_taskgraph != 'explain':
+        raise ValueError('body wait analysis requires rv_taskgraph=explain')
     if rv_lowering_preview not in ("off", "draft", "model_text", "model_loop", "model_wait_elision"):
         raise ValueError("rv_lowering_preview only supports off, draft, model_text, model_loop or model_wait_elision; no apply mode")
     if rv_lowering_preview != "off" and rv_taskgraph != "explain":
@@ -1047,6 +1052,11 @@ def lower(
                 from tilelang.engine.rv_wait_elision import preview_wait_elision_safely
                 rv_analysis["lowering_preview"] = preview_wait_elision_safely(
                     rv_analysis, kernel_source, rv_original_module, mod, target,
+                    rv_mapping_source_identity, rv_model_build_identity)
+            if rv_body_wait_analysis == 'obligations':
+                from tilelang.engine.rv_wait_constraints import preview_safely as wait_constraints
+                rv_analysis['body_wait_analysis'] = wait_constraints(
+                    rv_analysis, kernel_source, rv_original_module, mod,
                     rv_mapping_source_identity, rv_model_build_identity)
         else:
             kernel_source = tvm._ffi.get_global_func("target.build.tilelang_tpu")(mod, target)
