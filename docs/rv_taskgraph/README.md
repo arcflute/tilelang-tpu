@@ -175,3 +175,12 @@ independent prefix verifier. Config field read completion, source release,
 visibility and command credit remain separate. All default and existing
 candidate C stays unchanged; no body-wait transformation is applied. See
 [M10 obligations and limits](M10_BODY_WAIT_OBLIGATIONS.md).
+
+## M11 configuration/wait commutation analysis
+
+`rv_config_hoist_preview="obligations"` proposes moving same-iteration store
+configuration across a retained load wait, then independently checks definitions,
+prefix lifetimes and unchanged exit obligations. Real Copy N=1,2,5,8 remains
+UNKNOWN because the complete wait/configuration exchange is not established.
+No new native candidate is emitted. The full-wait control, normal source and
+M9 rule are unchanged. See [M11 evidence boundary and checks](M11_CONFIG_WAIT_COMMUTATION.md).

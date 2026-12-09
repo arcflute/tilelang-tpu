@@ -134,3 +134,12 @@ identity-checked starting C fixtures described above. Never construct these
 baselines from candidate output. Keep model-only issue observations separate
 from synthetic resources, and do not turn a local configuration result into
 experiment permission. Public commits contain no SDK excerpts or private logs.
+
+M11 also remains compiler-only. `test_rv_config_hoist.py` uses the standard
+library; `test_rv_config_hoist_integration.py` uses the guarded integration CLI
+and the same identity-checked starting artifacts as M10. Preserve the original
+full-wait control separately from the proposed event order. Inspect actual C
+definitions, including metadata/stride dependencies, without treating a fresh
+hash as semantic admission. UNKNOWN commutation blocks the new native emitter;
+no analysis object is accepted by a model experiment API. Do not regenerate
+starting fixtures from the implementation being checked.

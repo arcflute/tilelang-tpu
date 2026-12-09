@@ -1,0 +1,137 @@
+# Copyright (c) Tile-AI Corporation.
+# Licensed under the MIT License.
+"""Actual TIR/C0 configuration proof and refusal paths, CPU-only guard."""
+from rv_offline import setup
+T,tvm,lower,WORK,IDENTITY=setup()
+from copy import deepcopy
+import json
+import types
+import sys
+from tilelang.engine.rv_model_binding import REVIEWED_BUILDS
+from tilelang.engine.rv_config_hoist_check import check_config_hoist,observe_config_definitions
+from tilelang.engine.rv_evidence import collect_evidence,raw_sha
+
+
+def make(n):
+    @T.prim_func
+    def example(A:T.Tensor((4,32*n),'float16'),B:T.Tensor((4,32*n),'float16'),C:T.Tensor((4,32*n),'float16')):
+        with T.Kernel(1,is_cpu=True):
+            x=T.alloc_shared((4,32),'float16')
+            for i in T.serial(n):
+                T.ppl_copy(A[0,i*32],x)
+                T.ppl_copy(x,C[0,i*32])
+    return example.with_attr('tir.noalias',True)
+
+
+def separate():
+    @T.prim_func
+    def example(A:T.Tensor((4,64),'float16'),B:T.Tensor((4,64),'float16'),C:T.Tensor((4,64),'float16')):
+        with T.Kernel(1,is_cpu=True):
+            x=T.alloc_shared((4,32),'float16');y=T.alloc_shared((4,32),'float16')
+            T.ppl_copy(A[0,0],x);T.ppl_copy(A[0,32],y)
+            T.ppl_copy(x,C[0,0]);T.ppl_copy(y,C[0,32])
+    return example.with_attr('tir.noalias',True)
+
+
+def compile_(f,**kw):
+    return lower(f,target='tpu -mcpu=bm1690e -tpu-programming-model=rv',runtime_only=True,runtime_mode='cmodel',
+        rv_mapping_source_identity={k:IDENTITY[k] for k in ('compiler_library','compiler_sha256','tvm_library','tvm_sha256')},**kw)
+
+
+def save(path,x):path.write_text(json.dumps(x,indent=2)+'\n')
+old=types.ModuleType('tilelang.engine._m10_lower');old.__package__='tilelang.engine';sys.modules[old.__name__]=old
+exec(compile((WORK/'baseline/lower_start.py').read_text(),'<M10-lowering>','exec'),old.__dict__)
+results=[];plan_negatives=[];C_negatives=[]
+for n in (1,2,5,8):
+    f=make(n);base=compile_(f)
+    start=old.lower(f,target='tpu -mcpu=bm1690e -tpu-programming-model=rv',runtime_only=True,runtime_mode='cmodel')
+    assert base.kernel_source==start.kernel_source
+    a=compile_(f,rv_taskgraph='explain',rv_config_hoist_preview='obligations',rv_model_build_identity=REVIEWED_BUILDS)
+    assert a.kernel_source==base.kernel_source
+    h=a.rv_analysis['config_hoist_preview'];assert h['status']=='CONFIG_HOIST_ANALYSIS',h
+    assert h['proof']['status']=='UNKNOWN',h['proof']['violations']
+    assert not h['proof']['violations']
+    assert {x['rule'] for x in h['proof']['obligations']}=={
+        'commutation_unknown:auxiliary_wait_configuration_disjoint',
+        'commutation_unknown:configuration_ownership_stable',
+        'commutation_unknown:automatic_dependency_inputs_preserved'}
+    assert h['candidate_source'] is None and not h['emitter_called']
+    assert h['proof']['kernel_status']=='UNKNOWN' and h['proof']['host_status']=='UNPROVEN'
+    obs=h['proof']['actual_control_C'];assert obs['status']=='STRUCTURALLY_TRACKED_NO_ADMISSION',obs
+    assert obs['dynamic_waits']==2*n+1 and all(x['matched'] for x in obs['uses'])
+    assert h['proof']['prefix_validation']['candidate_validation']['structural_metrics']['peak_in_flight_tasks']==1
+    root=WORK/f'N{n}_W32';root.mkdir()
+    (root/'reference.c').write_text(base.kernel_source)
+    control=h['control'];source=control['candidate']['candidate_source']
+    (root/'C0.c.txt').write_text(source)
+    assert source==(WORK/'baseline'/f'N{n}_W32'/'candidate.c.txt').read_text()
+    for key,value in a.rv_analysis['stages'].items():(root/(key+'.tir')).write_text(value)
+    save(root/'analysis.json',h)
+    args=[h['program'],control['plan'],h['plan'],h['contract'],h['context'],h['reference'],h['evidence'],h['basis'],control]
+    proof=check_config_hoist(*args);assert proof.is_current(*args)
+    for name in ('before_load','issue_before_wait','lost_body_wait','lost_wrapper','wrong_iteration','host_deleted','basis_forged','SDK_changed'):
+        m=deepcopy(args);q=m[2]
+        if name=='before_load':q['events'][1:3]=reversed(q['events'][1:3])
+        if name=='issue_before_wait':q['events'][3:5]=reversed(q['events'][3:5])
+        if name=='lost_body_wait':q['events'].pop(5)
+        if name=='lost_wrapper':q['events'].pop()
+        if name=='wrong_iteration':q['events'][2]['task']=m[0]['tasks'][0]['name']
+        if name=='host_deleted':q['final_consumers']=[]
+        if name=='basis_forged':m[7]['facts']['auxiliary_wait_configuration_disjoint']=True
+        if name=='SDK_changed':m[3]['scope']['sdk_id']='unreviewed'
+        r=check_config_hoist(*m).as_dict();assert r['status']=='INVALID',(name,r)
+        assert not proof.is_current(*m)
+        plan_negatives.append({'N':n,'case':name,'rules':[x['rule'] for x in r['violations']]})
+    actual=control['check']['actual_observation']
+    from tilelang.engine.rv_c_observation import calls
+    cfg=[c for c in calls(source) if c['name']=='rvt_gr'][-1]
+    bad_address=source.replace('C.addr, FREE_LAYOUT','A.addr, FREE_LAYOUT')
+    mutations={'wrong_register':source[:cfg['offset']]+source[cfg['offset']:cfg['end']].replace('(32,','(33,')+source[cfg['end']:],
+        'wrong_address':bad_address,
+        'wrong_dtype':source.replace('PRECISION(DT_FP16)','PRECISION(DT_FP32)',1),
+        'wrong_stride':source.replace('.stride = {128, 32, 32, 1}', '.stride = {128, 16, 32, 1}',1) if n==1 else source.replace(f'.stride = {{{128*n}, {32*n}, {32*n}, 1}}',f'.stride = {{{128*n}, 16, {32*n}, 1}}',1),
+        'extra_call':source.replace('rvt_dma_st(', 'unknown_effect();\n  rvt_dma_st(',1)}
+    if n>1:mutations['next_iteration']=source.replace('(i * 32)', '((i + 1) * 32)',1)
+    # These are deliberately corrupted text fixtures, never native candidates.
+    lines=source.splitlines(keepends=True)
+    view=next(x for x in lines if '__tilelang_tpu_tensor_info x_2 =' in x)
+    parent=next(x for x in lines if '__tilelang_tpu_tensor_info x =' in x)
+    tr=next(x for x in lines if 'rvt_tr(8,' in x)
+    stride=next(x for x in lines if 'tpu_aligned_stride(' in x)
+    load_view=next(x for x in lines if '__tilelang_tpu_tensor_info x_1 =' in x)
+    mutations['metadata_used_before_definition']=source.replace(view,'').replace(tr,tr+view)
+    mutations['metadata_parent_not_defined']=source.replace(view,'').replace(parent,view+parent)
+    mutations['stride_used_before_definition']=source.replace(stride,'').replace(load_view,load_view+stride)
+    for name,mutant in mutations.items():
+        assert mutant!=source,(name,n)
+        # Fresh text hash: these errors are checked semantically, never by a
+        # stale sidecar digest. No mutant is an emitted/native candidate.
+        r=observe_config_definitions(h['program'],mutant,source,actual)
+        assert r['status']=='INVALID',(name,r)
+        C_negatives.append({'N':n,'case':name,'fresh_sha256':raw_sha(mutant),'violations':r['violations']})
+    results.append({'N':n,'proof':h['proof']['status'],'waits':obs['dynamic_waits'],
+                    'peak_in_flight':1,'normal_C_equal':True,'M8_C0_equal':True,'new_candidate_generated':False})
+
+# Genuine simultaneous-live native locals stay in M10; M11 rejects this scope.
+f=separate();base=compile_(f)
+a=compile_(f,rv_taskgraph='explain',rv_body_wait_analysis='obligations',
+           rv_config_hoist_preview='obligations',rv_model_build_identity=REVIEWED_BUILDS)
+assert a.kernel_source==base.kernel_source
+assert a.rv_analysis['body_wait_analysis']['status']=='BODY_WAIT_OBLIGATIONS'
+assert a.rv_analysis['config_hoist_preview']['status']=='config_hoist_unavailable'
+save(WORK/'two_live_local.json',a.rv_analysis)
+
+# An exception in the new diagnostic cannot replace or corrupt ordinary C.
+import tilelang.engine.rv_config_hoist as hoist
+previous=hoist.commutation_basis
+def fail(*_):raise ValueError('injected analysis failure')
+hoist.commutation_basis=fail
+try:
+    a=compile_(make(1),rv_taskgraph='explain',rv_config_hoist_preview='obligations',rv_model_build_identity=REVIEWED_BUILDS)
+    assert a.kernel_source==(WORK/'N1_W32/reference.c').read_text()
+    assert a.rv_analysis['config_hoist_preview']['status']=='config_hoist_unavailable'
+finally:hoist.commutation_basis=previous
+save(WORK/'results.json',{'cases':results,'plan_negatives':plan_negatives,'C_negatives':C_negatives,
+    'two_live_local_M10_retained':True,'injected_fallback':True,'runtime_executions':0})
+save(WORK/'identity.json',IDENTITY)
+print('M11 real IR cases',len(results),'plan negatives',len(plan_negatives),'C negatives',len(C_negatives),'runtime 0')
