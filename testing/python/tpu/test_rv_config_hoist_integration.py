@@ -39,9 +39,9 @@ def compile_(f,**kw):
 
 
 def save(path,x):path.write_text(json.dumps(x,indent=2)+'\n')
-old=types.ModuleType('tilelang.engine._m10_lower');old.__package__='tilelang.engine';sys.modules[old.__name__]=old
-exec(compile((WORK/'baseline/lower_start.py').read_text(),'<M10-lowering>','exec'),old.__dict__)
-results=[];plan_negatives=[];C_negatives=[]
+old=types.ModuleType('tilelang.engine._baseline_lower');old.__package__='tilelang.engine';sys.modules[old.__name__]=old
+exec(compile((WORK/'baseline/lower_start.py').read_text(),'<baseline-lowering>','exec'),old.__dict__)
+results=[];plan_negatives=[];C_negatives=[];ownership_checks=[]
 for n in (1,2,5,8):
     f=make(n);base=compile_(f)
     start=old.lower(f,target='tpu -mcpu=bm1690e -tpu-programming-model=rv',runtime_only=True,runtime_mode='cmodel')
@@ -65,10 +65,40 @@ for n in (1,2,5,8):
     control=h['control'];source=control['candidate']['candidate_source']
     (root/'C0.c.txt').write_text(source)
     assert source==(WORK/'baseline'/f'N{n}_W32'/'candidate.c.txt').read_text()
+    # C1 is the unchanged older tail-wait rule, never the configuration-hoist
+    # proposal. Separate byte baselines prevent accidental composition.
+    legacy=compile_(f,rv_taskgraph='explain',rv_lowering_preview='model_wait_elision',
+                    rv_model_build_identity=REVIEWED_BUILDS)
+    assert legacy.kernel_source==base.kernel_source
+    c1=legacy.rv_analysis['lowering_preview']['candidate']['candidate_source']
+    assert c1==(WORK/'baseline'/f'N{n}_W32'/'C1.c.txt').read_text()
+    (root/'C1.c.txt').write_text(c1)
     for key,value in a.rv_analysis['stages'].items():(root/(key+'.tir')).write_text(value)
     save(root/'analysis.json',h)
     args=[h['program'],control['plan'],h['plan'],h['contract'],h['context'],h['reference'],h['evidence'],h['basis'],control]
     proof=check_config_hoist(*args);assert proof.is_current(*args)
+    # Entry declarations are not evidence. Exercise the real provider rather
+    # than granting synthetic facts to the actual IR. Refresh evidence after
+    # changing context: refusal must not depend only on a stale digest.
+    from tilelang.engine.rv_config_hoist import commutation_basis
+    for assertion in ('auxiliary_idle','configuration_thread_private','dependency_state_unchanged'):
+        m=deepcopy(args);m[4]['claimed_entry_invariants']={assertion:True}
+        m[6]=collect_evidence(m[0],m[3],m[4],code=m[5]).as_dict()
+        m[7]=commutation_basis(m[0],m[3],m[4])
+        r=check_config_hoist(*m).as_dict()
+        assert r['status']=='UNKNOWN' and not r['violations'],(assertion,r)
+        assert not r['native_lowering_admitted'] and not r['execution_allowed']
+        assert not proof.is_current(*m)
+        assert all(x.get('objects') and x.get('missing_relation') and x.get('insufficient_evidence')
+                   for x in r['obligations'])
+        ownership_checks.append({'N':n,'assertion':assertion,'status':r['status'],
+                                 'obligations':r['obligations']})
+    m=deepcopy(args)
+    m[7]['unresolved_relations']['configuration_ownership_stable']['missing_relation']='proved by caller'
+    r=check_config_hoist(*m).as_dict()
+    assert r['status']=='INVALID' and any(x['rule']=='commutation_basis_not_applicable' for x in r['violations'])
+    assert not proof.is_current(*m)
+    ownership_checks.append({'N':n,'assertion':'forged_basis_relation','status':'INVALID'})
     for name in ('before_load','issue_before_wait','lost_body_wait','lost_wrapper','wrong_iteration','host_deleted','basis_forged','SDK_changed'):
         m=deepcopy(args);q=m[2]
         if name=='before_load':q['events'][1:3]=reversed(q['events'][1:3])
@@ -110,7 +140,8 @@ for n in (1,2,5,8):
         assert r['status']=='INVALID',(name,r)
         C_negatives.append({'N':n,'case':name,'fresh_sha256':raw_sha(mutant),'violations':r['violations']})
     results.append({'N':n,'proof':h['proof']['status'],'waits':obs['dynamic_waits'],
-                    'peak_in_flight':1,'normal_C_equal':True,'M8_C0_equal':True,'new_candidate_generated':False})
+                    'peak_in_flight':1,'normal_C_equal':True,'M8_C0_equal':True,
+                    'M9_C1_equal':True,'new_candidate_generated':False})
 
 # Genuine simultaneous-live native locals stay in M10; M11 rejects this scope.
 f=separate();base=compile_(f)
@@ -132,6 +163,8 @@ try:
     assert a.rv_analysis['config_hoist_preview']['status']=='config_hoist_unavailable'
 finally:hoist.commutation_basis=previous
 save(WORK/'results.json',{'cases':results,'plan_negatives':plan_negatives,'C_negatives':C_negatives,
+    'ownership_checks':ownership_checks,
     'two_live_local_M10_retained':True,'injected_fallback':True,'runtime_executions':0})
 save(WORK/'identity.json',IDENTITY)
-print('M11 real IR cases',len(results),'plan negatives',len(plan_negatives),'C negatives',len(C_negatives),'runtime 0')
+print('Config hoist real IR cases',len(results),'plan negatives',len(plan_negatives),
+      'C negatives',len(C_negatives),'ownership checks',len(ownership_checks),'runtime 0')

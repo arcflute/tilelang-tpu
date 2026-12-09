@@ -17,6 +17,25 @@ FACTS = ('configure_has_no_submission', 'configure_has_no_extra_effect',
          'primary_wait_configuration_disjoint', 'auxiliary_wait_configuration_disjoint',
          'configuration_ownership_stable', 'automatic_dependency_inputs_preserved')
 
+# Diagnostic relationships, not a provider or additional entry assumptions.
+# A thread-local pointer does not establish ownership of its reachable objects;
+# a copied command can still name shared mutable data. Keep private extraction
+# details outside the repository and retain the original partial facts below.
+OPEN_MODEL_RELATIONS = {
+    'auxiliary_wait_configuration_disjoint': {
+        'objects': ['caller_configuration', 'queued_command', 'engine_state', 'model_memory'],
+        'missing_relation': 'transitive auxiliary access footprint and indirect target binding',
+        'insufficient_evidence': 'encoded command copy alone does not prove all reachable objects disjoint'},
+    'configuration_ownership_stable': {
+        'objects': ['thread_local_pointer', 'configuration_pointee', 'thread_context'],
+        'missing_relation': 'pointee ownership from creation through reentry and destruction',
+        'insufficient_evidence': 'thread-local storage or a caller assertion of fresh entry is not an ownership proof'},
+    'automatic_dependency_inputs_preserved': {
+        'objects': ['configuration_pointee', 'address_history', 'issue_counters', 'engine_completion'],
+        'missing_relation': 'all writers and aliases of dependency state across the exchanged wait',
+        'insufficient_evidence': 'unchanged issue order and integer ID helpers do not establish state equality'},
+}
+
 
 def commutation_basis(program, contract, context):
     """Separate access/ownership claims; caller labels cannot admit real facts."""
@@ -54,6 +73,9 @@ def commutation_basis(program, contract, context):
             'excluded': ['allocator_statistics', 'arbitrary_failure_equivalence',
                          'interposition', 'external_concurrent_mutation', 'board'],
             'remaining_scope': 'Copy-only does not itself prove auxiliary counters/threads idle',
+            'ownership_diagnostics_version': 'rv-copy-config-ownership-notes-v1',
+            'unresolved_relations': (deepcopy(OPEN_MODEL_RELATIONS)
+                                     if kind == 'REVIEWED_PARTIAL_MODEL' else {}),
             'execution_allowed': False}
 
 

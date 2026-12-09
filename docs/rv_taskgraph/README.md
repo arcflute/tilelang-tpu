@@ -184,3 +184,7 @@ prefix lifetimes and unchanged exit obligations. Real Copy N=1,2,5,8 remains
 UNKNOWN because the complete wait/configuration exchange is not established.
 No new native candidate is emitted. The full-wait control, normal source and
 M9 rule are unchanged. See [M11 evidence boundary and checks](M11_CONFIG_WAIT_COMMUTATION.md).
+
+M12 refines these UNKNOWN results with object ownership and dependency-state
+obligations, without granting additional facts or emitting a hoisted native
+candidate. See [M12 state ownership boundary](M12_STATE_OWNERSHIP.md).

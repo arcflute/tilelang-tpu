@@ -192,7 +192,12 @@ def check_config_hoist(program, control, candidate, contract, context, reference
         for field in FACTS:
             value=sem['facts'][field]
             if value is False:error('commutation_conflict:'+field)
-            elif value is not True:gaps.append({'rule':'commutation_unknown:'+field})
+            elif value is not True:
+                # Explanatory object obligations never discharge a fact. The
+                # whole basis is checked above, so caller-supplied ownership
+                # labels cannot make an unreviewed relationship applicable.
+                detail=sem.get('unresolved_relations',{}).get(field,{})
+                gaps.append({'rule':'commutation_unknown:'+field, **detail})
         if any(t['unknown'] for t in p['tasks']):gaps.append({'rule':'unknown_task_effects_cross_wait'})
         current={};tasks={t['name']:t for t in p['tasks']}
         for i,e in enumerate(q['events']):
