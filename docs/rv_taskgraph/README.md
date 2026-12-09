@@ -188,3 +188,8 @@ M9 rule are unchanged. See [M11 evidence boundary and checks](M11_CONFIG_WAIT_CO
 M12 refines these UNKNOWN results with object ownership and dependency-state
 obligations, without granting additional facts or emitting a hoisted native
 candidate. See [M12 state ownership boundary](M12_STATE_OWNERSHIP.md).
+
+M13 binds more of the scalar entry, constructor-selected dispatch and memory
+ownership chain. The remaining bootstrap/registration boundary still blocks
+native hoisting; existing facts and output rules are unchanged. See
+[M13 entry and dynamic-dispatch boundary](M13_ENTRY_BINDING.md).

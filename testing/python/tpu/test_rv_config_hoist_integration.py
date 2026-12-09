@@ -41,7 +41,7 @@ def compile_(f,**kw):
 def save(path,x):path.write_text(json.dumps(x,indent=2)+'\n')
 old=types.ModuleType('tilelang.engine._baseline_lower');old.__package__='tilelang.engine';sys.modules[old.__name__]=old
 exec(compile((WORK/'baseline/lower_start.py').read_text(),'<baseline-lowering>','exec'),old.__dict__)
-results=[];plan_negatives=[];C_negatives=[];ownership_checks=[]
+results=[];plan_negatives=[];C_negatives=[];ownership_checks=[];entry_binding_checks=[]
 for n in (1,2,5,8):
     f=make(n);base=compile_(f)
     start=old.lower(f,target='tpu -mcpu=bm1690e -tpu-programming-model=rv',runtime_only=True,runtime_mode='cmodel')
@@ -99,6 +99,35 @@ for n in (1,2,5,8):
     assert r['status']=='INVALID' and any(x['rule']=='commutation_basis_not_applicable' for x in r['violations'])
     assert not proof.is_current(*m)
     ownership_checks.append({'N':n,'assertion':'forged_basis_relation','status':'INVALID'})
+    # Resolving one callee or one allocation does not establish entry-wide
+    # noninterference. These deliberately unreviewed claims are test inputs,
+    # not descriptions of an SDK. Rebind evidence so the UNKNOWN result is a
+    # semantic admission boundary rather than an obsolete fingerprint.
+    claims = {
+        'dispatch_subset': {'resolved_targets': ['base_remap', 'copying_storer'],
+                            'all_reachable_targets_resolved': True},
+        'worker_slot': {'storage': 'thread_local_pointer', 'pointee_exclusive': True,
+                        'worker_slot_reused': True, 'entry_lifetime_proved': True},
+        'dependency_branch': {'initial_control_bit_known': True,
+                              'all_writers_bound': True, 'history_preserved': True},
+    }
+    for name, claim in claims.items():
+        m=deepcopy(args);m[4]['claimed_entry_binding']=claim
+        m[6]=collect_evidence(m[0],m[3],m[4],code=m[5]).as_dict()
+        m[7]=commutation_basis(m[0],m[3],m[4])
+        r=check_config_hoist(*m).as_dict()
+        assert r['status']=='UNKNOWN' and not r['violations'],(name,r)
+        assert {x['rule'] for x in r['obligations']}=={x['rule'] for x in h['proof']['obligations']}
+        assert not r['native_lowering_admitted'] and not r['execution_allowed']
+        assert not proof.is_current(*m)
+        entry_binding_checks.append({'N':n,'claim':name,'status':r['status'],
+                                     'evidence_rebound':True})
+    # Even freshly bound entry claims must not hide an explicit prefix error.
+    m[2]['events'][1:3]=reversed(m[2]['events'][1:3])
+    r=check_config_hoist(*m).as_dict()
+    assert r['status']=='INVALID' and r['violations'] and r['obligations'],r
+    entry_binding_checks.append({'N':n,'claim':'wrong_configuration_with_unknown_entry',
+                                 'status':r['status'],'rules':[x['rule'] for x in r['violations']]})
     for name in ('before_load','issue_before_wait','lost_body_wait','lost_wrapper','wrong_iteration','host_deleted','basis_forged','SDK_changed'):
         m=deepcopy(args);q=m[2]
         if name=='before_load':q['events'][1:3]=reversed(q['events'][1:3])
@@ -163,8 +192,9 @@ try:
     assert a.rv_analysis['config_hoist_preview']['status']=='config_hoist_unavailable'
 finally:hoist.commutation_basis=previous
 save(WORK/'results.json',{'cases':results,'plan_negatives':plan_negatives,'C_negatives':C_negatives,
-    'ownership_checks':ownership_checks,
+    'ownership_checks':ownership_checks,'entry_binding_checks':entry_binding_checks,
     'two_live_local_M10_retained':True,'injected_fallback':True,'runtime_executions':0})
 save(WORK/'identity.json',IDENTITY)
 print('Config hoist real IR cases',len(results),'plan negatives',len(plan_negatives),
-      'C negatives',len(C_negatives),'ownership checks',len(ownership_checks),'runtime 0')
+      'C negatives',len(C_negatives),'ownership checks',len(ownership_checks),
+      'entry binding checks',len(entry_binding_checks),'runtime 0')
