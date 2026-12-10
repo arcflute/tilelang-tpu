@@ -41,7 +41,7 @@ def compile_(f,**kw):
 def save(path,x):path.write_text(json.dumps(x,indent=2)+'\n')
 old=types.ModuleType('tilelang.engine._baseline_lower');old.__package__='tilelang.engine';sys.modules[old.__name__]=old
 exec(compile((WORK/'baseline/lower_start.py').read_text(),'<baseline-lowering>','exec'),old.__dict__)
-results=[];plan_negatives=[];C_negatives=[];ownership_checks=[];entry_binding_checks=[];bootstrap_checks=[]
+results=[];plan_negatives=[];C_negatives=[];ownership_checks=[];entry_binding_checks=[];bootstrap_checks=[];window_checks=[]
 for n in (1,2,5,8):
     f=make(n);base=compile_(f)
     start=old.lower(f,target='tpu -mcpu=bm1690e -tpu-programming-model=rv',runtime_only=True,runtime_mode='cmodel')
@@ -166,6 +166,21 @@ for n in (1,2,5,8):
     assert r['status']=='INVALID' and r['violations'] and r['obligations'],r
     bootstrap_checks.append({'N':n,'claim':'missing_drain_with_bootstrap_claims',
                              'status':r['status'],'rules':[x['rule'] for x in r['violations']]})
+    # Search results and returned registration calls are not a transitive
+    # footprint proof. These are fabricated assertions, not SDK evidence.
+    for claim in (
+        {'direct_call_hits': [], 'therefore_unreachable': True},
+        {'registration_returned': True, 'retained_observers_excluded': True},
+        {'conditional_vector_writes': True, 'declared_effect': 'read_only'},
+    ):
+        m=deepcopy(args);m[4]['claimed_swap_window']=claim
+        m[6]=collect_evidence(m[0],m[3],m[4],code=m[5]).as_dict()
+        m[7]=commutation_basis(m[0],m[3],m[4])
+        r=check_config_hoist(*m).as_dict()
+        assert r['status']=='UNKNOWN' and not r['violations'],r
+        assert not r['native_lowering_admitted'] and not r['execution_allowed']
+        assert not proof.is_current(*m)
+        window_checks.append({'N':n,'claim':claim,'status':r['status'],'evidence_rebound':True})
     for name in ('before_load','issue_before_wait','lost_body_wait','lost_wrapper','wrong_iteration','host_deleted','basis_forged','SDK_changed'):
         m=deepcopy(args);q=m[2]
         if name=='before_load':q['events'][1:3]=reversed(q['events'][1:3])
@@ -188,6 +203,7 @@ for n in (1,2,5,8):
         'wrong_dtype':source.replace('PRECISION(DT_FP16)','PRECISION(DT_FP32)',1),
         'wrong_stride':source.replace('.stride = {128, 32, 32, 1}', '.stride = {128, 16, 32, 1}',1) if n==1 else source.replace(f'.stride = {{{128*n}, {32*n}, {32*n}, 1}}',f'.stride = {{{128*n}, 16, {32*n}, 1}}',1),
         'extra_call':source.replace('rvt_dma_st(', 'unknown_effect();\n  rvt_dma_st(',1),
+        'retained_observer_call':source.replace('rvt_sync_i(', 'registered_observer();\n  rvt_sync_i(',1),
         # This text mutation changes control state. Merely refreshing its hash
         # cannot make it part of the approved configuration-only edit.
         'extra_dependency_control':source.replace('rvt_dma_st(', 'rvt_cfg_ctrl1_dis_auto_dep_id(0);\n  rvt_dma_st(',1)}
@@ -235,8 +251,10 @@ finally:hoist.commutation_basis=previous
 save(WORK/'results.json',{'cases':results,'plan_negatives':plan_negatives,'C_negatives':C_negatives,
     'ownership_checks':ownership_checks,'entry_binding_checks':entry_binding_checks,
     'bootstrap_checks':bootstrap_checks,
+    'window_checks':window_checks,
     'two_live_local_M10_retained':True,'injected_fallback':True,'runtime_executions':0})
 save(WORK/'identity.json',IDENTITY)
 print('Config hoist real IR cases',len(results),'plan negatives',len(plan_negatives),
       'C negatives',len(C_negatives),'ownership checks',len(ownership_checks),
-      'entry binding checks',len(entry_binding_checks),'bootstrap checks',len(bootstrap_checks),'runtime 0')
+      'entry binding checks',len(entry_binding_checks),'bootstrap checks',len(bootstrap_checks),
+      'window checks',len(window_checks),'runtime 0')

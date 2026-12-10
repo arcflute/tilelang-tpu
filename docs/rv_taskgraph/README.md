@@ -197,3 +197,10 @@ native hoisting; existing facts and output rules are unchanged. See
 M14 binds the selected model runtime/daemon bootstrap and worker-core branch,
 while retaining the registration and lifetime proof boundary. No hoisted native
 candidate is enabled. See [M14 bootstrap review](M14_BOOTSTRAP_BOUNDARY.md).
+
+## M15 exchange-window registered state
+
+[M15 review](M15_SWAP_WINDOW.md) distinguishes completed registration calls,
+retained storage decorators and actual wait/worker observers. Conditional vector
+writes are not pure reads. A remaining auxiliary-work footprint obligation keeps
+configuration hoist unadmitted (H=0); no old provider or native path is widened.

@@ -140,5 +140,54 @@ class HoistTests(unittest.TestCase):
                           for early in (False,True))
                 self.assertEqual(equal,captured and not observes)
 
+    def test_returned_registration_and_retained_observer_are_distinct(self):
+        # A tiny independent synthetic trace model. Registration has returned
+        # before this window; a retained observer may still execute during it.
+        # Enumerate the completion position, rather than serializing it behind
+        # the wait. No SDK object layout or reachability is asserted here.
+        def traces(order, retained, aliases_configuration):
+            outcomes = set()
+            for completion in range(3):
+                configuration = 'load'
+                observations = []
+                finished = False
+                def observe():
+                    if retained:
+                        observations.append(configuration if aliases_configuration else 'snapshot')
+                for position, event in enumerate(order):
+                    if completion == position and not finished:
+                        observe(); finished = True
+                    if event == 'configure':
+                        configuration = 'store'
+                    elif not finished:
+                        observe(); finished = True
+                if not finished: observe()
+                outcomes.add((configuration, tuple(observations)))
+            return outcomes
+
+        for retained, aliases in ((False, True), (True, False), (True, True)):
+            equivalent = traces(('wait', 'configure'), retained, aliases) == traces(
+                ('configure', 'wait'), retained, aliases)
+            self.assertEqual(equivalent, not (retained and aliases))
+            a = fixture()
+            a[4]['synthetic_config_wait']['auxiliary_wait_configuration_disjoint'] = equivalent
+            refresh(a)
+            result = check(a)
+            self.assertEqual(result['status'], 'PROVED_RELATIVE_SYNTHETIC' if equivalent else 'INVALID')
+            self.assertFalse(result['native_lowering_admitted'])
+
+    def test_unproved_observer_footprint_is_not_a_pure_read(self):
+        # A known overlapping write and an incomplete auxiliary footprint
+        # remain separate. Refresh all evidence, so INVALID is semantic.
+        a = fixture()
+        a[4]['synthetic_config_wait']['auxiliary_wait_configuration_disjoint'] = None
+        a[4]['synthetic_config_wait']['automatic_dependency_inputs_preserved'] = False
+        refresh(a)
+        result = check(a)
+        self.assertEqual(result['status'], 'INVALID')
+        self.assertIn('commutation_conflict:automatic_dependency_inputs_preserved', rules(result))
+        self.assertIn('commutation_unknown:auxiliary_wait_configuration_disjoint', rules(result))
+        self.assertFalse(result['execution_allowed'])
+
 
 if __name__=='__main__':unittest.main()
