@@ -224,3 +224,9 @@ M19 repairs a private submission-order composition check and separates command
 checking, storage and actual queue submission. Registered destination binding
 still prevents real hoisting admission; production providers and native code
 remain unchanged. See [M19 storage and submission](M19_STORAGE_AND_SUBMISSION.md).
+
+M20 separates an owned registration slot from its borrowed destination and
+reviews which pipeline work actually depends on configuration hoisting. H remains
+unadmitted; the recommended next unit connects existing proposals and mapping to
+real native constraints without applying a concurrent schedule. See
+[M20 registered objects and route](M20_REGISTERED_OBJECTS_AND_ROUTE.md).
