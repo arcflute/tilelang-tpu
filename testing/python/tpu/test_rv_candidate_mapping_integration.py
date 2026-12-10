@@ -83,7 +83,7 @@ for label, f in [('copy_n2',make(2)), ('two_live_local',separate())]:
     assert row['implementation_match']['status']=='STRUCTURE_MATCH_ONLY'
     assert cm['stopped'] and not cm['applied_to_IR']
     snapshot=deepcopy([p,c,ctx,g['plan_preview'],code])
-    assert B.describe_candidates(p,c,ctx,g['plan_preview'],code)==cm
+    assert B.describe_candidates(p,c,ctx,g['plan_preview'],code,ir_index=g['allocation_use_index'])==cm
     assert snapshot==[p,c,ctx,g['plan_preview'],code]
     if label=='copy_n2':
         detached=json.loads(json.dumps([p,c,ctx,g['plan_preview'],code]))

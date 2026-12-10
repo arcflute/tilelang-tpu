@@ -75,7 +75,7 @@ def _binding_comparison(program, plan, validation, observed_program, observation
             'control_C_is_candidate_output': False}
 
 
-def describe_candidates(program, contract, context, preview, code=None, *, real_origin=None):
+def describe_candidates(program, contract, context, preview, code=None, *, real_origin=None, ir_index=None):
     """Bounded M4 -> M5 integration. No proposal is applied or executed.
 
     real_origin is an optional comparison source for EXPLICIT synthetic tests.
@@ -170,6 +170,19 @@ def describe_candidates(program, contract, context, preview, code=None, *, real_
                     'binding_gaps': binding_gaps,
                     'strict_mapping_status': checked['status'],
                     'control_C_is_candidate_output': False}
+                if ir_index is not None:
+                    # An additive diagnostic must never erase M21's verdicts.
+                    try:
+                        from .rv_storage_requirements import describe_storage_requirements, check_storage_requirements
+                        request = describe_storage_requirements(
+                            program, plan, contract, context, ir_index, observed_program)
+                        row['storage_requirements'] = request
+                        row['storage_requirements_check'] = check_storage_requirements(
+                            program, plan, contract, context, ir_index, observed_program, request)
+                    except Exception as exc:
+                        row['storage_requirements'] = {
+                            'status': 'storage_analysis_failed', 'applied_to_IR': False,
+                            'diagnostics': [type(exc).__name__ + ': ' + str(exc)]}
             except Exception as exc:
                 row['status'] = 'ANALYSIS_FAILED' if not isinstance(exc, (ValueError, KeyError, TypeError, IndexError)) else 'INVALID'
                 row['diagnostics'].append(type(exc).__name__ + ': ' + str(exc))
@@ -275,7 +288,8 @@ def preview_safely(analysis, source, source_identity=None):
                 'rules':rules,'code_observation':code,'original_C_fallback':True}
         if 'plan_preview' in analysis:
             try:
-                out['candidate_mappings'] = describe_candidates(p,c,ctx,analysis['plan_preview'],code)
+                out['candidate_mappings'] = describe_candidates(p,c,ctx,analysis['plan_preview'],code,
+                    ir_index=analysis.get('allocation_use_index'))
             except Exception as exc:
                 # A new diagnostic must not discard the original mapping result.
                 out['candidate_mappings'] = {'status':'candidate_analysis_failed', 'candidates':[],
