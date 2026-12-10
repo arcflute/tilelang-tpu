@@ -193,3 +193,7 @@ M13 binds more of the scalar entry, constructor-selected dispatch and memory
 ownership chain. The remaining bootstrap/registration boundary still blocks
 native hoisting; existing facts and output rules are unchanged. See
 [M13 entry and dynamic-dispatch boundary](M13_ENTRY_BINDING.md).
+
+M14 binds the selected model runtime/daemon bootstrap and worker-core branch,
+while retaining the registration and lifetime proof boundary. No hoisted native
+candidate is enabled. See [M14 bootstrap review](M14_BOOTSTRAP_BOUNDARY.md).

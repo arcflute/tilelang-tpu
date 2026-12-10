@@ -41,11 +41,15 @@ def compile_(f,**kw):
 def save(path,x):path.write_text(json.dumps(x,indent=2)+'\n')
 old=types.ModuleType('tilelang.engine._baseline_lower');old.__package__='tilelang.engine';sys.modules[old.__name__]=old
 exec(compile((WORK/'baseline/lower_start.py').read_text(),'<baseline-lowering>','exec'),old.__dict__)
-results=[];plan_negatives=[];C_negatives=[];ownership_checks=[];entry_binding_checks=[]
+results=[];plan_negatives=[];C_negatives=[];ownership_checks=[];entry_binding_checks=[];bootstrap_checks=[]
 for n in (1,2,5,8):
     f=make(n);base=compile_(f)
     start=old.lower(f,target='tpu -mcpu=bm1690e -tpu-programming-model=rv',runtime_only=True,runtime_mode='cmodel')
     assert base.kernel_source==start.kernel_source
+    # The starting Python lowerer shares the current native library. Also
+    # compare with the independently preserved literal R artifact so a native
+    # regression cannot change both sides of the first comparison together.
+    assert base.kernel_source==(WORK/'baseline'/f'N{n}_W32'/'reference.c').read_text()
     a=compile_(f,rv_taskgraph='explain',rv_config_hoist_preview='obligations',rv_model_build_identity=REVIEWED_BUILDS)
     assert a.kernel_source==base.kernel_source
     h=a.rv_analysis['config_hoist_preview'];assert h['status']=='CONFIG_HOIST_ANALYSIS',h
@@ -128,6 +132,40 @@ for n in (1,2,5,8):
     assert r['status']=='INVALID' and r['violations'] and r['obligations'],r
     entry_binding_checks.append({'N':n,'claim':'wrong_configuration_with_unknown_entry',
                                  'status':r['status'],'rules':[x['rule'] for x in r['violations']]})
+    # A bootstrap description is not an admitted provider. These are forged
+    # fixture claims, not SDK observations: a logical device is not a worker
+    # core, initialization does not close later writers, and a persistent slot
+    # or an absent environment flag does not establish registration ownership.
+    bootstrap_claims = {
+        'wrong_mode_and_libraries': {'mode': 'board', 'runtime': 'other',
+                                     'daemon': 'other', 'scalar': 'other'},
+        'device_as_core': {'logical_device': 0, 'worker_core': 'from_device',
+                           'initialization_branch_proved': True},
+        'initialization_as_invariant': {'initial_control_known': True,
+                                        'later_writers_excluded': True},
+        'registration_and_cleanup': {'dump_environment_absent': True,
+                                      'registered_pointers_disjoint': True,
+                                      'persistent_slot_exclusive': True,
+                                      'internal_cleanup_excluded': True},
+    }
+    for name, claim in bootstrap_claims.items():
+        m=deepcopy(args);m[4]['claimed_bootstrap_binding']=claim
+        m[6]=collect_evidence(m[0],m[3],m[4],code=m[5]).as_dict()
+        m[7]=commutation_basis(m[0],m[3],m[4])
+        r=check_config_hoist(*m).as_dict()
+        assert r['status']=='UNKNOWN' and not r['violations'],(name,r)
+        assert {x['rule'] for x in r['obligations']}=={x['rule'] for x in h['proof']['obligations']}
+        assert not r['native_lowering_admitted'] and not r['execution_allowed']
+        assert not proof.is_current(*m)
+        bootstrap_checks.append({'N':n,'claim':name,'status':r['status'],
+                                 'evidence_rebound':True})
+    # An explicit missing drain remains invalid even alongside freshly bound,
+    # incomplete bootstrap claims; UNKNOWN must not absorb a real violation.
+    m[2]['events'].pop()
+    r=check_config_hoist(*m).as_dict()
+    assert r['status']=='INVALID' and r['violations'] and r['obligations'],r
+    bootstrap_checks.append({'N':n,'claim':'missing_drain_with_bootstrap_claims',
+                             'status':r['status'],'rules':[x['rule'] for x in r['violations']]})
     for name in ('before_load','issue_before_wait','lost_body_wait','lost_wrapper','wrong_iteration','host_deleted','basis_forged','SDK_changed'):
         m=deepcopy(args);q=m[2]
         if name=='before_load':q['events'][1:3]=reversed(q['events'][1:3])
@@ -149,7 +187,10 @@ for n in (1,2,5,8):
         'wrong_address':bad_address,
         'wrong_dtype':source.replace('PRECISION(DT_FP16)','PRECISION(DT_FP32)',1),
         'wrong_stride':source.replace('.stride = {128, 32, 32, 1}', '.stride = {128, 16, 32, 1}',1) if n==1 else source.replace(f'.stride = {{{128*n}, {32*n}, {32*n}, 1}}',f'.stride = {{{128*n}, 16, {32*n}, 1}}',1),
-        'extra_call':source.replace('rvt_dma_st(', 'unknown_effect();\n  rvt_dma_st(',1)}
+        'extra_call':source.replace('rvt_dma_st(', 'unknown_effect();\n  rvt_dma_st(',1),
+        # This text mutation changes control state. Merely refreshing its hash
+        # cannot make it part of the approved configuration-only edit.
+        'extra_dependency_control':source.replace('rvt_dma_st(', 'rvt_cfg_ctrl1_dis_auto_dep_id(0);\n  rvt_dma_st(',1)}
     if n>1:mutations['next_iteration']=source.replace('(i * 32)', '((i + 1) * 32)',1)
     # These are deliberately corrupted text fixtures, never native candidates.
     lines=source.splitlines(keepends=True)
@@ -193,8 +234,9 @@ try:
 finally:hoist.commutation_basis=previous
 save(WORK/'results.json',{'cases':results,'plan_negatives':plan_negatives,'C_negatives':C_negatives,
     'ownership_checks':ownership_checks,'entry_binding_checks':entry_binding_checks,
+    'bootstrap_checks':bootstrap_checks,
     'two_live_local_M10_retained':True,'injected_fallback':True,'runtime_executions':0})
 save(WORK/'identity.json',IDENTITY)
 print('Config hoist real IR cases',len(results),'plan negatives',len(plan_negatives),
       'C negatives',len(C_negatives),'ownership checks',len(ownership_checks),
-      'entry binding checks',len(entry_binding_checks),'runtime 0')
+      'entry binding checks',len(entry_binding_checks),'bootstrap checks',len(bootstrap_checks),'runtime 0')
