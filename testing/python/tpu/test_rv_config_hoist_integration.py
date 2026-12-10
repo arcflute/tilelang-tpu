@@ -251,6 +251,12 @@ for n in (1,2,5,8):
     mutations['metadata_used_before_definition']=source.replace(view,'').replace(tr,tr+view)
     mutations['metadata_parent_not_defined']=source.replace(view,'').replace(parent,view+parent)
     mutations['stride_used_before_definition']=source.replace(stride,'').replace(load_view,load_view+stride)
+    # Preserve the call multiset and total waits while changing prefix
+    # coverage. This is a corrupt text fixture, never a native candidate.
+    first=next(c for c in calls(source) if c['name']=='rvt_sync_i')
+    store=next(c for c in calls(source) if c['name']=='rvt_dma_st')
+    mutations['wait_after_consumer']=(source[:first['offset']]+source[first['end']:store['end']]+
+        '\n'+source[first['offset']:first['end']]+source[store['end']:])
     for name,mutant in mutations.items():
         assert mutant!=source,(name,n)
         # Fresh text hash: these errors are checked semantically, never by a

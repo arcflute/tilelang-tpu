@@ -209,3 +209,8 @@ M16 separates configuration initialization from engine queue/completion state
 and adds entry-claim and pending-work counterexamples. The real entry invariant
 remains unclosed, so no native H is emitted. See
 [M16 entry state and pending work](M16_ENTRY_PENDING_WORK.md).
+
+M17 separates message replies, launch control work and kernel-start polling,
+and checks actual-C wait prefixes against sealed output baselines. The remaining
+entry producer/command-period proof is explicit; H remains disabled. See
+[M17 poll coverage](M17_POLL_COVERAGE.md).

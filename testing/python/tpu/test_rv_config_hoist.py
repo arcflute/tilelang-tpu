@@ -235,5 +235,44 @@ class HoistTests(unittest.TestCase):
         self.assertIn('commutation_unknown:configuration_ownership_stable',rules(r))
         self.assertFalse(r['native_lowering_admitted'])
 
+    def test_poll_reply_is_not_a_completion_certificate(self):
+        # Independent synthetic histories. A message handler can acknowledge
+        # a missing callback, a bypassed callback, or a completed wait. Neither
+        # invocation nor reply alone identifies which work was completed.
+        histories = []
+        for slot_present in (False, True):
+            for bypass in (False, True):
+                pending = ['load']
+                invoked = slot_present
+                if invoked and not bypass:
+                    pending.clear()
+                histories.append((invoked, True, not pending))
+        self.assertEqual({done for invoked, reply, done in histories if reply}, {False, True})
+        self.assertEqual({done for invoked, reply, done in histories if invoked and reply}, {False, True})
+        self.assertTrue(all(not done for invoked, _, done in histories if not invoked))
+
+    def test_positive_completion_count_needs_matching_epoch_and_producers(self):
+        # A finite reference relation, not an SDK simulator or admission rule.
+        # Equal positive counters can refer to a different epoch, module, or
+        # core; even a matching snapshot can omit a later producer. This is
+        # distinct from the zero-counter example above.
+        identity = ('module', 'core', 'epoch')
+        target = (*identity, 1)
+        for mismatch in (None, 'module', 'core', 'epoch', 'later_producer'):
+            completed = target
+            pending = []
+            if mismatch in identity:
+                changed = list(target)
+                changed[identity.index(mismatch)] += '_other'
+                completed = tuple(changed)
+                pending.append(target)
+            elif mismatch == 'later_producer':
+                pending.append((*identity, 2))
+            numeric_wait_returns = completed[-1] >= target[-1]
+            identity_matches = completed[:-1] == target[:-1]
+            covered = identity_matches and not pending
+            self.assertTrue(numeric_wait_returns)
+            self.assertEqual(covered, mismatch is None)
+
 
 if __name__=='__main__':unittest.main()
