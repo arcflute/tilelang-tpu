@@ -139,7 +139,9 @@ def allocation_use_index(original, before, after, program):
     """Finite, read-only TIR sites for a later transformation to resolve.
 
     A cross-pass link requires unique structural call equality AND the same
-    data Var object. Ambiguity is retained; no displayed-name fallback.
+    data Var object. Constant singleton loops may be substituted at their
+    unique iteration (the normal pipeline removes these loops). Ambiguity is
+    retained; no displayed-name fallback.
     """
     from copy import deepcopy
     stages={};priv={}
@@ -162,9 +164,17 @@ def allocation_use_index(original, before, after, program):
                 for (loop,_),info in zip(after_loops,anchor[0][3]['enclosing_loops']):
                     key=info['semantic_id']
                     if key in dict(t['iteration']): ordinal_by_var[loop.loop_var]=dict(t['iteration'])[key]
+                def singleton_call(value, loops):
+                    substitutions = {loop.loop_var: loop.min for loop, _ in loops
+                        if isinstance(loop.min, tir.IntImm) and
+                        isinstance(loop.extent, tir.IntImm) and int(loop.extent) == 1 and
+                        loop.kind == tir.ForKind.SERIAL}
+                    return arith.Analyzer().simplify(tir.stmt_functor.substitute(value, substitutions))
                 for stage in stages:
                     links=[x for x in priv[stage] if x[1]==i and x[2].data.same_as(buffer.data)
-                           and ir.structural_equal(x[0],call)] if stage!='after_address' else anchor
+                           and (ir.structural_equal(x[0],call) or
+                                ir.structural_equal(singleton_call(x[0], x[4]),
+                                                    singleton_call(call, after_loops)))] if stage!='after_address' else anchor
                     if len(links)!=1:
                         gaps.append({'task':t['name'],'operand':i,'stage':stage,'reason':'non_unique_call_and_Var_identity'});continue
                     _,_,_,site,loops=links[0];site=deepcopy(site);bindings=[]

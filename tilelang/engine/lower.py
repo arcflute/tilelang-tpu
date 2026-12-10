@@ -935,6 +935,7 @@ def lower(
     rv_model_build_identity: Optional[dict] = None,
     rv_body_wait_analysis: str = "off",
     rv_config_hoist_preview: str = "off",
+    rv_shadow_storage: Optional[dict] = None,
 ) -> CompiledArtifact:
     '''
         enable_host_codegen: whether to enable host codegen, default is False, as we have our
@@ -942,6 +943,10 @@ def lower(
         enable_device_compile: whether to enable device codegen, default is False, as we have our
         own device codegen implementation in jit.
     '''
+
+    if rv_shadow_storage is not None and (rv_taskgraph != 'explain' or not runtime_only or
+                                          enable_host_codegen or enable_device_compile):
+        raise ValueError('shadow storage requires explicit explain, runtime_only, and no device/host build')
 
     if rv_config_hoist_preview not in ('off', 'obligations'):
         raise ValueError('rv_config_hoist_preview is off or obligations; no apply mode')
@@ -1068,6 +1073,11 @@ def lower(
                 rv_analysis['config_hoist_preview'] = config_hoist(
                     rv_analysis, kernel_source, rv_original_module, mod, target,
                     rv_mapping_source_identity, rv_model_build_identity)
+            if rv_shadow_storage is not None:
+                from tilelang.engine.rv_shadow_storage import preview_safely as shadow_storage
+                rv_analysis['shadow_storage'] = shadow_storage(
+                    rv_analysis, kernel_source, rv_before_address, mod, rv_original_module,
+                    target, rv_shadow_storage, rv_mapping_source_identity)
         else:
             kernel_source = tvm._ffi.get_global_func("target.build.tilelang_tpu")(mod, target)
         return CompiledArtifact(

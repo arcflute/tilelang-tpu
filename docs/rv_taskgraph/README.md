@@ -236,3 +236,11 @@ plan/mapping checks and reports its differences from actual IR/native/C bindings
 The original mapping result and ordinary C remain unchanged. Synthetic
 exploration stays separate from real semantics; no schedule is applied. See
 [M21 candidate mapping integration](M21_CANDIDATE_MAPPING.md).
+
+M22 connects candidate slots to actual allocation/use selectors and precise
+finite Copy definitions and consumers. M23 consumes that interface in an
+explicit offline Shadow IR, re-runs native allocation with checked conservative
+reservation where needed, and independently observes native C. Original order
+and ordinary output remain unchanged; no asynchronous schedule or H is applied.
+See [M22 requests](M22_STORAGE_REQUIREMENTS.md) and
+[M23 shadow storage](M23_SHADOW_STORAGE.md).
