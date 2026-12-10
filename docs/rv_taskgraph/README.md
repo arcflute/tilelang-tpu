@@ -230,3 +230,9 @@ reviews which pipeline work actually depends on configuration hoisting. H remain
 unadmitted; the recommended next unit connects existing proposals and mapping to
 real native constraints without applying a concurrent schedule. See
 [M20 registered objects and route](M20_REGISTERED_OBJECTS_AND_ROUTE.md).
+
+M21 connects each bounded asynchronous proposal to the existing independent
+plan/mapping checks and reports its differences from actual IR/native/C bindings.
+The original mapping result and ordinary C remain unchanged. Synthetic
+exploration stays separate from real semantics; no schedule is applied. See
+[M21 candidate mapping integration](M21_CANDIDATE_MAPPING.md).

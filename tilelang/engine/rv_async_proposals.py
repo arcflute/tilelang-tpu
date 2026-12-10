@@ -331,7 +331,9 @@ class _Builder:
 
 def propose_async_plans(program, contract, context, *, max_candidates=3, max_steps=1024):
     fingerprints = [digest(x) for x in (program, contract, context)]
-    out = {'schema': 1, 'compiler_only': True, 'applied_to_IR': False, 'status': 'COMPLETE',
+    out = {'schema': 1, 'kind': 'BOUNDED_ASYNC_PLAN_PREVIEW',
+           'binding_version': 'rv-async-inputs-v1',
+           'compiler_only': True, 'applied_to_IR': False, 'status': 'COMPLETE',
            'input_fingerprints': fingerprints, 'candidates': [], 'stopped': [],
            'limits': {'max_tasks': 32, 'max_candidates': max_candidates, 'max_steps_per_strategy': max_steps},
            'objective': 'bounded asynchronous structural preview; no hardware performance claim'}
@@ -353,7 +355,12 @@ def propose_async_plans(program, contract, context, *, max_candidates=3, max_ste
                     e['covers'] = list(issued)
     def append(label, q, notes):
         verdict = verify_plan(program, q, contract, context).as_dict()
-        out['candidates'].append({'strategy': label, 'plan': q, 'notes': notes, 'verification': verdict,
+        index = len(out['candidates'])
+        # A provenance receipt, not a semantic certificate. Consumers must
+        # compare the source inputs AND independently verify the actual plan.
+        out['candidates'].append({'index': index, 'strategy': label, 'plan': q,
+                                 'binding': digest([fingerprints, index, label, q]),
+                                 'notes': notes, 'verification': verdict,
                                  'retention': 'contract_valid' if verdict['status'] == 'VALID_UNDER_CONTRACT' else 'unproven' if verdict['status'] == 'UNKNOWN' else 'rejected'})
     append('per_operation_wait', baseline, {'meaning': 'M3 synthetic full-wait control; real path retains original observed wait requests'})
     resource, bad, gaps = bounds(program, context)
@@ -378,10 +385,12 @@ def propose_async_plans(program, contract, context, *, max_candidates=3, max_ste
 def preview_safely(program, contract, context, *, limits=None):
     try:
         if limits is not None and (not isinstance(limits, dict) or any(k not in ('max_candidates', 'max_steps') for k in limits)):
-            return {'status': 'INVALID_ANALYSIS_BUDGET', 'compiler_only': True, 'applied_to_IR': False, 'candidates': []}
+            return {'status': 'INVALID_ANALYSIS_BUDGET', 'kind': 'BOUNDED_ASYNC_PLAN_PREVIEW',
+                    'compiler_only': True, 'applied_to_IR': False, 'candidates': []}
         return propose_async_plans(program, contract, context, **(limits or {}))
     except Exception as exc:
-        return {'status': 'proposal_failed', 'compiler_only': True, 'applied_to_IR': False, 'candidates': [],
+        return {'status': 'proposal_failed', 'kind': 'BOUNDED_ASYNC_PLAN_PREVIEW',
+                'compiler_only': True, 'applied_to_IR': False, 'candidates': [],
                 'diagnostics': [type(exc).__name__ + ': ' + str(exc)], 'meaning': 'not a proof of no legal plan'}
 
 

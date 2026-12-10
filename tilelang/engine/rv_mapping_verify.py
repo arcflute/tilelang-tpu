@@ -150,6 +150,18 @@ def check_mapping(program, plan, contract, context, validation, evidence, rules,
                 rebuilt['events'].append({'kind':'release','allocation':event.get('allocation')})
             else: gap('unsupported_mapping_event',kind)
         if not synthetic and observation and mapped_issue!=observation.get('issue_order'): violation('mapped_issue_order_not_actual_C')
+        if not synthetic and observation and observation.get('structure') == 'MATCHED_SUPPORTED_C_STRUCTURE':
+            # Inspect C in both directions: validating only waits present in
+            # the mapping misses a candidate that omits the actual exit wait.
+            if observation.get('wrapper_wait') and sum(e['kind']=='wait' for e in mapped)!=1:
+                violation('actual_wrapper_wait_missing_or_duplicated')
+            actual_order=[]
+            for n in observation['issue_order']:
+                if observation['instances'][n]['configurations']:
+                    actual_order.append(('configure',n))
+                actual_order.append(('issue',n))
+            described_order=[(e['kind'],e.get('task')) for e in mapped if e['kind'] in ('configure','issue')]
+            if described_order!=actual_order: violation('mapped_configuration_order_not_actual_C')
         # Reconstruct from checked mapping events, not producer summaries.
         replay=verify_plan(program,rebuilt,contract,context).as_dict()
         for row in replay['violations']: violation('mapped_plan:'+row['rule'],row)
