@@ -219,3 +219,8 @@ M18 connects finite guard, producer, wait and reset relationships while keeping
 the selected prefix's storage-context effects unresolved. The conditional
 composition check does not admit a real entry; H remains absent. See
 [M18 entry composition](M18_ENTRY_COMPOSITION.md).
+
+M19 repairs a private submission-order composition check and separates command
+checking, storage and actual queue submission. Registered destination binding
+still prevents real hoisting admission; production providers and native code
+remain unchanged. See [M19 storage and submission](M19_STORAGE_AND_SUBMISSION.md).
