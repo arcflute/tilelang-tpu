@@ -189,5 +189,51 @@ class HoistTests(unittest.TestCase):
         self.assertIn('commutation_unknown:auxiliary_wait_configuration_disjoint', rules(result))
         self.assertFalse(result['execution_allowed'])
 
+    def test_configuration_epoch_is_not_engine_completion_epoch(self):
+        # Independent finite counterexample, NOT an emulation of an SDK. Two
+        # histories have identical new configuration/counter observations but
+        # different queued work. Enumerate queue and execution separately;
+        # resetting a counter or returning from wait(0) proves neither empty.
+        observations = {}
+        for reused_engine in (False, True):
+            for worker_progress in ('queued', 'running', 'completed'):
+                history = ['old_command'] if reused_engine else []
+                queued = history[:] if worker_progress == 'queued' else []
+                running = history[:] if worker_progress == 'running' else []
+                completed = len(history) if worker_progress == 'completed' else 0
+                # Allocating a configuration changes its local snapshot only.
+                configuration_snapshot = 0
+                returned = completed >= configuration_snapshot
+                key = (configuration_snapshot, completed, returned)
+                observations.setdefault(key, set()).add(bool(queued or running))
+        self.assertEqual(observations[(0, 0, True)], {False, True})
+        # The real checker must retain uncertainty; this counterexample cannot
+        # be converted into a factual assertion that any SDK queue is nonempty.
+        a=fixture()
+        a[4]['synthetic_config_wait']['auxiliary_wait_configuration_disjoint']=None
+        refresh(a)
+        self.assertEqual(check(a)['status'],'UNKNOWN')
+
+    def test_configuration_rmw_does_not_commute_with_preserved_bit_writer(self):
+        # Synthetic bit-level witness: configure keeps the high bits while a
+        # wait-side observer derives the high byte from the current low byte.
+        # Read-complete of a prior command does not eliminate this observer.
+        def execute(order):
+            word=0x1201
+            for event in order:
+                if event=='configure': word=(word & 0xff00) | 2
+                else: word=(word & 0xff) | ((word & 0xff) << 8)
+            return word
+        self.assertNotEqual(execute(('wait','configure')),execute(('configure','wait')))
+        a=fixture()
+        a[4]['synthetic_config_wait']['automatic_dependency_inputs_preserved']=False
+        a[4]['synthetic_config_wait']['configuration_ownership_stable']=None
+        refresh(a)
+        r=check(a)
+        self.assertEqual(r['status'],'INVALID')
+        self.assertIn('commutation_conflict:automatic_dependency_inputs_preserved',rules(r))
+        self.assertIn('commutation_unknown:configuration_ownership_stable',rules(r))
+        self.assertFalse(r['native_lowering_admitted'])
+
 
 if __name__=='__main__':unittest.main()

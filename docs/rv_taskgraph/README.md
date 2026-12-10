@@ -204,3 +204,8 @@ candidate is enabled. See [M14 bootstrap review](M14_BOOTSTRAP_BOUNDARY.md).
 retained storage decorators and actual wait/worker observers. Conditional vector
 writes are not pure reads. A remaining auxiliary-work footprint obligation keeps
 configuration hoist unadmitted (H=0); no old provider or native path is widened.
+
+M16 separates configuration initialization from engine queue/completion state
+and adds entry-claim and pending-work counterexamples. The real entry invariant
+remains unclosed, so no native H is emitted. See
+[M16 entry state and pending work](M16_ENTRY_PENDING_WORK.md).

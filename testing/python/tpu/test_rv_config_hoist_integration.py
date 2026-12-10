@@ -41,7 +41,7 @@ def compile_(f,**kw):
 def save(path,x):path.write_text(json.dumps(x,indent=2)+'\n')
 old=types.ModuleType('tilelang.engine._baseline_lower');old.__package__='tilelang.engine';sys.modules[old.__name__]=old
 exec(compile((WORK/'baseline/lower_start.py').read_text(),'<baseline-lowering>','exec'),old.__dict__)
-results=[];plan_negatives=[];C_negatives=[];ownership_checks=[];entry_binding_checks=[];bootstrap_checks=[];window_checks=[]
+results=[];plan_negatives=[];C_negatives=[];ownership_checks=[];entry_binding_checks=[];bootstrap_checks=[];window_checks=[];pending_work_checks=[]
 for n in (1,2,5,8):
     f=make(n);base=compile_(f)
     start=old.lower(f,target='tpu -mcpu=bm1690e -tpu-programming-model=rv',runtime_only=True,runtime_mode='cmodel')
@@ -181,6 +181,39 @@ for n in (1,2,5,8):
         assert not r['native_lowering_admitted'] and not r['execution_allowed']
         assert not proof.is_current(*m)
         window_checks.append({'N':n,'claim':claim,'status':r['status'],'evidence_rebound':True})
+    # A newly allocated configuration, a new engine, and a completed submission
+    # epoch are different claims. These caller declarations must not narrow the
+    # reviewed open-entry provider, even after rebuilding applicable evidence.
+    pending_claims = {
+        'fresh_process': {'fresh_process': True, 'dispatches': 1},
+        'initialized_worker': {'worker_initialized': True, 'pending_work': []},
+        'zero_counters': {'submitted': 0, 'completed': 0, 'all_threads_idle': True},
+        'kernel_start_fast_return': {'kernel_start_returned': True, 'poll_executed': False},
+        'new_configuration_reused_engine': {'configuration_new': True, 'engine_reused': True,
+                                           'first_initialization_guarantees': True},
+        'copy_only_history': {'current_operations': ['copy'], 'prior_work_excluded': True},
+        'changed_entry_identity': {'sdk': 'other', 'entry': 'other', 'code': 'other',
+                                   'old_entry_certificate': 'still_valid'},
+    }
+    for name, claim in pending_claims.items():
+        m=deepcopy(args);m[4]['claimed_pending_work_binding']=claim
+        m[6]=collect_evidence(m[0],m[3],m[4],code=m[5]).as_dict()
+        m[7]=commutation_basis(m[0],m[3],m[4])
+        r=check_config_hoist(*m).as_dict()
+        assert r['status']=='UNKNOWN' and not r['violations'],(name,r)
+        assert not r['native_lowering_admitted'] and not r['execution_allowed']
+        assert r['host_status']=='UNPROVEN' and r['kernel_status']=='UNKNOWN'
+        assert not proof.is_current(*m)
+        pending_work_checks.append({'N':n,'claim':name,'status':r['status'],
+                                    'evidence_rebound':True,'H':0})
+    # A fresh evidence package does not let unknown entry state absorb a known
+    # incorrect prefix. Check data visibility before the final drain restores it.
+    m[2]['events'][3:5]=reversed(m[2]['events'][3:5])
+    r=check_config_hoist(*m).as_dict()
+    assert r['status']=='INVALID' and r['obligations'],r
+    assert any(x['rule']=='read_before_target_visible' for x in r['violations']),r
+    pending_work_checks.append({'N':n,'claim':'early_read_despite_final_drain',
+                                'status':r['status'],'rules':[x['rule'] for x in r['violations']]})
     for name in ('before_load','issue_before_wait','lost_body_wait','lost_wrapper','wrong_iteration','host_deleted','basis_forged','SDK_changed'):
         m=deepcopy(args);q=m[2]
         if name=='before_load':q['events'][1:3]=reversed(q['events'][1:3])
@@ -252,9 +285,10 @@ save(WORK/'results.json',{'cases':results,'plan_negatives':plan_negatives,'C_neg
     'ownership_checks':ownership_checks,'entry_binding_checks':entry_binding_checks,
     'bootstrap_checks':bootstrap_checks,
     'window_checks':window_checks,
+    'pending_work_checks':pending_work_checks,
     'two_live_local_M10_retained':True,'injected_fallback':True,'runtime_executions':0})
 save(WORK/'identity.json',IDENTITY)
 print('Config hoist real IR cases',len(results),'plan negatives',len(plan_negatives),
       'C negatives',len(C_negatives),'ownership checks',len(ownership_checks),
       'entry binding checks',len(entry_binding_checks),'bootstrap checks',len(bootstrap_checks),
-      'window checks',len(window_checks),'runtime 0')
+      'window checks',len(window_checks),'pending work checks',len(pending_work_checks),'runtime 0')
