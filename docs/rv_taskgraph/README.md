@@ -214,3 +214,8 @@ M17 separates message replies, launch control work and kernel-start polling,
 and checks actual-C wait prefixes against sealed output baselines. The remaining
 entry producer/command-period proof is explicit; H remains disabled. See
 [M17 poll coverage](M17_POLL_COVERAGE.md).
+
+M18 connects finite guard, producer, wait and reset relationships while keeping
+the selected prefix's storage-context effects unresolved. The conditional
+composition check does not admit a real entry; H remains absent. See
+[M18 entry composition](M18_ENTRY_COMPOSITION.md).
