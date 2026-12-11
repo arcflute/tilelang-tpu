@@ -244,3 +244,8 @@ reservation where needed, and independently observes native C. Original order
 and ordinary output remain unchanged; no asynchronous schedule or H is applied.
 See [M22 requests](M22_STORAGE_REQUIREMENTS.md) and
 [M23 shadow storage](M23_SHADOW_STORAGE.md).
+
+M24 adds an explicit [Shadow event consumer](M24_SHADOW_EVENTS.md): existing
+public configure/issue/wait plans now reach reordered, source-bound TIR and a
+separate native text outlet. Abstract waits remain unbound to SDK semantics;
+ordinary code and real admission are unchanged.

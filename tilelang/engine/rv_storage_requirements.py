@@ -304,7 +304,13 @@ def check_storage_requirements(p,q,c,ctx,index,source,request):
                     end_a=max([begin_a]+[uses[x]['event'] for x in required_consumers[a]])
                     end_b=max([begin_b]+[uses[x]['event'] for x in required_consumers[b]])
                     if max(begin_a,begin_b)<=min(end_a,end_b):simultaneous.append([a,b])
-            require(wire_equal(request.get('simultaneous_values'),simultaneous),'simultaneous_retention_omitted')
+            # Co-retention is an unordered relation. Source-definition order
+            # and legal candidate issue order need not enumerate a pair alike.
+            pairs=request.get('simultaneous_values',[])
+            require(all(isinstance(pair,(list,tuple)) and len(pair)==2 and pair[0]!=pair[1]
+                        and all(v in values for v in pair) for pair in pairs), 'invalid_retention_pair')
+            require(Counter(tuple(sorted(pair)) for pair in pairs)==
+                    Counter(tuple(sorted(pair)) for pair in simultaneous), 'simultaneous_retention_omitted')
             for u in uses.values():
                 action=('BIND_UNMATERIALIZED_SLOT' if u['differs_from_observed_geometry']
                         else 'RESOLVE_SCOPE_AND_REBIND' if loops_by_slot[u['slot']] else 'PRESERVE_ORIGINAL_USE')

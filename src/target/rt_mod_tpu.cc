@@ -26,7 +26,9 @@ namespace codegen {
 // Return source code for the complete chip/programming-model Target identity.
 // Host runtime and PPL SDK selection remain outside this codegen boundary.
 Map<String, ObjectRef> BuildTileLangTPUObserved(IRModule mod, Target target, bool explain,
-    Optional<Array<Map<String, String>>> draft = NullOpt) {
+    Optional<Array<Map<String, String>>> draft = NullOpt,
+    Optional<Array<Map<String, String>>> shadow = NullOpt,
+    Array<PrimExpr> source_calls = {}) {
   bool output_ssa = false;
   tl::tpu::TargetSelection selection =
       tl::tpu::ResolveTarget(target, "TileLang TPU codegen");
@@ -37,6 +39,7 @@ Map<String, ObjectRef> BuildTileLangTPUObserved(IRModule mod, Target target, boo
     cg.EnableRVExplain();
   }
   if (draft.defined()) cg.EnableRVDraft(draft.value());
+  if (shadow.defined()) cg.EnableRVShadow(shadow.value(), source_calls);
 
   ICHECK_EQ(mod->functions.size(), 1U)
       << "TileLang TPU runtime codegen currently accepts exactly one PrimFunc "
@@ -69,12 +72,21 @@ Map<String, ObjectRef> BuildTileLangTPUObserved(IRModule mod, Target target, boo
       source = String("#error TILELANG_RV_UNADMITTED_CANDIDATE_DO_NOT_COMPILE\n") + source;
     }
   }
+  if (shadow.defined())
+    source = String("#error TILELANG_RV_SHADOW_SCHEDULE_UNBOUND_DO_NOT_COMPILE\n") + source;
   return {{"source", source}, {"events", cg.RVEvents()}};
 }
 
 std::string BuildTileLangTPU(IRModule mod, Target target) {
   return Downcast<String>(BuildTileLangTPUObserved(mod, target, false).at("source"));
 }
+
+// No permit, build or launch counterpart. Always emits an unconditional #error.
+TVM_REGISTER_GLOBAL("target.describe.tilelang_rv_shadow_schedule")
+    .set_body_typed([](IRModule mod, Target target, Array<Map<String, String>> events,
+                      Array<PrimExpr> source_calls) {
+      return BuildTileLangTPUObserved(mod, target, true, NullOpt, events, source_calls);
+    });
 
 TVM_REGISTER_GLOBAL("target.build.tilelang_tpu_explain")
     .set_body_typed([](IRModule mod, Target target) {

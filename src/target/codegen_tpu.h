@@ -49,6 +49,9 @@ public:
   void EnableRVExplain() { rv_explain_ = true; }
   // Separate, non-executable prototype entry. Never enabled by normal codegen.
   void EnableRVDraft(const Array<Map<String, String>>& events);
+  // Non-executable, bounded event text. No SDK wait binding or runtime export.
+  void EnableRVShadow(const Array<Map<String, String>>& events,
+                      const Array<PrimExpr>& source_calls);
   Array<Map<String, String>> RVEvents() const { return rv_events_; }
   void RecordRVEvent(Map<String, String> event);
 
@@ -238,6 +241,12 @@ private:
 
   DictAttrs f_attrs;
   std::vector<std::pair<tir::Var, Range>> loop_var_ranges_;
+  // Appended state: old emitters and draft contracts retain their meaning.
+  bool rv_shadow_{false};
+  Array<Map<String, String>> rv_shadow_events_;
+  Array<PrimExpr> rv_shadow_calls_;
+  size_t rv_shadow_cursor_{0};
+  void EmitRVShadowWaits();
 };
 
 } // namespace codegen

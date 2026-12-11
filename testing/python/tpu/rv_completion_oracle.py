@@ -11,7 +11,7 @@ from copy import deepcopy
 from itertools import product
 
 
-def enumerate_completions(program, plan, *, capture, coverage, credit, max_states=30000):
+def enumerate_completions(program, plan, *, capture, coverage, credit, max_states=30000, _tile_keys=None):
     tasks = {t['name']: t for t in program['tasks']}
     if len(tasks) > 6 or type(max_states) is not int or not 1 <= max_states <= 100000:
         return {'status': 'BOUNDED', 'reason': 'oracle_budget', 'states': 0, 'completion_orders': []}
@@ -30,6 +30,9 @@ def enumerate_completions(program, plan, *, capture, coverage, credit, max_state
     def key(n, i, a, cell):
         alloc = plan['allocations'][plan['bindings'][n][i]]
         if a['space'] == 'GMEM': return ('GMEM', a['storage'], cell)
+        if _tile_keys is not None:
+            # Abstract whole-tile coordinates; never bytes/element or lane mapping.
+            return ('LMEM_tile', _tile_keys[n, i], cell)
         native = alloc['native']
         if len(a['region']) != 1 or a['region'][0][0] != 0:
             raise ValueError('oracle requires one-dimensional zero-based full region')
@@ -45,6 +48,9 @@ def enumerate_completions(program, plan, *, capture, coverage, credit, max_state
     result = {'status': 'SAFE_IN_ENUMERATED_MODEL', 'states': 0, 'completion_orders': [], 'counterexample': None,
               'model': 'atomic completion reads/writes; arbitrary completion interleavings; exact per-lane scalar cells',
               'limit': max_states}
+    if _tile_keys is not None:
+        result['model'] = 'atomic full-tile completion; source-bound abstract tile cells; native non-overlap checked separately'
+        result['physical_element_mapping'] = 'NOT_MODELED'
     orders, seen = set(), set()
     events = plan['events']
 
@@ -111,3 +117,37 @@ def enumerate_completions(program, plan, *, capture, coverage, credit, max_state
     visit(0, [], [], initial, {}, {}, [], [])
     result['completion_orders'] = [list(x) for x in sorted(orders)]
     return result
+
+
+def enumerate_full_tiles(program, plan, facts, problem, addresses, slot_to_owner, limits, *, capture, credit, max_states=30000):
+    """Finite 2D adaptation, using observed owners and checked reservations.
+
+    This independent test adapter preserves original task/value identities and
+    all config states. It does not reinterpret bytes_per_lane as tensor bytes.
+    """
+    from tilelang.engine.rv_shadow_check import check_addresses
+    from tilelang.engine.rv_mapping_types import wire_equal
+    checked=check_addresses(problem,addresses,facts,slot_to_owner,limits)
+    if checked['status']=='INVALID':
+        return {'status':'INVALID_ADAPTER','reason':checked,'states':0}
+    keys={};by_name=dict(zip(facts['source_tasks'],facts['operations']))
+    try:
+        if set(by_name)!={t['name'] for t in program['tasks']}:raise ValueError('source task coverage')
+        for t in program['tasks']:
+            op=by_name[t['name']]
+            for i,(access,actual) in enumerate(zip(t['accesses'],op['accesses'])):
+                if (access['space']!=actual['space'] or access['mode']!=actual['mode'] or
+                    not wire_equal(access['region'],actual['region'])):raise ValueError('actual tile/source region mismatch')
+                if actual['space']=='LMEM':
+                    n=plan['allocations'][plan['bindings'][t['name']][i]]['native']
+                    if n['address']!=addresses[actual['owner']]:raise ValueError('actual slot binding mismatch')
+                    keys[t['name'],i]=actual['owner']
+        result=enumerate_completions(program,plan,capture=capture,coverage='all_prior_tasks',credit=credit,
+                                     max_states=max_states,_tile_keys=keys)
+        result['adapter']='whole-full-tile/checked-native-slot-v1'
+        result['assumptions']=['atomic read/write at completion','arbitrary completion interleavings',
+                               'explicit synthetic configuration capture='+str(capture),
+                               'wait blocks until covered tasks complete','no real SDK wait mapping']
+        return result
+    except (KeyError,TypeError,ValueError) as exc:
+        return {'status':'INVALID_ADAPTER','reason':str(exc),'states':0}

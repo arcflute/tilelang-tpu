@@ -44,6 +44,8 @@
 #include "../op/bulk_copy.h"
 #include "../op/gemm.h"
 #include "tpuv7_lmem.h"
+#include <set>
+#include <stdexcept>
 
 namespace tvm {
 namespace codegen {
@@ -103,6 +105,96 @@ void CodeGenTileLangTPU::EnableRVDraft(const Array<Map<String, String>>& events)
   rv_draft_ = true;
   rv_draft_events_ = events;
   EnableRVExplain();
+}
+
+// Malformed shadow descriptions are input errors, not fatal compiler bugs.
+// Keep them on a recoverable std::exception path (no fatal backtrace capture).
+#define RV_SHADOW_REQUIRE(condition) \
+  do { if (!(condition)) throw std::invalid_argument("invalid RV shadow input: " #condition); } while (false)
+#define RV_SHADOW_REQUIRE_EQ(a, b) RV_SHADOW_REQUIRE((a) == (b))
+#define RV_SHADOW_REQUIRE_LE(a, b) RV_SHADOW_REQUIRE((a) <= (b))
+#define RV_SHADOW_REQUIRE_GE(a, b) RV_SHADOW_REQUIRE((a) >= (b))
+#define RV_SHADOW_REQUIRE_LT(a, b) RV_SHADOW_REQUIRE((a) < (b))
+
+// A finite sidecar binds real Copy nodes, in source-task order, to events.
+// It is intentionally separate from the old model-bound loop/draft interface.
+static size_t ShadowIndex(const String& text, size_t limit) {
+  std::string s = text;
+  RV_SHADOW_REQUIRE(!s.empty() && s.size() <= 3);
+  size_t value = 0;
+  for (char c : s) { RV_SHADOW_REQUIRE(c >= '0' && c <= '9'); value = value * 10 + c - '0'; }
+  RV_SHADOW_REQUIRE_EQ(s, std::to_string(value));
+  RV_SHADOW_REQUIRE_LT(value, limit);
+  return value;
+}
+
+void CodeGenTileLangTPU::EnableRVShadow(
+    const Array<Map<String, String>>& events, const Array<PrimExpr>& source_calls) {
+  RV_SHADOW_REQUIRE_EQ(target_programming_model_, "rv");
+  RV_SHADOW_REQUIRE(!rv_draft_ && !rv_shadow_);
+  RV_SHADOW_REQUIRE_GE(source_calls.size(), 1U); RV_SHADOW_REQUIRE_LE(source_calls.size(), 32U);
+  RV_SHADOW_REQUIRE_GE(events.size(), 3U); RV_SHADOW_REQUIRE_LE(events.size(), 128U);
+  std::set<size_t> issued;
+  std::set<std::string> tasks;
+  size_t nodes = 0;
+  for (size_t i = 0; i < events.size();) {
+    const auto& e = events[i];
+    RV_SHADOW_REQUIRE(e.count("kind"));
+    std::string kind = e.at("kind");
+    if (kind == "configure") {
+      RV_SHADOW_REQUIRE_EQ(e.size(), 6U); RV_SHADOW_REQUIRE_LT(i + 1, events.size());
+      const auto& next = events[i + 1]; RV_SHADOW_REQUIRE_EQ(next.size(), 6U);
+      RV_SHADOW_REQUIRE(next.count("kind"));
+      RV_SHADOW_REQUIRE_EQ(std::string(next.at("kind")), "issue");
+      for (const char* k : {"task", "origin", "iteration", "source_ordinal", "node_index"}) {
+        RV_SHADOW_REQUIRE(e.count(k) && next.count(k));
+        RV_SHADOW_REQUIRE_EQ(std::string(e.at(k)), std::string(next.at(k)));
+      }
+      size_t n = ShadowIndex(e.at("source_ordinal"), source_calls.size());
+      RV_SHADOW_REQUIRE(issued.insert(n).second);
+      RV_SHADOW_REQUIRE(tasks.insert(std::string(e.at("task"))).second);
+      RV_SHADOW_REQUIRE(!std::string(e.at("task")).empty() && !std::string(e.at("origin")).empty());
+      RV_SHADOW_REQUIRE_EQ(ShadowIndex(e.at("node_index"), 32), nodes++);
+      RV_SHADOW_REQUIRE(source_calls[n].as<CallNode>());
+      RV_SHADOW_REQUIRE(source_calls[n]->span.defined());
+      std::string tag = source_calls[n]->span->source_name->name;
+      const std::string prefix = "rv-shadow-source:";
+      RV_SHADOW_REQUIRE_EQ(tag.size(), prefix.size() + 64 + 1 + std::to_string(n).size());
+      RV_SHADOW_REQUIRE_EQ(tag.substr(0, prefix.size()), prefix);
+      RV_SHADOW_REQUIRE_EQ(tag.substr(prefix.size() + 64), ":" + std::to_string(n));
+      for (char ch : tag.substr(prefix.size(), 64)) RV_SHADOW_REQUIRE(std::isxdigit(ch));
+      for (size_t j = 0; j < n; ++j) RV_SHADOW_REQUIRE(!source_calls[n].same_as(source_calls[j]));
+      i += 2;
+    } else {
+      RV_SHADOW_REQUIRE_EQ(kind, "wait"); RV_SHADOW_REQUIRE_EQ(e.size(), 5U);
+      for (const char* k : {"event_id", "node_index", "coverage", "covers"}) RV_SHADOW_REQUIRE(e.count(k));
+      RV_SHADOW_REQUIRE(i > 0 && std::string(events[i-1].at("kind")) == "issue");
+      RV_SHADOW_REQUIRE_EQ(ShadowIndex(e.at("event_id"), 128), i);
+      RV_SHADOW_REQUIRE_EQ(ShadowIndex(e.at("node_index"), 33), nodes);
+      RV_SHADOW_REQUIRE_EQ(std::string(e.at("coverage")), "all_prior_tasks");
+      std::string covers = e.at("covers"), expected;
+      for (size_t n : issued) { if (!expected.empty()) expected += ","; expected += std::to_string(n); }
+      RV_SHADOW_REQUIRE_EQ(covers, expected);  // canonical set: no future, omission or duplicate
+      ++i;
+    }
+  }
+  RV_SHADOW_REQUIRE_EQ(issued.size(), source_calls.size());
+  RV_SHADOW_REQUIRE_EQ(std::string(events.back().at("kind")), "wait");
+  rv_shadow_ = true; rv_shadow_events_ = events; rv_shadow_calls_ = source_calls;
+  EnableRVExplain();
+}
+
+void CodeGenTileLangTPU::EmitRVShadowWaits() {
+  while (rv_shadow_cursor_ < rv_shadow_events_.size() &&
+         std::string(rv_shadow_events_[rv_shadow_cursor_].at("kind")) == "wait") {
+    const auto& e = rv_shadow_events_[rv_shadow_cursor_];
+    PrintIndent();
+    // No definition or SDK equivalent is supplied for this abstract marker.
+    stream << "__tilelang_shadow_wait(" << e.at("event_id") << ");\n";
+    RecordRVEvent({{"kind", "shadow_wait"}, {"event_id", e.at("event_id")},
+                   {"coverage", e.at("coverage")}, {"binding", "UNBOUND"}});
+    ++rv_shadow_cursor_;
+  }
 }
 
 void CodeGenTileLangTPU::EmitRVDraftWait(size_t index) {
@@ -681,6 +773,7 @@ void CodeGenTileLangTPU::VisitExpr_(const CallNode *op, std::ostream &os) {
     observation.finish = [this, previous, operation, start]() {
       RecordRVEvent({{"kind", "operation"}, {"operation", operation},
                      {"emitted_c", stream.str().substr(start)}});
+      if (rv_shadow_) EmitRVShadowWaits();
       if (rv_draft_) {
         if (rv_draft_events_.size() != 6U || std::string(rv_draft_events_[2].at("rule")) == "rvt-model-loop-tail-elision-v1")
           EmitRVDraftWait((rv_task_index_ - 1) * 3 + 2);
@@ -763,6 +856,16 @@ void CodeGenTileLangTPU::VisitExpr_(const CallNode *op, std::ostream &os) {
     const auto *op_name_node = op->args[0].as<StringImmNode>();
     ICHECK(op_name_node) << "TPU call_extern function name must be a StringImm";
     std::string op_name = op_name_node->value;
+    if (rv_shadow_) {
+      RV_SHADOW_REQUIRE_EQ(op_name, "tl.tpu.copy");
+      RV_SHADOW_REQUIRE_LT(rv_shadow_cursor_ + 1, rv_shadow_events_.size());
+      const auto& e = rv_shadow_events_[rv_shadow_cursor_];
+      RV_SHADOW_REQUIRE_EQ(std::string(e.at("kind")), "configure");
+      size_t n = ShadowIndex(e.at("source_ordinal"), rv_shadow_calls_.size());
+      RV_SHADOW_REQUIRE(rv_shadow_calls_[n].get() == op);
+      RV_SHADOW_REQUIRE_EQ(ShadowIndex(e.at("node_index"), 32), static_cast<size_t>(rv_task_index_ - 1));
+      rv_shadow_cursor_ += 2;
+    }
     if (rv_draft_) {
       ICHECK_EQ(op_name, "tl.tpu.copy") << "RV lowering draft supports Copy only";
       ICHECK_LE(rv_task_index_, 2);
@@ -1689,6 +1792,24 @@ void CodeGenTileLangTPU::PrintVecElemLoadExpr(DataType t, int i,
 }
 
 void CodeGenTileLangTPU::AddFunction(const PrimFunc &f) {
+  if (rv_shadow_) {
+    // Do not accept hidden calls, loops or control flow in this finite outlet.
+    size_t copies = 0;
+    std::function<void(const Stmt&)> visit = [&](const Stmt& s) {
+      if (auto* n = s.as<SeqStmtNode>()) { for (auto child : n->seq) visit(child); }
+      else if (auto* n = s.as<AllocateNode>()) visit(n->body);
+      else if (auto* n = s.as<DeclBufferNode>()) visit(n->body);
+      else {
+        auto* evaluated = s.as<EvaluateNode>(); RV_SHADOW_REQUIRE(evaluated);
+        auto* call = evaluated->value.as<CallNode>(); RV_SHADOW_REQUIRE(call);
+        RV_SHADOW_REQUIRE(call->op.same_as(builtin::call_extern()) && call->args.size() == 3);
+        auto* name = call->args[0].as<StringImmNode>();
+        RV_SHADOW_REQUIRE(name && name->value == "tl.tpu.copy");
+        ++copies;
+      }
+    };
+    visit(f->body); RV_SHADOW_REQUIRE_EQ(copies, rv_shadow_calls_.size());
+  }
   const bool tail_elided = rv_draft_ &&
       std::string(rv_draft_events_[2].at("rule")) == "rvt-model-loop-tail-elision-v1";
   if (rv_draft_ && (tail_elided || rv_draft_events_.size() != 6U)) {
@@ -1863,6 +1984,10 @@ void CodeGenTileLangTPU::AddFunction(const PrimFunc &f) {
   this->PrintIndent();
   this->stream << "}\n\n";
 
+  if (rv_shadow_) {
+    RV_SHADOW_REQUIRE_EQ(rv_shadow_cursor_, rv_shadow_events_.size());
+    RV_SHADOW_REQUIRE_EQ(static_cast<size_t>(rv_task_index_), rv_shadow_calls_.size());
+  }
   // Stable runtime wrapper shared by both device programming models.
   this->stream << "typedef struct {\n";
   for (auto &name : params_name) {

@@ -936,6 +936,7 @@ def lower(
     rv_body_wait_analysis: str = "off",
     rv_config_hoist_preview: str = "off",
     rv_shadow_storage: Optional[dict] = None,
+    rv_shadow_schedule: Optional[dict] = None,
 ) -> CompiledArtifact:
     '''
         enable_host_codegen: whether to enable host codegen, default is False, as we have our
@@ -943,6 +944,10 @@ def lower(
         enable_device_compile: whether to enable device codegen, default is False, as we have our
         own device codegen implementation in jit.
     '''
+
+    if rv_shadow_schedule is not None and (rv_taskgraph != 'explain' or not runtime_only or
+                                           enable_host_codegen or enable_device_compile):
+        raise ValueError('shadow schedule requires explicit offline explain; no host/device build')
 
     if rv_shadow_storage is not None and (rv_taskgraph != 'explain' or not runtime_only or
                                           enable_host_codegen or enable_device_compile):
@@ -1078,6 +1083,11 @@ def lower(
                 rv_analysis['shadow_storage'] = shadow_storage(
                     rv_analysis, kernel_source, rv_before_address, mod, rv_original_module,
                     target, rv_shadow_storage, rv_mapping_source_identity)
+            if rv_shadow_schedule is not None:
+                from tilelang.engine.rv_shadow_schedule import preview_safely as shadow_schedule
+                rv_analysis['shadow_schedule'] = shadow_schedule(
+                    rv_analysis, kernel_source, rv_before_address, mod, rv_original_module,
+                    target, rv_shadow_schedule, rv_mapping_source_identity)
         else:
             kernel_source = tvm._ffi.get_global_func("target.build.tilelang_tpu")(mod, target)
         return CompiledArtifact(
