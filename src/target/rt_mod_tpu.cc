@@ -19,6 +19,7 @@
 
 #include "codegen_tpu.h"
 #include "tpu_target_info.h"
+#include <stdexcept>
 
 namespace tvm {
 namespace codegen {
@@ -28,7 +29,7 @@ namespace codegen {
 Map<String, ObjectRef> BuildTileLangTPUObserved(IRModule mod, Target target, bool explain,
     Optional<Array<Map<String, String>>> draft = NullOpt,
     Optional<Array<Map<String, String>>> shadow = NullOpt,
-    Array<PrimExpr> source_calls = {}) {
+    Array<PrimExpr> source_calls = {}, bool model_wait = false) {
   bool output_ssa = false;
   tl::tpu::TargetSelection selection =
       tl::tpu::ResolveTarget(target, "TileLang TPU codegen");
@@ -39,7 +40,7 @@ Map<String, ObjectRef> BuildTileLangTPUObserved(IRModule mod, Target target, boo
     cg.EnableRVExplain();
   }
   if (draft.defined()) cg.EnableRVDraft(draft.value());
-  if (shadow.defined()) cg.EnableRVShadow(shadow.value(), source_calls);
+  if (shadow.defined()) cg.EnableRVShadow(shadow.value(), source_calls, model_wait);
 
   ICHECK_EQ(mod->functions.size(), 1U)
       << "TileLang TPU runtime codegen currently accepts exactly one PrimFunc "
@@ -73,7 +74,9 @@ Map<String, ObjectRef> BuildTileLangTPUObserved(IRModule mod, Target target, boo
     }
   }
   if (shadow.defined())
-    source = String("#error TILELANG_RV_SHADOW_SCHEDULE_UNBOUND_DO_NOT_COMPILE\n") + source;
+    source = String(model_wait
+        ? "#error TILELANG_RV_CONDITIONAL_MODEL_WAIT_DO_NOT_COMPILE\n"
+        : "#error TILELANG_RV_SHADOW_SCHEDULE_UNBOUND_DO_NOT_COMPILE\n") + source;
   return {{"source", source}, {"events", cg.RVEvents()}};
 }
 
@@ -86,6 +89,16 @@ TVM_REGISTER_GLOBAL("target.describe.tilelang_rv_shadow_schedule")
     .set_body_typed([](IRModule mod, Target target, Array<Map<String, String>> events,
                       Array<PrimExpr> source_calls) {
       return BuildTileLangTPUObserved(mod, target, true, NullOpt, events, source_calls);
+    });
+
+// No build/launch/permit counterpart. The same finite native node/event checks
+// apply. Conditions are reported by the reviewed offline rule, never by flags.
+TVM_REGISTER_GLOBAL("target.describe.tilelang_rv_conditional_model_wait")
+    .set_body_typed([](IRModule mod, Target target, Array<Map<String, String>> events,
+                      Array<PrimExpr> source_calls, String rule) {
+      if (std::string(rule) != "rv-model-prefix-wait-v1")
+        throw std::invalid_argument("unreviewed conditional model wait rule");
+      return BuildTileLangTPUObserved(mod, target, true, NullOpt, events, source_calls, true);
     });
 
 TVM_REGISTER_GLOBAL("target.build.tilelang_tpu_explain")

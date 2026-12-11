@@ -51,7 +51,7 @@ public:
   void EnableRVDraft(const Array<Map<String, String>>& events);
   // Non-executable, bounded event text. No SDK wait binding or runtime export.
   void EnableRVShadow(const Array<Map<String, String>>& events,
-                      const Array<PrimExpr>& source_calls);
+                      const Array<PrimExpr>& source_calls, bool model_wait = false);
   Array<Map<String, String>> RVEvents() const { return rv_events_; }
   void RecordRVEvent(Map<String, String> event);
 
@@ -243,6 +243,7 @@ private:
   std::vector<std::pair<tir::Var, Range>> loop_var_ranges_;
   // Appended state: old emitters and draft contracts retain their meaning.
   bool rv_shadow_{false};
+  bool rv_shadow_model_wait_{false};
   Array<Map<String, String>> rv_shadow_events_;
   Array<PrimExpr> rv_shadow_calls_;
   size_t rv_shadow_cursor_{0};

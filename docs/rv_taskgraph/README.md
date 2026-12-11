@@ -249,3 +249,8 @@ M24 adds an explicit [Shadow event consumer](M24_SHADOW_EVENTS.md): existing
 public configure/issue/wait plans now reach reordered, source-bound TIR and a
 separate native text outlet. Abstract waits remain unbound to SDK semantics;
 ordinary code and real admission are unchanged.
+
+M25 adds [conditional model wait binding](M25_CONDITIONAL_WAIT.md) beside the
+UNBOUND outlet. The guarded native text uses a reviewed model API branch;
+runtime conditions, real plan admission and host obligations remain UNKNOWN.
+No synthetic rights enter the real provider and no execution permit is created.

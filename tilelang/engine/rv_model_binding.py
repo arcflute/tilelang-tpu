@@ -103,6 +103,8 @@ def admit_private_build(candidate, checked, *, inputs_digest, toolchain_sha256, 
     """
     from .rv_lowering_check import check_candidate
     kind=candidate.as_dict().get('kind')
+    if kind not in ('BOUND_MODEL_TEXT', 'BOUND_MODEL_LOOP_TEXT', 'BOUND_MODEL_WAIT_ELIDED_TEXT'):
+        raise PermissionError('artifact kind has no private-build or execution permit')
     if kind=='BOUND_MODEL_WAIT_ELIDED_TEXT':
         from .rv_wait_elision_check import check_wait_elision
         fresh=check_wait_elision(*inspection_args)

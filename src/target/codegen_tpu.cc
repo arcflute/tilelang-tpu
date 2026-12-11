@@ -129,8 +129,10 @@ static size_t ShadowIndex(const String& text, size_t limit) {
 }
 
 void CodeGenTileLangTPU::EnableRVShadow(
-    const Array<Map<String, String>>& events, const Array<PrimExpr>& source_calls) {
+    const Array<Map<String, String>>& events, const Array<PrimExpr>& source_calls,
+    bool model_wait) {
   RV_SHADOW_REQUIRE_EQ(target_programming_model_, "rv");
+  if (model_wait) RV_SHADOW_REQUIRE_EQ(target_chip_, "bm1690e");
   RV_SHADOW_REQUIRE(!rv_draft_ && !rv_shadow_);
   RV_SHADOW_REQUIRE_GE(source_calls.size(), 1U); RV_SHADOW_REQUIRE_LE(source_calls.size(), 32U);
   RV_SHADOW_REQUIRE_GE(events.size(), 3U); RV_SHADOW_REQUIRE_LE(events.size(), 128U);
@@ -181,6 +183,7 @@ void CodeGenTileLangTPU::EnableRVShadow(
   RV_SHADOW_REQUIRE_EQ(issued.size(), source_calls.size());
   RV_SHADOW_REQUIRE_EQ(std::string(events.back().at("kind")), "wait");
   rv_shadow_ = true; rv_shadow_events_ = events; rv_shadow_calls_ = source_calls;
+  rv_shadow_model_wait_ = model_wait;
   EnableRVExplain();
 }
 
@@ -189,10 +192,18 @@ void CodeGenTileLangTPU::EmitRVShadowWaits() {
          std::string(rv_shadow_events_[rv_shadow_cursor_].at("kind")) == "wait") {
     const auto& e = rv_shadow_events_[rv_shadow_cursor_];
     PrintIndent();
-    // No definition or SDK equivalent is supplied for this abstract marker.
-    stream << "__tilelang_shadow_wait(" << e.at("event_id") << ");\n";
-    RecordRVEvent({{"kind", "shadow_wait"}, {"event_id", e.at("event_id")},
-                   {"coverage", e.at("coverage")}, {"binding", "UNBOUND"}});
+    if (rv_shadow_model_wait_) {
+      // Reviewed model branch only: tag is ignored and engine 0 visits both
+      // snapshots, then the auxiliary poll. This text grants no execution right.
+      stream << "rvt_sync_i(0, 0);\n";
+      RecordRVEvent({{"kind", "shadow_model_wait"}, {"event_id", e.at("event_id")},
+                     {"coverage", e.at("coverage")}, {"binding", "CONDITIONAL_MODEL_ONLY"},
+                     {"rule", "rv-model-prefix-wait-v1"}, {"tag", "0"}, {"engine", "0"}});
+    } else {
+      stream << "__tilelang_shadow_wait(" << e.at("event_id") << ");\n";
+      RecordRVEvent({{"kind", "shadow_wait"}, {"event_id", e.at("event_id")},
+                     {"coverage", e.at("coverage")}, {"binding", "UNBOUND"}});
+    }
     ++rv_shadow_cursor_;
   }
 }
