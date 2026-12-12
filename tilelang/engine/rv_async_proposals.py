@@ -120,7 +120,7 @@ class _Builder:
                 intervals.append(self.interval(location, slots))
         return intervals
 
-    def fit(self, name, write_slot=None):
+    def fit(self, name, write_slot=None, *, load_destination=None):
         self.tick()
         t = self.tasks[name]
         numeric = [n for n in self.completion_pred[name] if self.rights.get(n, {}).get('complete') is not True]
@@ -137,7 +137,10 @@ class _Builder:
         for n in self.order:
             if self.rights[n]['config'] is True:
                 continue
-            if {s['storage'] for s in t['states']} & {s['storage'] for s in self.tasks[n]['states']}:
+            held = {s['storage'] for s in self.tasks[n]['states']}
+            if load_destination and n == load_destination[0]:
+                held = (held - {'state:TR9'}) | {'state:TR'+str(load_destination[1])}
+            if {s['storage'] for s in t['states']} & held:
                 raise _Blocked('configuration_in_flight', [n])
         # Whole-region read visibility, including GMEM producer/consumer pairs.
         for i, access in enumerate(t['accesses']):

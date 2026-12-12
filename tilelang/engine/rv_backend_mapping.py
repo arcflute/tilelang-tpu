@@ -207,6 +207,8 @@ def describe_mapping(program, plan, contract, context, validation, evidence, rul
             name = event['task']; t = tasks[name]
             row.update(task=name, origin=t['origin'], iteration=deepcopy(t['iteration']),
                        task_digest=digest(t), states=deepcopy(t['states']), instruction_class=t['resource'])
+            if synthetic and name in plan.get('load_tr', {}):
+                row['synthetic_destination_TR'] = plan['load_tr'][name]
             fragment = t['source'].get('emitted_c', '')
             if event['kind'] == 'configure':
                 row['target'] = rules['configure'] if synthetic else 'observed.configuration'

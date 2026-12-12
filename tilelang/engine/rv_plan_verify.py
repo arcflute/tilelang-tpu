@@ -230,6 +230,8 @@ class _Checker:
         # Never interpret a synthetic or mismatched contract after schema errors.
         if bad:
             return False
+        from .rv_descriptor_check import verify_bindings
+        self.load_tr = verify_bindings(p, q, self.c, self.ctx)
         if known(self.c.get("facts", {}).get("effects_complete"), self.c) is not True:
             self.report("UNKNOWN", "complete_effects_contract_missing")
         for t in p["tasks"]:
@@ -505,6 +507,11 @@ class _Checker:
                 n = e.get("task")
                 self.require(n in self.tasks, "event_task_mismatch")
                 t = self.tasks[n]
+                if n in self.load_tr:
+                    # Only physical configuration leases change. Leave the
+                    # source reaching definitions and all data bindings intact.
+                    t = dict(t, states=[dict(s, storage="state:TR" + str(self.load_tr[n]))
+                                        if s["storage"] == "state:TR9" else s for s in t["states"]])
                 if kind == "configure":
                     self.require(n not in configuration_events, "duplicate_configuration_event")
                     configuration_events.add(n)

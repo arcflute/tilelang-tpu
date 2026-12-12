@@ -25,6 +25,13 @@ def check_projection(source, p, c, ctx):
             or source['scope']['runtime_mode'] != 'cmodel'
             or '-mcpu=bm1690e' not in source['scope']['target'].split()):
         raise ValueError('unbound RV source or test scope')
+    if 'descriptor_pool' in projection or 'descriptor_pool' in ctx:
+        from .rv_descriptor_check import spare
+        spare(projection['descriptor_pool'])
+        if (not wire_equal(projection['descriptor_pool'], ctx.get('descriptor_pool')) or
+                known(c['facts']['configuration_capture_at_issue'], c) is not False or
+                'configuration_read_complete_on_issue_return' in c['facts']):
+            raise ValueError('descriptor scenario mismatch')
     fields = c['facts'].get('configuration_read_complete_on_issue_return')
     if fields is not None and (fields.get('source') != [digest(source), digest(p['scope']), 'tl.tpu.copy']
             or known(fields,c) != ['state:GR32','state:TR8','state:TR9']

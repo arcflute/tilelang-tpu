@@ -19,6 +19,8 @@ from .rv_validation_boundary import validation_goal
 def _options(options):
     defaults = {'width': 6, 'attempts': 4096, 'predict': True, 'placement_budget': None,
                 'staged': False, 'adaptive': False, 'class_limits': None, 'prefer_load': False}
+    if isinstance(options, dict) and 'descriptor_pool' in options:
+        defaults['descriptor_pool'] = None
     if (not isinstance(options, dict) or set(options) - set(defaults) !=
             {'scenario', 'budget', 'credits', 'reserved'}):
         raise ValueError('explicit synthetic scenario and resource bounds required')
@@ -30,6 +32,12 @@ def _options(options):
             raise ValueError('invalid limit: ' + key)
     if any(type(cfg[k]) is not bool for k in ('staged','adaptive','prefer_load')):
         raise ValueError('expected Boolean experiment flags')
+    if 'descriptor_pool' in cfg:
+        from .rv_descriptor_check import spare
+        spare(cfg['descriptor_pool'])
+        if cfg['scenario'] != 'P0' or cfg['width'] > 6:
+            raise ValueError('descriptor experiment requires held configurations and bounded width')
+        cfg['staged'] = True
     if cfg['class_limits'] is not None:
         from .rv_mapping_types import wire_equal
         if cfg['credits'] != 2 or not wire_equal(cfg['class_limits'],
@@ -77,6 +85,10 @@ def project(real, cfg):
     if cfg.get('class_limits') is not None:
         ctx['resources']['class_outstanding'] = dict(cfg['class_limits'])
         assumptions.append('synthetic one outstanding command per resource class')
+    if 'descriptor_pool' in cfg:
+        p['projection']['descriptor_pool'] = deepcopy(cfg['descriptor_pool'])
+        ctx['descriptor_pool'] = deepcopy(cfg['descriptor_pool'])
+        assumptions.append('synthetic only: at most one additional load destination TR until wait')
     ctx['resources']['program_digest'] = digest(p)
     resource, errors, gaps = bounds(p, ctx)
     bad, unknown = check_contract(c, ctx)
@@ -154,6 +166,12 @@ def beam(p, c, ctx, cfg):
     frontier, rejected = [root], Counter()
     stats = {'attempts': 0, 'layers': [], 'pruned': 0, 'limited': False,
              'rejections': rejected, 'complete': 0}
+    descriptor_mode = 'descriptor_pool' in cfg
+    reg = None
+    if descriptor_mode:
+        from .rv_descriptor_check import spare
+        reg = spare(cfg['descriptor_pool'])
+        stats.update(configuration_checks=0, configuration_limit=4096, rebinding_trials=0)
     adaptive = cfg.get('adaptive', False)
     if adaptive:
         stats.update(expansion=[], screened=0)
@@ -203,12 +221,27 @@ def beam(p, c, ctx, cfg):
                             stats['limited'] = True
                             return [], stats
                         stats['attempts'] += 1
+                        # Look one task back inside the still-open group. No
+                        # additional branch: the fixed pair would collide, and
+                        # there is at most one spare. Closing the group remains
+                        # an independent, charged alternative.
+                        rename = None
+                        if descriptor_mode:
+                            stats['configuration_checks'] += 1
+                            if reg and state is b and len(opened) == 1 and t['operation'] == 'tl.tpu.add':
+                                prev = state.tasks[opened[0]]
+                                if (prev['operation'] == 'tl.tpu.copy' and
+                                        [a['space'] for a in prev['accesses']] == ['GMEM','LMEM']):
+                                    rename = (opened[0], reg)
+                                    stats['rebinding_trials'] += 1
                         try:
-                            fit = state.fit(n, write_slot=k)
+                            fit = state.fit(n, write_slot=k, load_destination=rename)
                         except _Blocked as exc:
                             rejected[exc.reason] += 1
                             continue
                         child = _fork(state)
+                        if rename:
+                            child.q['load_tr'] = {**child.q.get('load_tr', {}), rename[0]: reg}
                         child.issue(n, fit)
                         if cfg['predict'] and _reservation(child) > cfg['placement_budget']:
                             rejected['predicted_reservation'] += 1
@@ -294,6 +327,9 @@ def compare(p, c, ctx, cfg, pools):
                 continue
             m = metrics(p,q,events['plan_check'])
             row['metrics'] = m
+            if 'descriptor_pool' in cfg:
+                row['descriptor_cost'] = [int(bool(q.get('load_tr'))), len(q.get('load_tr', {}))]
+                row['descriptor_scope'] = digest([p['projection'], ctx, q])
             if strategy == 'per_operation_wait':
                 if control is not None:
                     raise ValueError('multiple controls')
@@ -324,6 +360,8 @@ def compare(p, c, ctx, cfg, pools):
                 row['equivalent_to'] = primary['plan_digest']
     def key(row):
         rank = _rank(row['metrics'])
+        if 'descriptor_cost' in row:
+            return (*rank[:4], *row['descriptor_cost'], *rank[4:])
         if cfg.get('prefer_load'):
             tasks = {t['name']:t for t in p['tasks']}
             cost = sum(_store_first(tasks,g['tasks']) for g in row['metrics']['groups'])
@@ -411,6 +449,10 @@ def preview_safely(analysis, source, before, after, original, target, options, i
                     from .rv_descriptor_lifetime import fixed_obligations, lifetimes
                     actual = fixed_obligations(analysis, shadow['rebound_plan'])
                     receipt['real_check'] = actual
+                    if shadow['rebound_plan'].get('load_tr'):
+                        receipt['renamed_real'] = dict(status='UNKNOWN', ownership='UNKNOWN',
+                            reason='new register, implicit dependencies and lifetime unbound',
+                            fixed_obligations_are_counterfactual=True, synthetic_only=True)
                     if cfg['staged']:
                         from .rv_mixed_completion import staged_check
                         receipt['staged'] = staged_check(analysis,spec,shadow,cfg)

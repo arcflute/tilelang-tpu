@@ -82,6 +82,10 @@ def check_mapping(program, plan, contract, context, validation, evidence, rules,
                 if n!=wanted.get('task') or n not in tasks:
                     violation('mapping_task_mismatch',index);continue
                 t=tasks[n]
+                if ('synthetic_destination_TR' in event or n in plan.get('load_tr', {})) and (
+                        not synthetic or n not in plan.get('load_tr', {}) or
+                        not wire_equal(event.get('synthetic_destination_TR'), plan['load_tr'][n])):
+                    violation('mapping_descriptor_identity', n)
                 for field,value in [('origin',t['origin']),('iteration',t['iteration']),('task_digest',digest(t)),('states',t['states']),('instruction_class',t['resource'])]:
                     if not wire_equal(event.get(field),value): violation('mapping_'+field+'_mismatch',n)
                 if kind=='configure':
@@ -145,6 +149,8 @@ def check_mapping(program, plan, contract, context, validation, evidence, rules,
                 rights={k:admission['grants'].get('waits.'+str(rule)+'.'+k) for k in WAIT_RIGHTS}
                 if not wire_equal(event.get('rights'),rights): violation('wait_rights_not_separately_admitted',index)
                 rebuilt['events'].append({'kind':'wait','rule':rule,'covers':covers})
+                if synthetic and 'descriptor_pool' in context:
+                    rebuilt['events'][-1]['coverage_model'] = event.get('coverage')
             elif kind=='release':
                 if event.get('allocation')!=wanted.get('allocation') or event.get('target')!='analysis.release': violation('release_mapping_mismatch',index)
                 rebuilt['events'].append({'kind':'release','allocation':event.get('allocation')})

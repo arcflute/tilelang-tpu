@@ -68,3 +68,48 @@ class LastRead(unittest.TestCase):
             self.assertEqual(D.audit_load(r,r,{key:True})['status'],'INVALID')
         for patch in ({'generation':True},{'direction':'add'},{'role':'src'}):
             self.assertEqual(D.audit_load({**r,**patch},r,{})['status'],'INVALID')
+
+
+def pool(*ids, **kw):
+    return {**dict(version='synthetic-load-tr-v1', registers=list(ids), excluded=[],
+                   reserved=[], occupied=[]), **kw}
+
+
+class DescriptorPlans(unittest.TestCase):
+    def search(self, resource, **extra):
+        cfg = options(scenario='P0', descriptor_pool=resource, adaptive=True,
+                      class_limits={'tensor_dma':1,'tensor_arithmetic':1}, **extra)
+        p,c,ctx = M.project(graph(), cfg)
+        pools,stats,_ = M._candidate_sets(p,c,ctx,cfg)
+        rows,ordered,ctrl = M.compare(p,c,ctx,cfg,pools)
+        self.assertEqual(stats['attempts'], stats['configuration_checks'])
+        self.assertLessEqual(stats['attempts'], cfg['attempts'])
+        self.assertTrue(ctrl['eligible'])
+        return p,c,ctx,ordered[0]
+
+    def test_non_capture(self):
+        for k in (11,17,31):
+            p,c,ctx,row = self.search(pool(k))
+            self.assertIs(c['facts']['configuration_capture_at_issue']['value'], False)
+            self.assertEqual(row['metrics']['cross'],1)
+            self.assertEqual(list(row['plan']['load_tr'].values()),[k])
+            for bad in ({}, {'C0':k},dict.fromkeys(row['plan']['load_tr'],k+1)):
+                q = dict(row['plan'],load_tr=bad)
+                self.assertEqual(V.verify_plan(p,q,c,ctx).as_dict()['status'],'INVALID')
+            for changed in (dict(ctx,descriptor_pool=pool()),dict(ctx,domain='real')):
+                self.assertEqual(V.verify_plan(p,row['plan'],c,changed).as_dict()['status'],'INVALID')
+
+    def test_blocked_pool(self):
+        for a in (pool(), pool(11,occupied=[11]), pool(11,reserved=[11]), pool(11,excluded=[11])):
+            row = self.search(a)[-1]
+            self.assertEqual(row['metrics']['cross'],0)
+            self.assertNotIn('load_tr',row['plan'])
+        self.assertNotIn('load_tr',self.search(pool(11),attempts=1)[-1]['plan'])
+
+    def test_reject_pool(self):
+        for a in (pool(True),pool(8),pool(10),pool(32),pool(7),pool(12.0),pool(11,11),
+                  pool(11,12),pool(12,reserved=[11]),pool(11,version='real'),pool(11,proven=True)):
+            with self.assertRaises(ValueError):
+                options(scenario='P0',descriptor_pool=a)
+        with self.assertRaises(ValueError):
+            options(scenario='P1',descriptor_pool=pool(11))
