@@ -17,7 +17,8 @@ from .rv_validation_boundary import validation_goal
 
 
 def _options(options):
-    defaults = {'width': 6, 'attempts': 4096, 'predict': True, 'placement_budget': None}
+    defaults = {'width': 6, 'attempts': 4096, 'predict': True, 'placement_budget': None,
+                'staged': False, 'adaptive': False, 'class_limits': None, 'prefer_load': False}
     if (not isinstance(options, dict) or set(options) - set(defaults) !=
             {'scenario', 'budget', 'credits', 'reserved'}):
         raise ValueError('explicit synthetic scenario and resource bounds required')
@@ -27,6 +28,15 @@ def _options(options):
     for key, limit in [('width', 12), ('attempts', 4096), ('credits', 2), ('budget', 2**31-1)]:
         if type(cfg[key]) is not int or not 1 <= cfg[key] <= limit:
             raise ValueError('invalid limit: ' + key)
+    if any(type(cfg[k]) is not bool for k in ('staged','adaptive','prefer_load')):
+        raise ValueError('expected Boolean experiment flags')
+    if cfg['class_limits'] is not None:
+        from .rv_mapping_types import wire_equal
+        if cfg['credits'] != 2 or not wire_equal(cfg['class_limits'],
+                {'tensor_dma':1,'tensor_arithmetic':1}):
+            raise ValueError('expected explicit synthetic one-per-class limits with total two')
+    if cfg['adaptive'] or cfg['prefer_load'] or cfg['class_limits'] is not None:
+        cfg['staged'] = True
     if cfg['placement_budget'] is None:
         cfg['placement_budget'] = cfg['budget']
     if type(cfg['placement_budget']) is not int or not 0 < cfg['placement_budget'] <= cfg['budget']:
@@ -64,6 +74,9 @@ def project(real, cfg):
     assumptions.remove('no reserved regions in the synthetic address space')
     assumptions.append('synthetic excluded intervals per lane: ' + str(cfg['reserved']))
     ctx['resources']['reserved_per_lane'] = fact(cfg['reserved'], 'SYNTHETIC', ['explicit exclusions'])
+    if cfg.get('class_limits') is not None:
+        ctx['resources']['class_outstanding'] = dict(cfg['class_limits'])
+        assumptions.append('synthetic one outstanding command per resource class')
     ctx['resources']['program_digest'] = digest(p)
     resource, errors, gaps = bounds(p, ctx)
     bad, unknown = check_contract(c, ctx)
@@ -107,7 +120,12 @@ def _reservation(b):
     return sum(b.families[f]['bytes_per_lane'] for f, _ in set(b.locations.values()))
 
 
-def _priority(b):
+def _store_first(tasks, group):
+    return int(len(group)==2 and all(tasks[n]['resource']=='tensor_dma' for n in group)
+               and any(a['space']=='GMEM' and a['mode']==2 for a in tasks[group[0]]['accesses']))
+
+
+def _priority(b, prefer_load=False):
     groups, tail = _groups(b.tasks, b.q['events'])
     cross = sum(g['cross'] for g in groups)
     # Reward a full group in progress, and don't prefer a forced singleton
@@ -117,7 +135,8 @@ def _priority(b):
         cross += left['iteration'] != right['iteration'] and left['resource'] != right['resource']
     indices = tuple(b.names.index(n) for n in b.order)
     versions = tuple(b.q['allocations'][a]['version'] for n in b.order for a in b.q['bindings'][n])
-    return len(groups), -cross, sum(indices), _reservation(b), indices, versions
+    penalty = sum(_store_first(b.tasks, g['tasks']) for g in groups) + _store_first(b.tasks, tail) if prefer_load else 0
+    return len(groups), -cross, sum(indices), _reservation(b), penalty, indices, versions
 
 
 def beam(p, c, ctx, cfg):
@@ -135,9 +154,22 @@ def beam(p, c, ctx, cfg):
     frontier, rejected = [root], Counter()
     stats = {'attempts': 0, 'layers': [], 'pruned': 0, 'limited': False,
              'rejections': rejected, 'complete': 0}
+    adaptive = cfg.get('adaptive', False)
+    if adaptive:
+        stats.update(expansion=[], screened=0)
     for depth in range(len(root.names)):
         successors = []
-        for b in frontier:
+        left = len(root.names) - depth
+        start = stats['attempts']
+        # Upper bound for one continuation: <= 2 group choices x 2 slots
+        # per unissued operation. Spend surplus on additional frontier states.
+        reserve = 2 * left * (left - 1)
+        width = len(frontier)
+        if adaptive:
+            width = min(width, max(1, (cfg['attempts']-start-reserve)//(4*left)))
+            stats['pruned'] += len(frontier)-width
+            stats['expansion'].append(dict(depth=depth, width=width, start=start, reserve=reserve))
+        for b in frontier[:width]:
             opened = [n for n in b.order if not b.fully_reusable(n)]
             choices = [b] if len(opened) < min(2, cfg['credits']) else []
             if opened:
@@ -149,7 +181,24 @@ def beam(p, c, ctx, cfg):
                     if n in state.rights or not state.pred[n] <= state.rights.keys():
                         continue
                     local_write = any(a['space'] == 'LMEM' and a['mode'] == 2 for a in t['accesses'])
+                    if adaptive:
+                        # A missing visibility predecessor cannot be repaired by
+                        # either slot choice. Count the eliminated alternatives.
+                        if any('device' not in state.rights.get(v[0],{}).get('visible',())
+                               for i in range(len(t['accesses']))
+                               if (v := state.reads.get((n,i))) is not None):
+                            stats['screened'] += resource['versions'] if local_write else 1
+                            continue
                     for k in range(resource['versions'] if local_write else 1):
+                        if adaptive and local_write and cfg['predict']:
+                            obj = next(a['storage'] for a in t['accesses'] if a['mode']==2)
+                            family = state.object_family[obj]
+                            if ((family,k) not in state.locations.values()
+                                and _reservation(state)+state.families[family]['bytes_per_lane']
+                                    > cfg['placement_budget']):
+                                stats['screened'] += 1
+                                rejected['predicted_reservation'] += 1
+                                continue
                         if stats['attempts'] >= cfg['attempts']:
                             stats['limited'] = True
                             return [], stats
@@ -170,7 +219,7 @@ def beam(p, c, ctx, cfg):
         # Heuristic diversity, never a claim of future-state equivalence.
         # Round-robin across source orders before retaining alternative slots.
         buckets = {}
-        for b in sorted(successors, key=_priority):
+        for b in sorted(successors, key=lambda b:_priority(b, cfg.get('prefer_load',False))):
             key = tuple(e.get('task') for e in b.q['events'] if e['kind'] != 'configure')
             buckets.setdefault(key, []).append(b)
         frontier = [group[i] for i in range(max(map(len, buckets.values())))
@@ -203,6 +252,12 @@ def _rank(m):
 
 
 def compare(p, c, ctx, cfg, pools):
+    from .rv_mapping_types import wire_equal
+    r, bad, gaps = bounds(p,ctx)
+    if bad or gaps or not wire_equal([r.get('class_outstanding'), r['outstanding'],
+                                    r['budget'],r['reserved']],
+                                   [cfg.get('class_limits'),cfg['credits'],cfg['budget'],cfg['reserved']]):
+        raise ValueError('resource selection scope mismatch')
     from .rv_backend_mapping import describe_mapping
     from .rv_mapping_verify import check_mapping
     from .rv_mapping_types import mapping_rules
@@ -267,7 +322,14 @@ def compare(p, c, ctx, cfg, pools):
         for row in matches:
             if row is not primary:
                 row['equivalent_to'] = primary['plan_digest']
-    unique.sort(key=lambda r:_rank(r['metrics']))
+    def key(row):
+        rank = _rank(row['metrics'])
+        if cfg.get('prefer_load'):
+            tasks = {t['name']:t for t in p['tasks']}
+            cost = sum(_store_first(tasks,g['tasks']) for g in row['metrics']['groups'])
+            return (*rank[:4],cost,*rank[4:])
+        return rank
+    unique.sort(key=key)
     for row in unique:
         x = _rank(row['metrics'])[:4]
         row['pareto'] = not any(y != x and all(a<=b for a,b in zip(y,x))
@@ -338,6 +400,8 @@ def preview_safely(analysis, source, before, after, original, target, options, i
             receipt = {'plan_digest':row['plan_digest'], 'shadow':shadow,
                        'requirements':spec['requirements'], 'status':'CHECK_FAILED'}
             if shadow['status']=='SHADOW_SCHEDULE_OBSERVED':
+                if any('placement_witness' not in obj for obj in (shadow, shadow['storage_reference'])):
+                    raise ValueError('missing live placement observation')
                 receipt['check'] = check_result(analysis,spec,shadow,source,identity)
                 if receipt['check']['status']==VALID:
                     receipt['status'] = 'OBSERVED'
@@ -357,21 +421,35 @@ def preview_safely(analysis, source, before, after, original, target, options, i
                     receipt['real_check'] = {'plan':probe, 'status':actual['status'],
                                              'violations':actual['violations'],
                                              'obligations':actual['obligations']}
+                    if cfg['staged']:
+                        from .rv_mixed_completion import staged_check
+                        receipt['staged'] = staged_check(analysis,spec,shadow,cfg)
+                        if receipt['staged']['status'] != VALID:
+                            receipt['status'] = 'CHECK_FAILED'
                     if actual['status'] == 'INVALID':
                         receipt['status'] = 'CHECK_FAILED'
             else:
                 ref = shadow.get('storage_reference',{})
                 # Only a concrete hard reservation failure is retryable. An
                 # identity, value or observation failure terminates selection.
-                errors = placement_conflict(analysis, spec, ref, identity)
+                from .rv_mixed_check import reject_permissions
+                reject_permissions(shadow)
+                errors = (placement_conflict(analysis, spec, ref, identity)
+                          if shadow['status']=='SHADOW_SCHEDULE_REJECTED'
+                          and shadow['diagnostics']==['ValueError: live M23 storage/request checks failed']
+                          else [])
                 if errors:
-                    receipt.update(status='PLACEMENT_REFUSED', conflict=errors)
+                    receipt.update(status='PLACEMENT_REFUSED', conflict=errors,
+                                   failure_domain=('hard_reservation_budget' if 'reservation_budget_exceeded' in errors
+                                                   else 'bounded_separate_placement'))
             return receipt
 
         out['control'] = attempt(control)
         if out['control']['status']=='CHECK_FAILED':
             raise ValueError('control materialization/check failed')
         if stats['limited']:
+            out['search_stop'] = 'SEARCH_LIMIT'
+        if stats['limited'] and not cfg['adaptive']:
             raise ValueError('bounded search attempts exhausted')
         for row in ordered[:4]:
             if row is control:
@@ -383,6 +461,7 @@ def preview_safely(analysis, source, before, after, original, target, options, i
                 continue
             if receipt['status'] != 'OBSERVED':
                 raise ValueError('non-resource failure; no retry')
+            out['baseline_selected'] = row['pool']==0
             out.update(status='MIXED_SHADOW_OBSERVED', selected=row['plan_digest'],
                        shadow_event_order_applied=True, shadow_schedule_text_generated=True)
             break

@@ -446,6 +446,13 @@ class _Checker:
             active = set()
             pending = [n for n, rights in issued.items() if rights['done'] is not True]
             self.metrics['peak_in_flight_tasks'] = max(self.metrics['peak_in_flight_tasks'], len(pending))
+            for cls, bound in self.resources.get('class_outstanding', {}).items():
+                active_class = [n for n in pending if self.tasks[n]['resource'] == cls]
+                if len(active_class) > bound:
+                    certain = async_known and sum(issued[n]['done'] is False and self.unconditional(n)
+                                                  for n in active_class) > bound
+                    self.report('INVALID' if certain else 'UNKNOWN', 'class_command_limit_exceeded',
+                                active_class, detail={'event': event_index, 'class': cls, 'limit': bound})
             credit = self.resources.get('outstanding')
             if credit is not None and len(pending) > credit:
                 definite = [n for n in pending if issued[n]['done'] is False and self.unconditional(n)]

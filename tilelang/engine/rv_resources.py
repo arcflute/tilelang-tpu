@@ -91,6 +91,15 @@ def bounds(program, context):
         errors.append('budget_exceeds_capacity')
     if r.get('max_versions_per_object') != 2 or r.get('max_addresses_per_input_family') != 2:
         errors.append('unsupported_version_limit')
+    if 'class_outstanding' in r:
+        limits = r['class_outstanding']
+        if (context.get('domain') != 'synthetic_test' or not isinstance(limits,dict)
+                or set(limits) != {'tensor_dma','tensor_arithmetic'}
+                or result['outstanding'] != 2
+                or any(type(v) is not int or v != 1 for v in limits.values())):
+            errors.append('invalid_synthetic_class_limits')
+        else:
+            result['class_outstanding'] = dict(limits)
     result['versions'] = 2
     return result, errors, gaps
 

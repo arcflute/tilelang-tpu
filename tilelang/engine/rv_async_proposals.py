@@ -129,6 +129,11 @@ class _Builder:
         pending = [n for n, s in self.rights.items() if s['complete'] is not True]
         if len(pending) >= self.r['outstanding']:
             raise _Blocked('outstanding_command_credit', pending)
+        cap = self.r.get('class_outstanding', {}).get(t['resource'])
+        if cap is not None:
+            same = [n for n in pending if self.tasks[n]['resource'] == t['resource']]
+            if len(same) >= cap:
+                raise _Blocked('class_command_credit', same)
         for n in self.order:
             if self.rights[n]['config'] is True:
                 continue
