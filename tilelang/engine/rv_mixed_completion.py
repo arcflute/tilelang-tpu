@@ -1,0 +1,446 @@
+# Copyright (c) Tile-AI Corporation.
+# Licensed under the MIT License.
+"""Independent bounded interleaving oracle for an explicit synthetic tile model.
+
+No planner, plan verifier, scheduling checker or code generator is imported.
+One formal coordinate ranges over the *whole* tile. Memory keys are physical
+slot bases or parameter/region pairs, never a lane packing approximation.
+"""
+from collections import deque
+from itertools import permutations
+from math import prod
+from time import monotonic
+
+from .rv_contracts import digest
+from .rv_mapping_types import wire_equal
+
+
+ISSUE, CONFIG, FREE, R0, R1, S0, S1, VALUE, WRITE, PUB, TARGET, DEVICE, HOST, CREDIT = (
+    1 << i for i in range(14))
+READ, RELEASE = (R0, R1), (S0, S1)
+RELAX = {'source': S0 | S1, 'visible': DEVICE, 'target': TARGET, 'host': HOST,
+         'credit': CREDIT, 'configuration': FREE}
+FIELDS = {'load': {'GR32', 'TR9'}, 'store': {'TR8', 'GR32'},
+          'add': {'TR8', 'TR9', 'TR10', 'CFG:satu', 'CFG:round_mode'}}
+VALID = 'VALID_UNDER_CONTRACT'
+
+
+def _require(ok, msg):
+    if not ok:
+        raise ValueError(msg)
+
+
+def _reference(case):
+    """Read before redefining, in original program order. Keep every use."""
+    logical, uses, nodes, outputs = {}, [], [], []
+    for i, op in enumerate(case['source']):
+        inputs = []
+        for pos, key in enumerate(op['reads']):
+            if key.startswith('G'):
+                token = ('input', key)
+            else:
+                token = logical[key]
+            inputs.append(token)
+            uses.append([token[0], i, pos])
+        expr = (['fp16_add', i, *[x[1] for x in inputs], 'round=0', 'satu=0,false']
+                if op['kind'] == 'add' else ['copy', i, inputs[0][1]])
+        token = (i, digest(expr))
+        nodes.append({'arguments': inputs, 'expression': expr, 'value': token[1]})
+        logical[op['dest']] = token
+        if op['kind'] == 'store':
+            outputs.append([i, op['dest'], token[1]])
+    return nodes, uses, outputs
+
+
+def _validate(c):
+    n = len(c['source'])
+    ops = c['issued']
+    _require(0 < n <= 32 and len(ops) == n, 'task count')
+    _require(c['profile'] in ('P0', 'P1', 'P2') and type(c['credits']) is int
+             and c['credits'] in (1, 2), 'scenario')
+    _require(set(c['limits']) == {'dma', 'arithmetic'} and all(
+        type(k) is int and 1 <= k <= c['credits'] for k in c['limits'].values()), 'class budget')
+    prefix = []
+    _require(len(c['groups']) == len(c['prefixes']), 'missing wait')
+    for group, prior in zip(c['groups'], c['prefixes']):
+        _require(0 < len(group) <= 2 and all(type(i) is int for i in group), 'group')
+        prefix.extend(group)
+        _require(wire_equal(prefix, prior), 'wait prefix')
+    _require(sorted(prefix) == list(range(n)), 'missing or duplicate task or drain')
+    stores = []
+    for i, (orig, op) in enumerate(zip(c['source'], ops)):
+        kind = orig['kind']
+        _require(kind == op['kind'] and orig['name'] == op['name']
+                 and len(orig['reads']) == len(op['reads']) == (2 if kind == 'add' else 1),
+                 'operation or source identity')
+        _require(set(op['fields']) == FIELDS[kind], 'partial configuration')
+        if kind == 'add':
+            _require(wire_equal(op['fields']['CFG:satu'], ['0', 'false']) and
+                     wire_equal(op['fields']['CFG:round_mode'], ['0']), 'numeric mode')
+        if kind == 'store':
+            stores.append(i)
+            _require(orig['dest'] == op['dest'], 'GMEM write')
+    _require([i for i in prefix if ops[i]['kind'] == 'store'] == stores, 'writeback order')
+
+
+def _atomic(case):
+    """Cross-check by eager execution of every permutation within a drained group."""
+    env, oracle, ways = {}, {}, 1
+    for t in case['source']:
+        inputs = [oracle.get(loc, loc) for loc in t['reads']]
+        result = (t['name'], *inputs)
+        oracle[t['name']] = result
+        oracle[t['dest']] = result
+    for group in case['groups']:
+        ends = []
+        for order in permutations(group):
+            image = dict(env)
+            for i in order:
+                t = case['issued'][i]
+                result = (t['name'], *[image.get(loc, loc) for loc in t['reads']])
+                if result != oracle[t['name']]:
+                    return {'status': 'INVALID', 'order': list(order)}
+                image[t['dest']] = result
+            ends.append(image)
+        if any(x != ends[0] for x in ends):
+            return {'status': 'UNKNOWN'}
+        ways *= len(ends)
+        env = ends[0]
+    return {'status': 'ATOMIC_FULL_DRAIN_ONLY', 'permutations': ways}
+
+
+def _actions(mask, kind, early, waiting, coupled):
+    # No FIFO or issue-return constraint on the data reads.
+    if not mask & CONFIG:
+        yield CONFIG, 'last_configuration_read'
+    elif not mask & FREE and (early or waiting and mask & PUB):
+        yield FREE, 'configuration_reusable'
+    for i in range(2 if kind == 'add' else 1):
+        if not mask & READ[i]:
+            yield READ[i], 'read'+str(i)
+        elif not mask & RELEASE[i]:
+            yield RELEASE[i], 'release'+str(i)
+    if not mask & VALUE:
+        if mask & R0 and (kind != 'add' or mask & R1):
+            yield VALUE, 'produce'
+    elif not mask & WRITE:
+        yield WRITE, 'write'
+    elif not mask & PUB:
+        if mask & CONFIG:
+            yield PUB | (CREDIT if coupled else 0), 'publish'
+    else:
+        for flag, name in ((TARGET, 'target_reusable'), (DEVICE, 'device_visible'),
+                           (HOST, 'synthetic_host_visible'), (CREDIT, 'return_credit')):
+            if not mask & flag and (flag != HOST or kind == 'store'):
+                yield flag, name
+
+
+def _explore(c, weak, coupled, history, max_states, max_edges, seconds):
+    start = monotonic()
+    ref, uses, outputs = _reference(c)
+    ops, profile = c['issued'], c['profile']
+    n = len(ops)
+    early = [profile == 'P2' or profile == 'P1' and t['kind'] != 'add' for t in ops]
+    classes = ['arithmetic' if t['kind'] == 'add' else 'dma' for t in ops]
+    full = [(ISSUE | CONFIG | FREE | R0 | S0 | VALUE | WRITE | PUB | TARGET | DEVICE | CREDIT
+             | ((R1 | S1) if t['kind'] == 'add' else 0)
+             | (HOST if t['kind'] == 'store' else 0)) for t in ops]
+    locations = sorted({k for t in ops for k in [*t['reads'], t['dest']]})
+    dst = [locations.index(t['dest']) for t in ops]
+    src = [[locations.index(k) for k in t['reads']] for t in ops]
+    users = [[(i, j) for i, reads in enumerate(src) for j, loc in enumerate(reads)
+              if loc == k] for k in range(len(locations))]
+    host, last, overwrites, overlaps, entered, group_of = [], {}, {}, [], {}, {}
+    for g, group in enumerate(c['groups']):
+        for i in group:
+            group_of[i] = g
+            overwrites[i] = [(field, last[field]) for field in ops[i]['fields'] if field in last]
+            for field in ops[i]['fields']:
+                last[field] = i
+            host.extend([('configure', i), ('submit', i), ('return', i)])
+        for i in group:
+            entered[i] = len(host)
+        host.extend([('enter_wait', g), ('leave_wait', g)])
+        if len(group) == 2:
+            i, j = group
+            overlaps.append(dict(group=g, earlier=i, later=j,
+                direction=ops[i]['kind']+'->'+ops[j]['kind'],
+                fields=sorted(set(ops[i]['fields']) & set(ops[j]['fields'])),
+                slots=sorted({locations[k] for k in set(src[i]+[dst[i]]) & set(src[j]+[dst[j]])}),
+                latest_read='issue_return' if early[i] else 'group_wait',
+                required='before_next_overwrite', credits=[classes[i], classes[j]],
+                scope='synthetic_test', real='UNKNOWN'))
+    host.append(('wrapper', -1))
+    # pc fixes every configuration generation and its value. Any incorrect
+    # read terminates the branch immediately, so a set read bit uniquely
+    # determines its token. A memory cell stores its last writer, even across waits.
+    initial = (0, (0,)*n, (-1,)*len(locations), ())
+    parents = {initial: None}
+    todo = deque([initial])
+    transitions = terminals = 0
+    exits = [set() for _ in c['groups']]
+    orders = [set() for _ in c['groups']]
+    final_orders, final_images = set(), set()
+    relaxed = RELAX.get(weak, 0)
+    keep = history or bool(weak)
+    cache = {}
+
+    def finish(status, reason=None, detail=None):
+        # Products only across proven singleton cuts, never on weakened waits.
+        unique_cuts = all(len(x) == 1 for x in exits)
+        count = (len(final_orders) if keep else prod(map(len, orders)) if unique_cuts else None)
+        result = dict(status=status, reason=reason, states=len(parents), transitions=transitions,
+                      terminals=terminals, distinct_outputs=len(final_images),
+                      completion_orders=count if status == VALID else None,
+                      cut_sizes=list(map(len, exits)), reuse=overlaps, consumers=uses,
+                      source_values=ref, writes=outputs, atomic=_atomic(c),
+                      max_states=max_states, max_transitions=max_edges, seconds_limit=seconds,
+                      publication_history=keep, weak=weak, credit_at_publish=coupled)
+        if reason:
+            chain, cur = [], state
+            while parents[cur] is not None:
+                cur, step = parents[cur]
+                chain.append(step)
+            result.update(prefix=list(reversed(chain)), detail=detail, pc=pc)
+        return result
+
+    while todo:
+        state = todo.popleft()
+        pc, masks, memory, published = state
+        if monotonic()-start > seconds:
+            return finish('BOUNDED', 'time')
+        if pc == len(host):
+            terminals += 1
+            final_images.add(tuple(memory[dst[i]] for i, _, _ in outputs))
+            final_orders.add(published)
+            continue
+        action, i = host[pc]
+        possible = []
+        ok = True
+        updated = masks
+        if action == 'configure':
+            conflict = [(key,j) for key,j in overwrites[i] if not masks[j] & FREE]
+            if conflict:
+                return finish('INVALID', 'configuration_live', [i, conflict, 'expected free',
+                              [(j,masks[j]) for _,j in conflict]])
+        elif action == 'submit':
+            used = [j for j, m in enumerate(masks) if m and not m & CREDIT]
+            if (len(used) >= c['credits'] or
+                    sum(classes[j] == classes[i] for j in used) >= c['limits'][classes[i]]):
+                return finish('INVALID', 'credit_unavailable', [i, used])
+            updated = masks[:i]+(ISSUE,)+masks[i+1:]
+        elif action == 'return':
+            ok = not early[i] or masks[i] & FREE
+        elif action == 'leave_wait':
+            ok = all(masks[j] & ~relaxed == full[j] & ~relaxed for j in c['prefixes'][i])
+            if ok:
+                exits[i].add((masks, memory))
+        elif action == 'wrapper' and list(masks) != full:
+            return finish('INVALID', 'undrained_exit',
+                          [[j, m, full[j]] for j, m in enumerate(masks) if m != full[j]])
+        if ok:
+            possible.append(((pc+1, updated, memory, published), [action, i]))
+        for j, m in enumerate(masks):
+            if not m or m == full[j]:
+                continue
+            key = (m, ops[j]['kind'], early[j], pc > entered[j], coupled)
+            if key not in cache:
+                cache[key] = list(_actions(*key))
+            for flag, label in cache[key]:
+                image, order = memory, published
+                if flag in READ:
+                    r = READ.index(flag)
+                    k = src[j][r]
+                    w = memory[k]
+                    want = ref[j]['arguments'][r]
+                    got = (w, ref[w]['value']) if w >= 0 else ('input', locations[k])
+                    if want != got or (w >= 0 and not masks[w] & DEVICE):
+                        return finish('INVALID', 'wrong_input' if want != got else 'invisible_input',
+                                      [j, r, locations[k], want, got])
+                elif flag == WRITE:
+                    k = dst[j]
+                    w = memory[k]
+                    pending = [(t, r) for t, r in users[k]
+                               if masks[t] and not masks[t] & RELEASE[r]]
+                    if pending or (w >= 0 and not masks[w] & TARGET):
+                        return finish('INVALID', 'slot_live', [j, locations[k], w, pending])
+                    image = memory[:k]+(j,)+memory[k+1:]
+                elif flag & PUB:
+                    g = group_of[j]
+                    if not any(masks[t] & PUB for t in c['groups'][g]):
+                        orders[g].add(j)
+                    if keep:
+                        order += (j,)
+                possible.append(((pc, masks[:j]+(m | flag,)+masks[j+1:], image, order), [label, j]))
+        if not possible:
+            return finish('INVALID', 'deadlock')
+        for child, step in possible:
+            if transitions >= max_edges or (child not in parents and len(parents) >= max_states):
+                return finish('BOUNDED', 'transitions' if transitions >= max_edges else 'states')
+            transitions += 1
+            if child not in parents:
+                parents[child] = (state, step)
+                todo.append(child)
+    return finish(VALID if terminals else 'INVALID', None if terminals else 'empty')
+
+
+def explore(case, *, weaken=None, credit_at_publish=False, history=False,
+            max_states=50000, max_transitions=500000, seconds=30):
+    """Pure model tests only. No weak-wait override exists on the compiler path."""
+    try:
+        _validate(case)
+        _require(weaken is None or weaken in RELAX, 'unknown relaxation')
+        _require(1 <= max_states <= 100000 and 1 <= max_transitions <= 1000000
+                 and 0 < seconds <= 30, 'budget')
+        return _explore(case, weaken, credit_at_publish, history, max_states, max_transitions, seconds)
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, RecursionError) as exc:
+        return {'status': 'INVALID', 'reason': str(exc)}
+
+
+def _tile(op, addresses, shape):
+    access = op['accesses']
+    kind = {('GMEM', 'LMEM'): 'load', ('LMEM', 'GMEM'): 'store',
+            ('LMEM', 'LMEM', 'LMEM'): 'add'}[tuple(a['space'] for a in access)]
+    add = kind == 'add'
+    _require(op['operation'] == ('tl.tpu.add' if add else 'tl.tpu.copy')
+             and wire_equal([a['mode'] for a in access], [2,1,1] if add else [1,2]), 'opcode')
+    reads = []
+    for a in access:
+        region = a['region']
+        _require(a['dtype'] == 'float16' and len(region) == 2 and
+                 [hi-lo for lo,hi in region] == shape, 'nonuniform tile')
+        if a['space'] == 'GMEM':
+            key = 'G'+str(a['owner'])+str(region)
+        else:
+            _require(a['shape'] == shape and region == [[0,v] for v in shape], 'partial local')
+            key = ('L'+str(addresses[a['owner']])) if addresses is not None else a['instance']
+        if a['mode'] == 1:
+            reads.append(key)
+        else:
+            dest = key
+    return dict(kind=kind, reads=reads, dest=dest)
+
+
+def decode(real, spec, shadow, cfg):
+    """Run after the structural gate. Re-read C and IR, never its value-flow verdict."""
+    from .rv_shadow_schedule_check import check_c
+    from .rv_mixed_check import check_projection, reject_permissions
+    from .rv_native_facts import read_assignment
+    p, c, ctx = (spec[k] for k in ('program','contract','context'))
+    reject_permissions(shadow)
+    _require(shadow['real_backend_admission']=='UNKNOWN' and shadow['SDK_wait_binding']=='UNBOUND',
+             'domain escalation')
+    res = check_projection(real['lifecycle'], p, c, ctx)
+    profile = cfg['scenario']
+    facts = c['facts']
+    _require(facts['configuration_capture_at_issue']['value'] is (profile == 'P2')
+             and ('configuration_read_complete_on_issue_return' in facts) == (profile == 'P1')
+             and cfg['credits'] == res['outstanding'], 'scenario substitution')
+    caps = res.get('class_outstanding')
+    _require(wire_equal([caps, res['budget'],res['reserved'],spec['placement']['budget']],
+                        [cfg.get('class_limits'),cfg['budget'],cfg['reserved'],cfg['placement_budget']]),
+             'resource substitution')
+    wait = c['waits']['all']
+    _require(wait['coverage'] == 'all_prior_tasks', 'coverage')
+    for k in ('execution_complete','source_reusable','target_reusable',
+              'configuration_reusable','target_visible_to'):
+        f = wait['facts'].get(k, {})
+        if f.get('status') != 'SYNTHETIC' or not wire_equal(
+                f.get('value'), ['device','host'] if k == 'target_visible_to' else True):
+            raise LookupError('missing synthetic wait right '+k)
+    ref = shadow['storage_reference']
+    actual = shadow['allocated_facts']
+    q = shadow['rebound_plan']
+    _require(wire_equal(q['events'],spec['plan']['events']) and
+             wire_equal(q['bindings'],spec['plan']['bindings']) and
+             q['program_digest']==digest(p), 'event/binding source')
+    problem, addresses = read_assignment(shadow['schedule_after_address'], actual)
+    _require(wire_equal(addresses,shadow['actual_addresses']) and
+             wire_equal(problem,shadow['native_problem']), 'stale slots')
+    intervals = sorted((a, a+item['size']) for a,item in zip(addresses,problem['buffers']))
+    _require(all(x[1] <= y[0] for x,y in zip(intervals,intervals[1:])), 'slot overlap')
+    analysis = shadow['schedule_analysis']
+    names = actual['source_tasks']
+    checked = check_c(analysis['lifecycle'], dict(source=shadow['schedule_source'],
+        events=analysis['emission_events'], format='rv-copy-add-C-v1'), names, q, ref['shadow_source'])
+    _require(checked['status'] == VALID, 'actual C')
+    source = ref['original_facts']['operations']
+    tasks = real['lifecycle']['tasks']
+    ids = {t['name']:i for i,t in enumerate(tasks)}
+    _require(len(source) == len(ids) == len(tasks) == len(actual['operations']) == len(names)
+             and set(names)==set(ids), 'source bijection')
+    shape = next(a['shape'] for op in source for a in op['accesses'] if a['space']=='LMEM')
+    original = [dict(_tile(op,None,shape),name=t['name']) for op,t in zip(source,tasks)]
+    # Distinct external regions of one parameter must be disjoint. Repeated
+    # reads of the same immutable tile are allowed. No in-place GMEM.
+    externals = []
+    for op in source:
+        for a in op['accesses']:
+            if a['space']=='GMEM':
+                for other in externals:
+                    if a['owner']==other['owner'] and all(
+                            max(v[0],w[0]) < min(v[1],w[1])
+                            for v,w in zip(a['region'],other['region'])):
+                        _require(a['mode']==other['mode']==1 and a['region']==other['region'],
+                                 'partial external alias')
+                externals.append(a)
+    issued = [None]*len(names)
+    for k,name in enumerate(names):
+        i = ids[name]
+        t = analysis['lifecycle']['tasks'][k]
+        obj = checked['observation']['instances'][t['name']]
+        operands = actual['operations'][k]['accesses']
+        _require(len(q['bindings'][name]) == len(operands) == len(obj['operands']),
+                 'missing operand')
+        for arg, binding, observed in zip(operands,q['bindings'][name],obj['operands']):
+            alloc = q['allocations'][binding]
+            if arg['space']=='LMEM':
+                base = addresses[arg['owner']]
+                _require(wire_equal(alloc['native']['address'],base) and
+                         wire_equal(observed['native_address'],base), 'physical route')
+            else:
+                offset = 2*(arg['region'][0][0]*arg['shape'][1] + arg['region'][1][0])
+                _require(observed['base']==arg['owner'] and observed['byte_offset']==offset,
+                         'external route')
+        regs = {}
+        for conf in obj['configurations']:
+            args = conf['args']
+            fn = conf['name']
+            key = (fn[4:].upper()+args[0] if fn in ('rvt_tr','rvt_gr')
+                   else 'CFG:'+fn[len('rvt_cfg_'):])
+            _require(key not in regs, 'duplicate register')
+            regs[key] = args
+        _require({'state:'+key for key in regs} == {x['storage'] for x in tasks[i]['states']},
+                 'configuration footprint')
+        issued[i] = dict(_tile(actual['operations'][k],addresses,shape), name=name, fields=regs,
+                         bindings=q['bindings'][name], generation=k, descriptors=obj['operands'])
+    groups, prefixes, start = [], [], 0
+    for marker in checked['waits']:
+        end = marker['after_nodes']
+        prefix = names[:end]
+        event = q['events'][marker['event_id']]
+        _require(event['rule']=='all' and event['coverage_model']=='all_prior_tasks' and
+                 prefix == marker['covers'] == event['covers'],
+                 'marker prefix')
+        groups.append([ids[n] for n in names[start:end]])
+        prefixes.append([ids[n] for n in prefix])
+        start = end
+    _require(start==len(names), 'final wait')
+    return dict(profile=profile, shape=shape, credits=cfg['credits'], source=original,
+                limits={k:(caps or {}).get('tensor_'+k,cfg['credits']) for k in ('dma','arithmetic')},
+                issued=issued, groups=groups, prefixes=prefixes)
+
+
+def staged_check(real, spec, shadow, cfg):
+    """Offline diagnostic only. Structural validation remains mandatory outside."""
+    out = dict(domain='synthetic_test', real='UNKNOWN', execution_allowed=False)
+    try:
+        case = decode(real,spec,shadow,cfg)
+        from copy import deepcopy
+        out.update(case=deepcopy(case), inputs=digest([real['lifecycle'],real['allocation_use_index'],
+                   spec,shadow,cfg]), **explore(case, max_states=100000, max_transitions=1000000))
+    except LookupError as exc:
+        out.update(status='UNKNOWN' if type(exc) is LookupError else 'INVALID', reason=str(exc))
+    except (AttributeError, TypeError, ValueError, RecursionError, OverflowError) as exc:
+        out.update(status='INVALID', reason=str(exc))
+    return out
