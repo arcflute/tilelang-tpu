@@ -49,6 +49,17 @@ class CounterPeriodTests(unittest.TestCase):
         self.assertFalse(r['runtime_entry_proved']); self.assertFalse(r['execution_allowed'])
         return r
 
+    def test_wire_types_at_transition_boundaries(self):
+        for op, key, value in [('increment', 'identity', False), ('wait', 'targets', [False, 2.0]),
+                               ('issue_end', 'reset_taken', 0), ('complete_control', 'engine', True)]:
+            x = reset_fixture() if op == 'complete_control' else fixture()
+            step = next(s for s in x['steps'] if s['op'] == op and s.get('engine', 1) == 1)
+            if key == 'identity':
+                step[key]['core'] = value
+            else:
+                step[key] = value
+            self.result(x, 'INVALID')
+
     def test_no_reset_normal_interleaving(self):
         r = self.result(fixture(), 'VALID_UNDER_CONTRACT')
         self.assertEqual(r['final_F'], [0, 4]); self.assertEqual(r['final_completion'], [0, 4])

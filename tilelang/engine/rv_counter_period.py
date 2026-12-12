@@ -12,6 +12,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from .rv_contracts import digest, unknown_contract
+from .rv_mapping_types import wire_equal
 
 RULE = 'rv-counter-period-v1'
 U32 = (1 << 32) - 1
@@ -70,7 +71,7 @@ acknowledgement and cannot justify a new coherent period here.
         if set(init) != {'F', 'completion', 'pending'}:
             raise ValueError('initial state schema')
         for dst, key in ((f, 'F'), (done, 'completion')):
-            if len(init[key]) != 2: raise ValueError('counter pair')
+            if type(init[key]) is not list or len(init[key]) != 2: raise ValueError('counter pair')
             dst[:] = [None if x is None else u32(x) for x in init[key]]
         if init['pending'] is None:
             unknown.append('initial producer prefix not established')
@@ -83,7 +84,7 @@ acknowledgement and cannot justify a new coherent period here.
             raise ValueError('finite transition budget')
 
         def expect(step, key, value):
-            if key in step and step[key] != value:
+            if key in step and not wire_equal(step[key], value):
                 errors.append('incorrect ' + key)
 
         def check_wait(targets):
@@ -97,8 +98,10 @@ acknowledgement and cannot justify a new coherent period here.
         for ordinal, step in enumerate(trace['steps']):
             if not isinstance(step, dict):
                 raise ValueError('transition must be a mapping')
-            if step.get('identity') != identity:
+            if not wire_equal(step.get('identity'), identity):
                 errors.append('object/core/port/lifetime mismatch')
+            if 'task' in step and (type(step['task']) is not str or not step['task']):
+                raise ValueError('task identity must be a string')
             op = step.get('op'); last_wait = False
             allowed = {'op', 'identity'}
             if op == 'issue_begin':
@@ -164,7 +167,7 @@ acknowledgement and cannot justify a new coherent period here.
                 snapshot = [0, 0]; f[:] = [0, 0]; reset_stage = 'cleared'
             elif op == 'control_enqueue':
                 allowed |= {'engine', 'snapshot_during', 'snapshot_after'}
-                engine = step['engine']
+                engine = u32(step['engine'])
                 if reset_stage != 'cleared' or engine != len(control_enqueued) or engine not in (0, 1):
                     raise ValueError('reset control order')
                 during = list(snapshot); during[engine] += 1
@@ -174,7 +177,7 @@ acknowledgement and cannot justify a new coherent period here.
                 control_enqueued.add(engine)
             elif op == 'complete_control':
                 allowed |= {'engine', 'completion'}
-                engine = step['engine']
+                engine = u32(step['engine'])
                 if engine not in control_enqueued or engine in control_done: raise ValueError('control not pending')
                 done[engine] = 0; control_done.add(engine)
                 expect(step, 'completion', done)
@@ -196,7 +199,7 @@ acknowledgement and cannot justify a new coherent period here.
                 errors.append('unrecognized transition fields (no period/proven overrides)')
         if active or need_reset or reset_stage or any(pending) or not last_wait:
             errors.append('incomplete issue/reset/exit coverage')
-    except (ValueError, KeyError, TypeError, IndexError) as exc:
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
         errors.append(str(exc))
     return {'status': 'INVALID' if errors else 'UNKNOWN' if unknown else 'VALID_UNDER_CONTRACT',
             'violations': errors, 'unknown': sorted(set(unknown)), 'waits': rows,
@@ -232,7 +235,6 @@ def _observation_constraints(wait_result):
     those inputs or establishes runtime entry facts.
     """
     from .rv_copy_contracts import copy_subset
-    from .rv_mapping_types import wire_equal
     o = wait_result['real_observation']
     p, c, ctx = (o[k] for k in ('program', 'contract', 'context'))
     copy_subset(p)
@@ -240,7 +242,7 @@ def _observation_constraints(wait_result):
             or not wire_equal(ctx['resources']['scope'], p['scope'])
             or ctx['resources']['program_digest'] != digest(p)
             or not wire_equal(c, unknown_contract(p['scope'], sorted({t['operation'] for t in p['tasks']})))
-            or wait_result['rule']['instantiated_rights']
+            or wait_result['rule']['instantiated_rights'] != []
             or not wire_equal(wait_result['rule']['scope'], p['scope'])):
         raise ValueError('uninstantiated real-source period observation required')
     if digest(wait_result['live_after_address']) != wait_result['live_allocated_facts']['IR_digest']:
@@ -287,7 +289,7 @@ def diagnose_period(wait_result, reference_source):
                           'period': 'UNKNOWN; does not establish the preceding body waits'}
         out['remaining'] = ['first_Copy_F_and_engine_seed', 'launch_prefix_producer_and_writer_closure',
                             'per_issue_threshold_preservation', 'normal_reset_control_enqueue_and_publication']
-    except (ValueError, KeyError, TypeError, IndexError) as exc:
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError) as exc:
         out['status'] = 'INVALID'; out['violations'].append(str(exc))
     return deepcopy(out)
 
@@ -305,16 +307,21 @@ def check_diagnostic(wait_result, reference_source, report):
                          wait_result['live_allocated_facts']['source_tasks'], q, reference_source, wait_result['rule'])
         if actual['status'] == 'INVALID': bad.extend(actual['violations'])
         if prefix['status'] == 'INVALID': bad.extend(prefix['violations'])
-        if report.get('scope') != 'FIRST_N2_ENTRY_NOT_INSTANTIATED' or report.get('entry_relation') != entry_facts(): bad.append('entry provenance altered')
+        if report.get('scope') != 'FIRST_N2_ENTRY_NOT_INSTANTIATED' or not wire_equal(report.get('entry_relation'), entry_facts()): bad.append('entry provenance altered')
         if report['rule'] != RULE or report['source_basis'] != source_basis(): bad.append('stale rule/source')
         expected = digest([o, wait_result['live_allocated_facts'], wait_result['bound_source'],
                            wait_result['rule'], wait_result['source_identity']])
         if report.get('inputs') != expected: bad.append('stale program/IR/C/entry binding')
         if report['status'] != 'UNKNOWN' or report['coherent_period'] != 'UNKNOWN': bad.append('unproved entry upgrade')
-        if report['instantiated_rights'] or report['execution_allowed']: bad.append('period diagnostic cannot grant rights')
+        if report['instantiated_rights'] != [] or report['execution_allowed'] is not False: bad.append('period diagnostic cannot grant rights')
+        if (type(report['waits']) is not list or type(report['issue_relations']) is not list
+                or report['violations'] != []):
+            raise ValueError('invalid diagnostic lists')
         if len(report['waits']) != len(prefix['waits']): bad.append('wait omission')
         for w, a in zip(report['waits'], prefix['waits']):
-            if any(w.get(k) != v for k, v in a.items()): bad.append('wrong actual prefix/period')
+            if not isinstance(w, dict) or set(w) != set(a) | {'target_pair_if_no_reset','coherent_period','completion_base'}:
+                raise ValueError('invalid period wait shape')
+            if any(not wire_equal(w.get(k), v) for k, v in a.items()): bad.append('wrong actual prefix/period')
             if w.get('target_pair_if_no_reset') != ['B0', 'G0+'+str(a['after_issues'])]: bad.append('wrong target relation')
             if w.get('coherent_period') != 'UNKNOWN' or w.get('completion_base') != 'UNKNOWN': bad.append('invented seed')
         issued = [e['task'] for e in q['events'] if e['kind'] == 'issue']
@@ -323,17 +330,20 @@ def check_diagnostic(wait_result, reference_source, report):
                 != [('GMEM', 'LMEM')]*2 + [('LMEM', 'GMEM')]*2
                 or [w['after_issues'] for w in prefix['waits']] != [2, 4]):
             bad.append('not the fixed N2 prefix')
+        if any(not isinstance(r, dict) or set(r) != {'task','ordinal','snapshot','post_submit_reset_predicate','condition'}
+               for r in report['issue_relations']):
+            raise ValueError('invalid issue relation shape')
         if [r['task'] for r in report['issue_relations']] != issued: bad.append('issue/source mismatch')
         for i, r in enumerate(report['issue_relations'], 1):
-            if r['ordinal'] != i or r['snapshot'] != ['B0', 'u32(G0+%d)' % i]: bad.append('snapshot mismatch')
+            if not wire_equal(r['ordinal'], i) or r['snapshot'] != ['B0', 'u32(G0+%d)' % i]: bad.append('snapshot mismatch')
             if r['post_submit_reset_predicate'] != 'u32(G0+%d)==T%d OR B0==T%d' % (i, i, i): bad.append('equality/threshold mismatch')
             if r.get('condition') != 'same objects, no earlier reset/wrap, complete normal enqueue prefix':
                 bad.append('conditional target formula lost its premises')
         if report['remaining'] != ['first_Copy_F_and_engine_seed', 'launch_prefix_producer_and_writer_closure',
-                                    'per_issue_threshold_preservation', 'normal_reset_control_enqueue_and_publication'] or report['wrapper'] != {'separate': True, 'SDK_calls': 1, 'new_Copy_tasks': [],
-                'period': 'UNKNOWN; does not establish the preceding body waits'}: bad.append('missing entry/exit boundary')
-    except (KeyError, TypeError, ValueError, IndexError) as exc: bad.append(str(exc))
+                                    'per_issue_threshold_preservation', 'normal_reset_control_enqueue_and_publication'] or not wire_equal(report['wrapper'], {'separate': True, 'SDK_calls': 1, 'new_Copy_tasks': [],
+                'period': 'UNKNOWN; does not establish the preceding body waits'}): bad.append('missing entry/exit boundary')
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError) as exc: bad.append(str(exc))
     return {'status': 'INVALID' if bad else 'UNKNOWN', 'structure': 'MISMATCH' if bad else 'MATCHED',
             'violations': bad, 'execution_allowed': False,
-            'inputs': digest([{k:v for k,v in wait_result.items() if k != 'counter_period'},
-                              {k:v for k,v in report.items() if k != 'independent_check'}])}
+            'inputs': digest([{k:v for k,v in (wait_result if isinstance(wait_result, dict) else {}).items() if k != 'counter_period'},
+                              {k:v for k,v in (report if isinstance(report, dict) else {}).items() if k != 'independent_check'}])}

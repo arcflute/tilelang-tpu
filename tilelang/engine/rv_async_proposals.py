@@ -353,6 +353,7 @@ def propose_async_plans(program, contract, context, *, max_candidates=3, max_ste
                 e['reasons'] = [{'reason': 'M3_per_operation_full_wait_control'}]
                 if contract.get('waits', {}).get('all', {}).get('coverage') == 'all_prior_tasks':
                     e['covers'] = list(issued)
+                    e['coverage_model'] = 'all_prior_tasks'
     def append(label, q, notes):
         verdict = verify_plan(program, q, contract, context).as_dict()
         index = len(out['candidates'])

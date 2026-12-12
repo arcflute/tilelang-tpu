@@ -40,6 +40,12 @@ report=deepcopy(period);report.pop('independent_check')
 check('real_unknown_replayed',out,report,'UNKNOWN')
 mutations=[]
 for name,mut in [
+    ('ordinal_type',lambda r:r['issue_relations'][0].update(ordinal=True)),
+    ('wrapper_type',lambda r:r['wrapper'].update(SDK_calls=True)),
+    ('permission_type',lambda r:r.update(execution_allowed=0)),
+    ('null_wait',lambda r:r['waits'].__setitem__(0,None)),
+    ('malformed_list',lambda r:r.update(issue_relations={})),
+    ('missing_wrapper',lambda r:r.pop('wrapper')),
     ('grant',lambda r:r.update(status='VALID_UNDER_CONTRACT',coherent_period='PROVED')),
     ('fake_base',lambda r:r['waits'][0].update(completion_base=0)),
     ('old_prefix',lambda r:r['waits'][1].update(covers=r['waits'][0]['covers'])),

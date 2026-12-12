@@ -19,6 +19,16 @@ class EventConsumerChecks(unittest.TestCase):
         self.p,_,self.c,self.ctx=setup(tasks=tasks,coverage='all_prior_tasks',capture=True)
         self.q=generated((self.p,None,self.c,self.ctx))['plan']
 
+    def test_control_requires_explicit_all_prior(self):
+        make = importlib.import_module(pkg.__name__+'.rv_async_proposals').propose_async_plans
+        q = make(self.p, self.c, self.ctx)['candidates'][0]['plan']
+        self.assertEqual(V.check_events(self.p, q, self.c, self.ctx)['status'], 'VALID_UNDER_CONTRACT')
+        q['events'][-1].pop('coverage_model')
+        self.assertEqual(V.check_events(self.p, q, self.c, self.ctx)['status'], 'UNKNOWN')
+        c = deepcopy(self.c)
+        c['waits']['all']['coverage'] = 'explicit_prior_tasks'
+        self.assertNotIn('coverage_model', make(self.p, c, self.ctx)['candidates'][0]['plan']['events'][-1])
+
     def test_automatic_plan_rechecked_pure_and_deterministic(self):
         args=[self.p,self.q,self.c,self.ctx];old=deepcopy(args)
         a=V.check_events(*args);b=V.check_events(*args)
