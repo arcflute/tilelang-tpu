@@ -266,3 +266,7 @@ feedback. Waits remain abstract and all mixed artifacts are non-executable.
 
 [M30–M32 stage checks](M30_M32_STAGED_SHADOW.md) documents native assignment
 replay, the opt-in mixed Copy/Add phase oracle, class limits and adaptive search.
+
+[M33–M35 descriptor lifetimes](M33_M35_DESCRIPTOR_SHADOW.md) covers directed
+lease failures, conservative synthetic configuration allocation and the
+guarded V2 mixed Shadow observer.
