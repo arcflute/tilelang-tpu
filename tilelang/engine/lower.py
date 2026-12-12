@@ -938,6 +938,7 @@ def lower(
     rv_shadow_storage: Optional[dict] = None,
     rv_shadow_schedule: Optional[dict] = None,
     rv_model_wait_binding: Optional[dict] = None,
+    rv_mixed_preview: Optional[dict] = None,
 ) -> CompiledArtifact:
     '''
         enable_host_codegen: whether to enable host codegen, default is False, as we have our
@@ -946,6 +947,10 @@ def lower(
         own device codegen implementation in jit.
     '''
 
+    if rv_mixed_preview is not None and (rv_taskgraph != 'explain' or not runtime_only or
+            enable_host_codegen or enable_device_compile or rv_shadow_schedule is not None or
+            rv_shadow_storage is not None or rv_model_wait_binding is not None):
+        raise ValueError('mixed Shadow requires a separate offline explain invocation')
     if rv_model_wait_binding is not None and (rv_shadow_schedule is None or
             not isinstance(rv_model_wait_binding, dict) or set(rv_model_wait_binding) != {'builds'}):
         raise ValueError('model wait binding needs explicit Shadow input and only reviewed build identities')
@@ -1082,6 +1087,11 @@ def lower(
                 rv_analysis['config_hoist_preview'] = config_hoist(
                     rv_analysis, kernel_source, rv_original_module, mod, target,
                     rv_mapping_source_identity, rv_model_build_identity)
+            if rv_mixed_preview is not None:
+                from tilelang.engine.rv_mixed_preview import preview_safely as mixed_preview
+                rv_analysis['mixed_preview'] = mixed_preview(
+                    rv_analysis, kernel_source, rv_before_address, mod, rv_original_module,
+                    target, rv_mixed_preview, rv_mapping_source_identity)
             if rv_shadow_storage is not None:
                 from tilelang.engine.rv_shadow_storage import preview_safely as shadow_storage
                 rv_analysis['shadow_storage'] = shadow_storage(

@@ -12,7 +12,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from itertools import product
 import json
-from .rv_contracts import check_contract, digest, known
+from .rv_contracts import check_contract, digest, known, returned_configuration
 from .taskgraph import Access, native_metadata, physical_relation, region_relation
 from .rv_resources import bounds, union_bytes
 from .rv_validation_boundary import validation_goal
@@ -432,7 +432,6 @@ class _Checker:
         facts = self.c.get("facts", {})
         async_known = known(facts.get("asynchronous"), self.c) is True
         capture = known(facts.get("configuration_capture_at_issue"), self.c)
-        read_on_return = known(facts.get('configuration_read_complete_on_issue_return'), self.c)
         serial = True
         def need(ok, rule, names, storage, condition, exact=True):
             exact = exact and all(self.unconditional(n) for n in names)
@@ -528,8 +527,7 @@ class _Checker:
                 # Events describe returned calls. Only the explicitly admitted
                 # configuration fields are released; no data/completion right
                 # follows from copying a descriptor into a command.
-                if (isinstance(read_on_return, list) and t['states'] and
-                        all(s['storage'] in read_on_return for s in t['states'])):
+                if returned_configuration(t, self.p, self.c):
                     rights['cfg_free'] = True
                 issued[n] = rights
                 for state in t["states"]:

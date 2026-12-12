@@ -137,3 +137,30 @@ def known(f, contract):
         from .rv_model_contracts import admitted_value
         return admitted_value(f, contract)
     return None
+
+
+def returned_configuration(task, program, contract):
+    """Field-level release on issue return, separate from data and credits.
+
+    For a projection of actual IR, require a source-specific DMA assumption.
+    No transfer to another opcode, scope, or a truncated state set. Existing
+    non-projected fixtures and reviewed model fields keep their own contracts.
+    """
+    item = contract['facts'].get('configuration_read_complete_on_issue_return')
+    fields = known(item, contract)
+    states = task['states']
+    if not (isinstance(fields, list) and states and all(s['storage'] in fields for s in states)):
+        return False
+    if 'projection' not in program:
+        return not str(contract['scope'].get('code_id')).startswith('projection:')
+    source = program['projection']['source_program_digest']
+    spaces = tuple(a['space'] for a in task['accesses'])
+    expected = {('GMEM','LMEM'): {'state:GR32','state:TR9'},
+                ('LMEM','GMEM'): {'state:TR8','state:GR32'}}.get(spaces)
+    return (contract['kind'] == 'synthetic' and contract['scope'] == program['scope']
+            and fields == ['state:GR32', 'state:TR8', 'state:TR9']
+            and item.get('source') == [source, digest(program['scope']), task['operation']]
+            and task['operation'] == 'tl.tpu.copy' and task['resource'] == 'tensor_dma'
+            and [a['mode'] for a in task['accesses']] == [1,2]
+            and len(states) == 2 and {s['storage'] for s in states} == expected
+            and all(s['mode'] == 3 for s in states))

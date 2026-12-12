@@ -7,7 +7,7 @@ from the verifier's cell histories/event interpreter. Verification is performed
 only on complete candidates. There is no real-target capability default here.
 """
 from copy import deepcopy
-from .rv_contracts import check_contract, digest, known, fact
+from .rv_contracts import check_contract, digest, known, fact, returned_configuration
 from .rv_lifecycle import original_plan
 from .rv_resources import bounds, union_bytes
 from .rv_plan_proposals import _Stop, _flow, _family, _events, synthetic_projection
@@ -120,7 +120,7 @@ class _Builder:
                 intervals.append(self.interval(location, slots))
         return intervals
 
-    def fit(self, name):
+    def fit(self, name, write_slot=None):
         self.tick()
         t = self.tasks[name]
         numeric = [n for n in self.completion_pred[name] if self.rights.get(n, {}).get('complete') is not True]
@@ -148,7 +148,7 @@ class _Builder:
         def address(family, k):
             if (family, k) not in slots:
                 g = self.families[family]
-                blocked = list(self.r['reserved']) + [self.interval(loc, slots) for loc in slots]
+                blocked = [tuple(r) for r in self.r['reserved']] + [self.interval(loc, slots) for loc in slots]
                 lo = 0
                 for a, b in sorted(blocked):
                     lo = (lo + g['alignment'] - 1) // g['alignment'] * g['alignment']
@@ -195,7 +195,7 @@ class _Builder:
             if a['mode'] & 1 and read_slot is None:
                 raise _Blocked('producer_location_unavailable')
             chosen, refusals = None, []
-            choices = [read_slot[1]] if a['mode'] & 1 else range(self.r['versions'])
+            choices = [read_slot[1]] if a['mode'] & 1 else (range(self.r['versions']) if write_slot is None else [write_slot])
             for k in choices:
                 candidate = (family, k)
                 try:
@@ -220,6 +220,10 @@ class _Builder:
             aid = a['storage'] + '/v' + str(chosen[1])
             native = deepcopy(self.p['objects'][a['storage']]['native'])
             native['address'] = slots[chosen]
+            if 'banks_touched_per_lane_envelope' in native:
+                lo, hi = self.interval(chosen, slots)
+                width = native['bank_bytes']
+                native['banks_touched_per_lane_envelope'] = list(range(lo // width, (hi-1) // width + 1))
             bindings.append(aid)
             allocs[aid] = {'object': a['storage'], 'version': chosen[1], 'space': 'LMEM', 'native': native}
             current.append((a, chosen))
@@ -238,7 +242,8 @@ class _Builder:
 
     def issue(self, name, fit, record=True):
         bindings, allocs, self.slots, self.locations, self.remaining, accesses, occupied, pressure = fit
-        self.rights[name] = {'complete': False, 'source': False, 'target': False, 'config': self.capture, 'visible': []}
+        released = True if returned_configuration(self.tasks[name], self.p, self.c) else self.capture
+        self.rights[name] = {'complete': False, 'source': False, 'target': False, 'config': released, 'visible': []}
         self.leases.extend((name, a, loc) for a, loc in accesses)
         self.order.append(name)
         if record:

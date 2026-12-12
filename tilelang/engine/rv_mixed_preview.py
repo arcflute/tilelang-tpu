@@ -1,0 +1,393 @@
+# Copyright (c) Tile-AI Corporation.
+# Licensed under the MIT License.
+"""Opt-in Copy/Add experiment. Reuse the proposal state, verifier and Shadow.
+
+Neither the search order nor the comparison key is a performance model.
+No executable artifact, real capability or permission is constructed here.
+"""
+from collections import Counter
+from copy import copy, deepcopy
+
+from .rv_async_proposals import (_Builder, _Blocked, _Stop, async_synthetic_projection,
+                                 propose_async_plans)
+from .rv_contracts import check_contract, digest, fact
+from .rv_lifecycle import original_plan
+from .rv_resources import bounds, original_capacity
+from .rv_validation_boundary import validation_goal
+
+
+def _options(options):
+    defaults = {'width': 6, 'attempts': 4096, 'predict': True, 'placement_budget': None}
+    if (not isinstance(options, dict) or set(options) - set(defaults) !=
+            {'scenario', 'budget', 'credits', 'reserved'}):
+        raise ValueError('explicit synthetic scenario and resource bounds required')
+    cfg = {**defaults, **deepcopy(options)}
+    if cfg['scenario'] not in ('P0', 'P1', 'P2') or type(cfg['predict']) is not bool:
+        raise ValueError('unknown synthetic scenario or prediction mode')
+    for key, limit in [('width', 12), ('attempts', 4096), ('credits', 2), ('budget', 2**31-1)]:
+        if type(cfg[key]) is not int or not 1 <= cfg[key] <= limit:
+            raise ValueError('invalid limit: ' + key)
+    if cfg['placement_budget'] is None:
+        cfg['placement_budget'] = cfg['budget']
+    if type(cfg['placement_budget']) is not int or not 0 < cfg['placement_budget'] <= cfg['budget']:
+        raise ValueError('placement may only tighten budget')
+    return cfg
+
+
+def project(real, cfg):
+    """Only project missing SDK effects, never erase unknown source semantics."""
+    capacity, inconsistent = original_capacity(real)
+    if inconsistent or not capacity or cfg['budget'] > capacity:
+        raise ValueError('missing or inconsistent original capacity')
+    if not 1 <= len(real['tasks']) <= 32:
+        raise ValueError('bounded task limit')
+    if not any(t['operation'] == 'tl.tpu.add' for t in real['tasks']):
+        raise ValueError('mixed preview requires arithmetic')
+    for t in real['tasks']:
+        modes = {'tl.tpu.copy': [1,2], 'tl.tpu.add': [2,1,1]}.get(t['operation'])
+        src = t['source']
+        if (not modes or [a['mode'] for a in t['accesses']] != modes or t['unknown']
+                or src.get('execution_condition') != 'finite_unconditional'
+                or src.get('implicit_scratch') != 'none_emitted_for_supported_Copy_Add; SDK internals UNKNOWN'
+                or any(a['may_alias'] or not a['region'] for a in t['accesses'])):
+            raise ValueError('ambiguous operands, control or scratch')
+    p, c, ctx = async_synthetic_projection(
+        real, capacity=capacity, budget=cfg['budget'], outstanding=cfg['credits'],
+        wait_coverage='all_prior_tasks', capture_at_issue=cfg['scenario'] == 'P2')
+    if cfg['scenario'] == 'P1':
+        field = fact(['state:GR32', 'state:TR8', 'state:TR9'], 'SYNTHETIC',
+                     ['DMA descriptors read on issue return in this projected source only'])
+        field['source'] = [digest(real), digest(p['scope']), 'tl.tpu.copy']
+        c['facts']['configuration_read_complete_on_issue_return'] = field
+        p['projection']['assumptions'].append(field['evidence'][0])
+    assumptions = p['projection']['assumptions']
+    assumptions.remove('no reserved regions in the synthetic address space')
+    assumptions.append('synthetic excluded intervals per lane: ' + str(cfg['reserved']))
+    ctx['resources']['reserved_per_lane'] = fact(cfg['reserved'], 'SYNTHETIC', ['explicit exclusions'])
+    ctx['resources']['program_digest'] = digest(p)
+    resource, errors, gaps = bounds(p, ctx)
+    bad, unknown = check_contract(c, ctx)
+    if errors or gaps or bad or unknown or p['obligations']:
+        raise ValueError('unverified inputs: ' + str(errors + gaps + bad + unknown + p['obligations']))
+    if any(end > capacity for _, end in resource['reserved']):
+        raise ValueError('reservation outside original capacity')
+    return p, c, ctx
+
+
+def _fork(builder):
+    # Source graph, contract, immutable appended entries and geometry are read-only.
+    child = copy(builder)
+    child.rights = {n: dict(s) for n,s in builder.rights.items()}
+    child.leases = list(builder.leases)
+    child.order = list(builder.order)
+    child.decisions = list(builder.decisions)
+    child.q = {**builder.q, 'events': list(builder.q['events']),
+               'allocations': dict(builder.q['allocations']), 'bindings': dict(builder.q['bindings'])}
+    # fit() computes fresh slots, locations and remaining-consumer sets.
+    return child
+
+
+def _groups(tasks, events):
+    groups, current, prefix = [], [], []
+    for e in events:
+        if e['kind'] == 'issue':
+            current.append(e['task'])
+            prefix.append(e['task'])
+        elif e['kind'] == 'wait':
+            classes = Counter(tasks[n]['resource'] for n in current)
+            mixed = set(classes) == {'tensor_dma', 'tensor_arithmetic'}
+            iterations = {tuple(map(tuple, tasks[n]['iteration'])) for n in current}
+            groups.append({'tasks': current, 'covers': list(prefix), 'peak': dict(classes),
+                           'mixed': mixed, 'cross': mixed and len(iterations) > 1})
+            current = []
+    return groups, current
+
+
+def _reservation(b):
+    return sum(b.families[f]['bytes_per_lane'] for f, _ in set(b.locations.values()))
+
+
+def _priority(b):
+    groups, tail = _groups(b.tasks, b.q['events'])
+    cross = sum(g['cross'] for g in groups)
+    # Reward a full group in progress, and don't prefer a forced singleton
+    # simply because it has not yet consumed a wait event.
+    if len(tail) == 2:
+        left, right = (b.tasks[n] for n in tail)
+        cross += left['iteration'] != right['iteration'] and left['resource'] != right['resource']
+    indices = tuple(b.names.index(n) for n in b.order)
+    versions = tuple(b.q['allocations'][a]['version'] for n in b.order for a in b.q['bindings'][n])
+    return len(groups), -cross, sum(indices), _reservation(b), indices, versions
+
+
+def beam(p, c, ctx, cfg):
+    resource, errors, gaps = bounds(p, ctx)
+    if errors or gaps:
+        raise ValueError('unbound search resources')
+    root = _Builder(p, original_plan(p), c, resource, 'mixed_beam', cfg['attempts'], validation_goal(ctx))
+    # Keep external writes in source order even for disjoint regions.
+    last = None
+    for n,t in root.tasks.items():
+        if any(a['space'] == 'GMEM' and a['mode'] & 2 for a in t['accesses']):
+            if last is not None:
+                root.pred[n].add(last)
+            last = n
+    frontier, rejected = [root], Counter()
+    stats = {'attempts': 0, 'layers': [], 'pruned': 0, 'limited': False,
+             'rejections': rejected, 'complete': 0}
+    for depth in range(len(root.names)):
+        successors = []
+        for b in frontier:
+            opened = [n for n in b.order if not b.fully_reusable(n)]
+            choices = [b] if len(opened) < min(2, cfg['credits']) else []
+            if opened:
+                closed = _fork(b)
+                closed.wait(opened, [{'reason':'beam_group_boundary'}])
+                choices.append(closed)
+            for state in choices:
+                for n,t in state.tasks.items():
+                    if n in state.rights or not state.pred[n] <= state.rights.keys():
+                        continue
+                    local_write = any(a['space'] == 'LMEM' and a['mode'] == 2 for a in t['accesses'])
+                    for k in range(resource['versions'] if local_write else 1):
+                        if stats['attempts'] >= cfg['attempts']:
+                            stats['limited'] = True
+                            return [], stats
+                        stats['attempts'] += 1
+                        try:
+                            fit = state.fit(n, write_slot=k)
+                        except _Blocked as exc:
+                            rejected[exc.reason] += 1
+                            continue
+                        child = _fork(state)
+                        child.issue(n, fit)
+                        if cfg['predict'] and _reservation(child) > cfg['placement_budget']:
+                            rejected['predicted_reservation'] += 1
+                            continue
+                        successors.append(child)
+        if not successors:
+            break
+        # Heuristic diversity, never a claim of future-state equivalence.
+        # Round-robin across source orders before retaining alternative slots.
+        buckets = {}
+        for b in sorted(successors, key=_priority):
+            key = tuple(e.get('task') for e in b.q['events'] if e['kind'] != 'configure')
+            buckets.setdefault(key, []).append(b)
+        frontier = [group[i] for i in range(max(map(len, buckets.values())))
+                    for group in buckets.values() if i < len(group)][:cfg['width']]
+        stats['pruned'] += len(successors) - len(frontier)
+        stats['layers'].append([depth+1, len(successors), len(frontier)])
+    plans = []
+    for b in frontier:
+        if len(b.order) == len(root.names):
+            b.wait([n for n in b.order if not b.fully_reusable(n)], [{'reason': 'final_drain'}])
+            plans.append(deepcopy(b.q))
+    stats['complete'] = len(plans)
+    return plans, stats
+
+
+def _candidate_sets(p, c, ctx, cfg):
+    """Keep M21's three-entry wire format. The bounded beam is a separate pool."""
+    preview = propose_async_plans(p, c, ctx)
+    extra, stats = beam(p, c, ctx, cfg)
+    inputs = [digest(x) for x in (p,c,ctx)]
+    pools = [preview['candidates'], []]
+    for i,q in enumerate(extra):
+        pools[1].append({'index':i,'plan':q,'strategy':'mixed_beam',
+                         'binding':digest([inputs,i,'mixed_beam',q])})
+    return pools, stats, preview['stopped']
+
+
+def _rank(m):
+    return (m['waits'], -m['cross'], m['reserved'], m['active'], m['order'], m['versions'])
+
+
+def compare(p, c, ctx, cfg, pools):
+    from .rv_backend_mapping import describe_mapping
+    from .rv_mapping_verify import check_mapping
+    from .rv_mapping_types import mapping_rules
+    from .rv_evidence import collect_evidence
+    from .rv_plan_verify import verify_plan
+    from .rv_mixed_check import metrics, VALID
+    from .rv_shadow_schedule_check import check_events
+    evidence = collect_evidence(p,c,ctx)
+    rules = mapping_rules('synthetic','all_prior_tasks')
+    inputs = [digest(x) for x in (p,c,ctx)]
+    if len(pools)!=2 or len(pools[0])>3 or len(pools[1])>cfg['width']:
+        raise ValueError('candidate pool limit')
+    rows, seen, control = [], {}, None
+    for pool, candidates in enumerate(pools):
+        for i, candidate in enumerate(candidates):
+            q, strategy = candidate['plan'], candidate['strategy']
+            if (type(candidate['index']) is not int or candidate['index'] != i
+                    or candidate['binding'] != digest([inputs,i,strategy,q])):
+                raise ValueError('candidate binding mismatch')
+            validated = verify_plan(p,q,c,ctx)
+            events = check_events(p,q,c,ctx)
+            mapping = describe_mapping(p,q,c,ctx,validated,evidence,rules)
+            checked = check_mapping(p,q,c,ctx,validated,evidence,rules,mapping).as_dict()
+            row = {'pool':pool,'binding':candidate['binding'],'strategy':strategy,
+                   'plan_digest':digest(q), 'plan':deepcopy(q), 'index':i,
+                   'strategy_steps':candidate.get('notes',{}).get('steps'),
+                   'plan_status':events['status'], 'plan_violations':events['violations'] +
+                   events['plan_check']['violations'], 'mapping':mapping.as_dict(),
+                   'mapping_status':checked['status'], 'mapping_errors':checked['violations'],
+                   'mapping_gaps':checked['obligations'], 'eligible':False}
+            rows.append(row)
+            if events['status'] != VALID or checked['status'] != VALID:
+                row['reason'] = 'event_or_mapping_rejection'
+                continue
+            m = metrics(p,q,events['plan_check'])
+            row['metrics'] = m
+            if strategy == 'per_operation_wait':
+                if control is not None:
+                    raise ValueError('multiple controls')
+                control = row
+            if m['peak'] > 2 or m['slots'] > 16:
+                row['reason'] = 'bounded_subset'
+                continue
+            if cfg['predict'] and m['reserved'] > cfg['placement_budget']:
+                row['reason'] = 'predicted_reservation'
+                continue
+            # Only collapse complete, equivalent schedules. Ignore explanatory
+            # reasons on waits, never the rule, event, coverage or binding.
+            signature = digest({**q,'events':[{k:v for k,v in e.items()
+                if k not in ('reasons','source','requested_tasks')} for e in q['events']]})
+            row['schedule_digest'] = signature
+            row['eligible'] = True
+            seen.setdefault(signature,[]).append(row)
+    if control is None:
+        raise ValueError('unverified per-operation control')
+    # Tie-break equal implementations by provenance, not list position.
+    unique = []
+    for matches in seen.values():
+        primary = min(matches, key=lambda r:(r is not control, r['pool'],
+                                             r['strategy'] != 'async_ready_first'))
+        unique.append(primary)
+        for row in matches:
+            if row is not primary:
+                row['equivalent_to'] = primary['plan_digest']
+    unique.sort(key=lambda r:_rank(r['metrics']))
+    for row in unique:
+        x = _rank(row['metrics'])[:4]
+        row['pareto'] = not any(y != x and all(a<=b for a,b in zip(y,x))
+                                for y in (_rank(other['metrics'])[:4] for other in unique))
+    return rows, unique, control
+
+
+def preview_safely(analysis, source, before, after, original, target, options, identity=None):
+    """Run a bounded compiler experiment after ordinary C has been generated."""
+    from .rv_shadow_schedule import preview_safely as consume
+    from .rv_storage_requirements import describe_storage_requirements
+    from .rv_shadow_check import read_ir, check_entry
+    from .rv_mixed_check import check_projection, check_result, placement_conflict, metrics, VALID
+    from .rv_c_observation import inspect_c
+    import tvm
+    out = {'status':'MIXED_PREVIEW_REJECTED','diagnostics':[], 'attempts':[],
+           'production_schedule_applied':False, 'board_allowed':False,
+           'execution_allowed':False, 'automatic_application_allowed':False, 'H':0,
+           'SDK_wait_binding':'UNBOUND','real_backend_admission':'UNKNOWN'}
+    try:
+        # Inspect only already-loaded compiler handles. No SDK lookup.
+        from hashlib import sha256
+        from pathlib import Path
+        from tvm._ffi import base
+        import tilelang
+        loaded = {}
+        for name, handle in (('compiler', tilelang._LIB), ('tvm', base._LIB)):
+            path = Path(handle._name).resolve()
+            loaded[name+'_library'] = str(path)
+            loaded[name+'_sha256'] = sha256(path.read_bytes()).hexdigest()
+        if identity is not None and any(identity.get(k)!=v for k,v in loaded.items()):
+            raise ValueError('stale compiler or TVM identity')
+        identity = loaded
+        cfg = _options(options)
+        real = analysis['lifecycle']
+        if (check_entry(original)['status'] != VALID or str(target)!=real['scope']['target']
+                or analysis['plan_validation']['status']=='INVALID'):
+            raise ValueError('unsupported entry, target or original plan')
+        index = analysis['allocation_use_index']
+        if index['diagnostics']:
+            raise ValueError('ambiguous allocation/use index')
+        facts = read_ir(before)
+        if not any(op['operation']=='tl.tpu.add' for op in facts['operations']):
+            raise ValueError('no supported arithmetic')
+        observation = inspect_c(real, {'source':source, 'events':analysis['emission_events'],
+                                       'format':'rv-copy-add-C-v1'})
+        if observation['structure'] != 'MATCHED_SUPPORTED_C_STRUCTURE' or observation['violations']:
+            raise ValueError('unsupported control C')
+        p,c,ctx = project(real,cfg)
+        check_projection(real,p,c,ctx)
+        out.update(options=cfg, program=p, contract=c, context=ctx,
+                   source_inputs=digest([real, index, source, cfg]),
+                   source_identity=deepcopy(identity),
+                   source_IR=[tvm.ir.save_json(ir) for ir in (original,before,after)],
+                   original_program=digest(real), real_plan_status=analysis['plan_validation']['status'])
+        pools, stats, stopped = _candidate_sets(p,c,ctx,cfg)
+        rows, ordered, control = compare(p,c,ctx,cfg,pools)
+        out.update(search=stats,stopped=stopped,candidates=rows,
+                   ranking=[row['plan_digest'] for row in ordered],
+                   duplicate_count=sum('equivalent_to' in row for row in rows))
+
+        def attempt(row):
+            q = row['plan']
+            spec = dict(program=p, plan=q, contract=c, context=ctx,
+                        requirements=describe_storage_requirements(p,q,c,ctx,index,real),
+                        placement={'budget':cfg['placement_budget']})
+            shadow = consume(analysis,source,before,after,original,target,spec,identity)
+            receipt = {'plan_digest':row['plan_digest'], 'shadow':shadow,
+                       'requirements':spec['requirements'], 'status':'CHECK_FAILED'}
+            if shadow['status']=='SHADOW_SCHEDULE_OBSERVED':
+                receipt['check'] = check_result(analysis,spec,shadow,source,identity)
+                if receipt['check']['status']==VALID:
+                    receipt['status'] = 'OBSERVED'
+                    receipt['measured'] = metrics(p,shadow['rebound_plan'],shadow['rebound_check']['plan_check'])
+                    # Re-enter the original domain from the actual source. Only
+                    # event requests and measured storage cross this boundary.
+                    from .rv_plan_verify import verify_plan
+                    probe = original_plan(real)
+                    for key in ('bindings','allocations','events'):
+                        probe[key] = deepcopy(shadow['rebound_plan'][key])
+                    for event in probe['events']:
+                        if event['kind']=='wait':
+                            event['source'] = 'unbound abstract wait request'
+                            event.pop('coverage_model', None)
+                    actual = verify_plan(real,probe,analysis['capability_contract'],
+                                         analysis['verification_context']).as_dict()
+                    receipt['real_check'] = {'plan':probe, 'status':actual['status'],
+                                             'violations':actual['violations'],
+                                             'obligations':actual['obligations']}
+                    if actual['status'] == 'INVALID':
+                        receipt['status'] = 'CHECK_FAILED'
+            else:
+                ref = shadow.get('storage_reference',{})
+                # Only a concrete hard reservation failure is retryable. An
+                # identity, value or observation failure terminates selection.
+                errors = placement_conflict(analysis, spec, ref, identity)
+                if errors:
+                    receipt.update(status='PLACEMENT_REFUSED', conflict=errors)
+            return receipt
+
+        out['control'] = attempt(control)
+        if out['control']['status']=='CHECK_FAILED':
+            raise ValueError('control materialization/check failed')
+        if stats['limited']:
+            raise ValueError('bounded search attempts exhausted')
+        for row in ordered[:4]:
+            if row is control:
+                receipt = out['control']
+            else:
+                receipt = attempt(row)
+                out['attempts'].append(receipt)
+            if receipt['status'] == 'PLACEMENT_REFUSED':
+                continue
+            if receipt['status'] != 'OBSERVED':
+                raise ValueError('non-resource failure; no retry')
+            out.update(status='MIXED_SHADOW_OBSERVED', selected=row['plan_digest'],
+                       shadow_event_order_applied=True, shadow_schedule_text_generated=True)
+            break
+        else:
+            raise ValueError('no checked placement in bounded pool')
+    except Exception as exc:
+        out['diagnostics'].append(type(exc).__name__+': '+str(exc))
+    return deepcopy(out)
