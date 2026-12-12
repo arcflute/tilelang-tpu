@@ -1,6 +1,6 @@
 # Copyright (c) Tile-AI Corporation.
 # Licensed under the MIT License.
-"""Explicit offline public-event consumer for materialized full Copy storage.
+"""Explicit offline public-event consumer for materialized full Copy/Add storage.
 
 There is no scheduler here. Only the supplied, independently validated event
 order is consumed. The new artifact has no SDK wait implementation or permit.
@@ -78,6 +78,11 @@ def preview_safely(analysis,original_source,before,after,original_module,target,
         if not isinstance(spec,dict) or set(spec)-{'program','plan','contract','context','requirements','placement'}:
             raise ValueError('event specification schema; no proof/permission flags')
         p,q,c,ctx=(spec[k] for k in ('program','plan','contract','context'))
+        mixed = any(t['operation'] == 'tl.tpu.add' for t in p['tasks'])
+        if mixed:
+            out['kind'] = 'RV_MIXED_SHADOW_TEXT_UNBOUND_V1'
+            from .rv_mixed_check import check_projection
+            check_projection(analysis['lifecycle'], p, c, ctx)
         out['event_check']=check.check_events(p,q,c,ctx)
         if out['event_check']['status']!='VALID_UNDER_CONTRACT' or ctx['domain']!='synthetic_test' or c['kind']!='synthetic':
             raise ValueError('only explicit, independently valid synthetic events enter this outlet')
@@ -85,11 +90,16 @@ def preview_safely(analysis,original_source,before,after,original_module,target,
         # Consume live compiler modules through M23/M22, not a saved verdict.
         reference=storage.preview_safely(analysis,original_source,before,after,original_module,target,spec,source_identity)
         out['storage_reference']=reference
+        if mixed and reference.get('candidate_rebinding', {}).get('validation', {}).get('status') not in (
+                None, 'VALID_UNDER_CONTRACT'):
+            raise ValueError('original order native allocation failed plan revalidation')
         if reference['status']!='SHADOW_STORAGE_OBSERVED':raise ValueError('live M23 storage/request checks failed')
         out['counts']['requests_consumed']=1
         base=tvm.ir.load_json(reference['shadow_before_address'])
         baseline=sv.read_ir(base)
-        # M23 checks remain untouched. Check the actual saved module once more.
+        if mixed:
+            out['reference_IR'] = tvm.ir.save_json(base)
+        # Re-read materialized nodes before any schedule transformation.
         live_check,_,_=sv.check_ir(before,base,analysis['lifecycle'],analysis['allocation_use_index'],
                                   spec['requirements'],reference['provenance'])
         if live_check['status']=='INVALID':raise ValueError('materialized source IR/provenance mismatch')
@@ -128,12 +138,17 @@ def preview_safely(analysis,original_source,before,after,original_module,target,
         allocated=check.read_schedule(assigned,baseline,p)
         # Refresh only addresses/geometry from this native result, not candidate
         # first-fit assumptions. Original program/order/dependencies stay fixed.
-        rebound=deepcopy(q);by_binding={}
+        rebound=storage.rebound_copy(q,spec['requirements']);by_binding={}
         for use in spec['requirements']['uses']:
             owner=owners[use['slot']];bid=q['bindings'][use['task']][use['operand']]
             n=deepcopy(reference['candidate_rebinding']['actual_native_by_binding'][bid])
             n.update(address=addresses[owner],bytes_per_lane=problem['buffers'][owner]['size'],
                      alignment=problem['alignment'],bank_bytes=problem['bank_size'],bank_count=problem['bank_count'])
+            if mixed:
+                start, width = n['address'], n['bank_bytes']
+                banks = list(range(start // width, (start+n['bytes_per_lane']-1) // width + 1))
+                n['banks_touched_per_lane_envelope'] = banks
+                rebound['allocations'][bid]['native']['banks_touched_per_lane_envelope'] = list(banks)
             by_binding[bid]=n
             for k in ('address','bytes_per_lane','lanes','alignment','bank_bytes','bank_count','layout','padding','envelope'):
                 rebound['allocations'][bid]['native'][k]=deepcopy(n[k])
@@ -149,7 +164,8 @@ def preview_safely(analysis,original_source,before,after,original_module,target,
         out['allocated_IR_check']=check.check_relation(baseline,allocated,p,rebound,c,ctx,final_binding)
         if out['allocated_IR_check']['status']!='VALID_UNDER_CONTRACT':raise ValueError('allocated schedule relation changed')
         descriptor=native_events(p,rebound)
-        native=tvm._ffi.get_global_func('target.describe.tilelang_rv_shadow_schedule')(
+        outlet = 'tilelang_rv_mixed_shadow_v1' if mixed else 'tilelang_rv_shadow_schedule'
+        native=tvm._ffi.get_global_func('target.describe.' + outlet)(
             assigned,target,tvm.runtime.convert(descriptor),tvm.runtime.convert(source_calls(assigned,allocated,p)))
         source=str(native['source']);out['counts']['native_texts']=1
         out.update(schedule_source=source,shadow_schedule_text_generated=True,native_descriptor=descriptor)

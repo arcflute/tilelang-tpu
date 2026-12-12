@@ -29,7 +29,7 @@ namespace codegen {
 Map<String, ObjectRef> BuildTileLangTPUObserved(IRModule mod, Target target, bool explain,
     Optional<Array<Map<String, String>>> draft = NullOpt,
     Optional<Array<Map<String, String>>> shadow = NullOpt,
-    Array<PrimExpr> source_calls = {}, bool model_wait = false) {
+    Array<PrimExpr> source_calls = {}, bool model_wait = false, bool mixed = false) {
   bool output_ssa = false;
   tl::tpu::TargetSelection selection =
       tl::tpu::ResolveTarget(target, "TileLang TPU codegen");
@@ -40,7 +40,7 @@ Map<String, ObjectRef> BuildTileLangTPUObserved(IRModule mod, Target target, boo
     cg.EnableRVExplain();
   }
   if (draft.defined()) cg.EnableRVDraft(draft.value());
-  if (shadow.defined()) cg.EnableRVShadow(shadow.value(), source_calls, model_wait);
+  if (shadow.defined()) cg.EnableRVShadow(shadow.value(), source_calls, model_wait, mixed);
 
   ICHECK_EQ(mod->functions.size(), 1U)
       << "TileLang TPU runtime codegen currently accepts exactly one PrimFunc "
@@ -74,7 +74,9 @@ Map<String, ObjectRef> BuildTileLangTPUObserved(IRModule mod, Target target, boo
     }
   }
   if (shadow.defined())
-    source = String(model_wait
+    source = String(mixed
+        ? "#error TILELANG_RV_MIXED_SHADOW_UNBOUND_DO_NOT_COMPILE\n"
+        : model_wait
         ? "#error TILELANG_RV_CONDITIONAL_MODEL_WAIT_DO_NOT_COMPILE\n"
         : "#error TILELANG_RV_SHADOW_SCHEDULE_UNBOUND_DO_NOT_COMPILE\n") + source;
   return {{"source", source}, {"events", cg.RVEvents()}};
@@ -89,6 +91,16 @@ TVM_REGISTER_GLOBAL("target.describe.tilelang_rv_shadow_schedule")
     .set_body_typed([](IRModule mod, Target target, Array<Map<String, String>> events,
                       Array<PrimExpr> source_calls) {
       return BuildTileLangTPUObserved(mod, target, true, NullOpt, events, source_calls);
+    });
+
+// Analysis only. No model wait interpretation, compilation or launch permit.
+TVM_REGISTER_GLOBAL("target.describe.tilelang_rv_mixed_shadow_v1")
+    .set_body_typed([](IRModule mod, Target target, Array<Map<String, String>> events,
+                      Array<PrimExpr> source_calls) {
+      if (mod->functions.size() != 1U || !(*mod->functions.begin()).second.as<PrimFuncNode>())
+        throw std::invalid_argument("mixed Shadow requires one PrimFunc");
+      return BuildTileLangTPUObserved(mod, target, true, NullOpt, events, source_calls,
+                                     false, true);
     });
 
 // No build/launch/permit counterpart. The same finite native node/event checks

@@ -171,7 +171,13 @@ def allocation_use_index(original, before, after, program):
                         loop.kind == tir.ForKind.SERIAL}
                     return arith.Analyzer().simplify(tir.stmt_functor.substitute(value, substitutions))
                 for stage in stages:
+                    # A common RHS can occur at the same operand index in
+                    # structurally identical Adds. TIR may alpha-rename their
+                    # other buffers. Require the whole ordered data-Var tuple.
                     links=[x for x in priv[stage] if x[1]==i and x[2].data.same_as(buffer.data)
+                           and len(x[0].args) == len(call.args)
+                           and all(lhs.args[0].buffer.data.same_as(rhs.args[0].buffer.data)
+                                   for lhs, rhs in zip(x[0].args[1:], call.args[1:]))
                            and (ir.structural_equal(x[0],call) or
                                 ir.structural_equal(singleton_call(x[0], x[4]),
                                                     singleton_call(call, after_loops)))] if stage!='after_address' else anchor

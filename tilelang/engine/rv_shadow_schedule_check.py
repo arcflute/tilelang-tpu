@@ -6,7 +6,6 @@ Saved node observations are replayable with the standard library. Live readers
 add actual TIR ownership and source-span validation. This is not SDK admission.
 """
 from copy import deepcopy
-from itertools import product
 import re
 from .rv_contracts import digest, known
 from .rv_mapping_types import wire_equal
@@ -14,6 +13,7 @@ from .rv_plan_verify import verify_plan
 from . import rv_shadow_check as storage
 
 GUARD = '#error TILELANG_RV_SHADOW_SCHEDULE_UNBOUND_DO_NOT_COMPILE\n'
+MIXED_GUARD = '#error TILELANG_RV_MIXED_SHADOW_UNBOUND_DO_NOT_COMPILE\n'
 MARKER = '__tilelang_shadow_wait'
 MAX_EVENTS = 128
 
@@ -51,7 +51,7 @@ def check_events(p, q, c, ctx):
                 i += 1
             else:raise ValueError('unknown_or_separated_event')
         if set(issued) != set(tasks) or events[-1]['kind'] != 'wait':raise ValueError('task_coverage_or_final_drain')
-        stores = [t['name'] for t in p['tasks'] if t['accesses'][1]['space']=='GMEM']
+        stores = [t['name'] for t in p['tasks'] if any(a['space']=='GMEM' and a['mode'] & 2 for a in t['accesses'])]
         if [n for n in order if n in stores] != stores:raise ValueError('GMEM_store_relative_order')
     except (ValueError,TypeError,KeyError,IndexError) as exc:bad.append(str(exc))
     status = ('INVALID' if bad or 'INVALID' in (validation['status'],exit_check['status']) else
@@ -85,27 +85,7 @@ def read_schedule(module, reference, program):
 
 
 def routing(facts, names):
-    """Synchronous tile routing, keyed by validated source task (not ordinal)."""
-    memory={};result={}
-    for n, op in zip(names,facts['operations']):
-        src,dst=op['accesses'];cells=[]
-        for a in (src,dst):
-            size=1
-            for lo,hi in a['region']:size*=hi-lo
-            if not 0<size<=4096:raise ValueError('routing cell budget')
-            cells.append(list(product(*(range(lo,hi) for lo,hi in a['region']))))
-        values=[]
-        for cell in cells[0]:
-            key=(src['space'],src['instance'],cell)
-            if key not in memory:
-                if src['space']!='GMEM':raise ValueError('undefined_local_read:'+n)
-                memory[key]=('external',src['owner'],cell)
-            values.append(memory[key])
-        if len(cells[1])!=len(values):raise ValueError('route shape')
-        for cell,value in zip(cells[1],values):memory[dst['space'],dst['instance'],cell]=value
-        if n in result:raise ValueError('duplicate source task')
-        result[n]=values
-    return result
+    return storage.symbolic_flow(facts, names)
 
 
 def check_relation(reference, actual, program, q, c, ctx, event_binding):
@@ -120,6 +100,10 @@ def check_relation(reference, actual, program, q, c, ctx, event_binding):
         if len(actual['operations'])!=len(reference['operations']):raise ValueError('operation_count')
         for op,n in zip(actual['operations'],order):
             old=reference['operations'][names.index(n)]
+            if (op.get('operation','tl.tpu.copy') != old.get('operation','tl.tpu.copy')
+                    or op.get('operation','tl.tpu.copy') != program['tasks'][names.index(n)]['operation']
+                    or len(op['accesses']) != len(old['accesses'])):
+                raise ValueError('source_operation_or_arity_changed')
             if op['iterations']:raise ValueError('not_static_instances')
             # Paths/ordinals legitimately change; actual Buffer owner, all
             # operand geometry and source identity must remain bound.
@@ -133,7 +117,7 @@ def check_relation(reference, actual, program, q, c, ctx, event_binding):
     return {'status':'INVALID' if bad or event_check['status']=='INVALID' else event_check['status'],
             'violations':sorted(set(bad)),'event_check':event_check,
             'inputs':digest([reference,actual,program,q,c,ctx,event_binding]),
-            'routing_domain':'synchronous full Copy routing by source identity; asynchronous proof separate',
+            'routing_domain':'synchronous FP16 Copy/Add routing by source identity; asynchronous proof separate',
             'execution_allowed':False}
 
 
@@ -149,7 +133,8 @@ missing metadata, wrong registers, or native-log/C disagreement still reject.
     bad=[];observed={};waits=[];recovered=[]
     try:
         source=code['source']
-        if not source.startswith(GUARD):raise ValueError('unconditional_guard_missing')
+        guard = MIXED_GUARD if any(t['operation']=='tl.tpu.add' for t in program['tasks']) else GUARD
+        if not source.startswith(guard):raise ValueError('unconditional_guard_missing')
         if program['scope']['code_id']!='generated-C-sha256:'+raw_sha(source):
             raise ValueError('original_C_identity_mismatch')
         fname=program['tasks'][0]['origin'].split('/')[0]
@@ -194,7 +179,7 @@ missing metadata, wrong registers, or native-log/C disagreement still reject.
             match=re.search(r'\bvoid\s+'+re.escape(fname)+r'\([^)]*\)\s*\{',text)
             finish=closing(text,match.end()-1,'{','}')
             return text[:match.end()],text[finish:]
-        if outside(source.removeprefix(GUARD))!=outside(reference_source.removeprefix(storage.GUARD)):
+        if outside(source.removeprefix(guard))!=outside(reference_source.removeprefix(storage.GUARD)):
             raise ValueError('outside_kernel_changed')
         logs=[e for e in code['events'] if e['kind']=='shadow_wait']
         if [int(e['event_id']) for e in logs]!=[w['event_id'] for w in waits]:raise ValueError('native_log_C_disagreement')

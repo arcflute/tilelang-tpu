@@ -95,6 +95,9 @@ def preview_safely(analysis, before, target, spec, shadow, builds, source_identi
         from .tpu_rv_effects import explain
         from .rv_plan_verify import verify_plan
         from .rv_validation_boundary import kernel_context
+        if shadow.get('kind') != 'RV_SHADOW_SCHEDULE_TEXT_UNBOUND_V1' or any(
+                t['operation'] != 'tl.tpu.copy' for t in analysis['lifecycle']['tasks']):
+            raise ValueError('conditional model mapping requires original Copy-only Shadow')
         check_builds(builds)
         # Inspect the already-loaded compiler handles; never load a runtime to
         # establish identity, and never trust a caller-supplied library hash.

@@ -45,8 +45,12 @@ def _scope(p,index,source):
     if len(p['tasks'])>32 or not p['tasks']:gaps.append('task_count_outside_finite_scope')
     if index.get('diagnostics'):gaps.append('ambiguous_or_unknown_IR_sites')
     for t in p['tasks']:
-        if t['operation']!='tl.tpu.copy' or t['unknown'] or [a['mode'] for a in t['accesses']]!=[1,2]:
-            gaps.append('only_unconditional_Copy_supported');continue
+        modes = {'tl.tpu.copy': [1, 2], 'tl.tpu.add': [2, 1, 1]}.get(t['operation'])
+        if (not modes or t['unknown'] or not wire_equal([a['mode'] for a in t['accesses']], modes)
+                or len(index['task_uses'].get(t['name'], [])) != len(modes)):
+            gaps.append('unsupported_operation_or_arity');continue
+        if t['operation'] == 'tl.tpu.add' and any(a['space'] != 'LMEM' for a in t['accesses']):
+            gaps.append('Add_requires_three_local_operands')
         for i,a in enumerate(t['accesses']):
             if a['may_alias'] or a['region'] is None:gaps.append('alias_or_dynamic_region')
             site=index['task_uses'].get(t['name'],[])

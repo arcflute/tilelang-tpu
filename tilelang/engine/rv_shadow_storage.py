@@ -89,6 +89,22 @@ def _addresses(module,problem):
     return [int(f.attrs['tilelang.tpu.lmem.address.'+b['name']]) for b in problem['buffers']]
 
 
+def rebound_copy(plan, request):
+    """Detach unused, pre-allocation bookkeeping only on the measured copy.
+
+    A stale, unreferenced address would otherwise count as a third physical
+    slot after the allocator moves both live versions. Keep it in the request.
+    """
+    measured = deepcopy(plan)
+    referenced = {bid for operands in plan['bindings'].values() for bid in operands}
+    for unused in request['unused_local_entries']:
+        bid = unused['binding']
+        if bid in referenced or not wire_equal(measured['allocations'][bid], unused['allocation']):
+            raise ValueError('invalid unused binding receipt')
+        del measured['allocations'][bid]
+    return measured
+
+
 def reserve_separately(problem,limits):
     """Small conservative reservation, not an address optimization framework."""
     current=0;addresses=[];align=problem['alignment']
@@ -178,6 +194,7 @@ def preview_safely(analysis, original_source, before, after, original_module, ta
         out['counts']['native_allocated']=1
         final_ir_check,_,allocated_facts=check_ir(before,assigned,real,index,request,provenance)
         out['allocated_storage_check']=final_ir_check
+        out['allocated_facts']=allocated_facts
         if final_ir_check['status']=='INVALID':raise ValueError('allocated IR differs semantically')
         native=tvm._ffi.get_global_func('target.build.tilelang_tpu_explain')(assigned,target)
         source=GUARD+str(native['source'])
@@ -196,7 +213,7 @@ def preview_safely(analysis, original_source, before, after, original_module, ta
         out['counts']['C_observed']=1
         # Rebind a COPY of the original asynchronous candidate to measured
         # geometry. Its order is only rechecked, never used by materialize().
-        rebound=deepcopy(q);binding_native={}
+        rebound=rebound_copy(q,request);binding_native={}
         shadow_tasks=observed['lifecycle']['tasks']
         for t,new_t in zip(real['tasks'],shadow_tasks):
             for i,a in enumerate(t['accesses']):
@@ -205,6 +222,9 @@ def preview_safely(analysis, original_source, before, after, original_module, ta
                 previous=binding_native.setdefault(bid,deepcopy(actual_native))
                 if previous!=actual_native:raise ValueError('one binding points at multiple native objects')
         for bid,native in binding_native.items():
+            if any(t['operation']=='tl.tpu.add' for t in real['tasks']):
+                rebound['allocations'][bid]['native']['banks_touched_per_lane_envelope'] = deepcopy(
+                    native['banks_touched_per_lane_envelope'])
             # Source logical-family labels remain source labels. All measured
             # geometry, including its conservative envelope, is refreshed.
             for k in ('address','bytes_per_lane','lanes','alignment','bank_bytes','bank_count','layout','padding','envelope'):
@@ -217,7 +237,7 @@ def preview_safely(analysis, original_source, before, after, original_module, ta
             raise ValueError('shadow diagnostic mutated input')
         out['status']='SHADOW_STORAGE_OBSERVED'
         out['real_semantic_admission']='UNKNOWN'
-        out['storage_scope']='lexical and finite Copy routing only; async releases unproved'
+        out['storage_scope']='lexical and finite Copy/Add routing only; async releases unproved'
         out['shadow_allocation_use_index']=allocation_use_index(shadow,shadow,assigned,observed['lifecycle'])
         return deepcopy(out)
     except Exception as exc:

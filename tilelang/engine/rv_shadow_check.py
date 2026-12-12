@@ -45,7 +45,7 @@ def check_entry(module):
 
 
 def read_ir(module):
-    """Read actual nodes, lexical ownership and finite dynamic Copy instances."""
+    """Read actual nodes, lexical ownership and finite dynamic Copy/Add instances."""
     from tvm import tir, ir, arith
     if len(module.functions) != 1:
         raise ValueError('shadow requires one PrimFunc')
@@ -60,6 +60,7 @@ def read_ir(module):
         b = f.buffer_map.get(param)
         if b is None:
             raise ValueError('only buffer parameters supported')
+        if b.data in global_vars: raise ValueError('ambiguous parameter Var')
         global_vars[b.data] = i
         parameters.append({'index': i, 'shape': [int(x) for x in b.shape],
                            'dtype': str(b.dtype), 'scope': b.scope()})
@@ -129,9 +130,13 @@ def read_ir(module):
             walk(node.body, path+['body'], env, iterations, active, {**views, b.data: b})
         elif isinstance(node, tir.Evaluate):
             call = node.value
-            if (not isinstance(call, tir.Call) or getattr(call.op, 'name', '') != 'tir.call_extern' or
-                    getattr(call.args[0], 'value', None) != 'tl.tpu.copy' or len(call.args) != 3):
-                raise ValueError('extra/non-Copy operation')
+            if (not isinstance(call, tir.Call) or getattr(call.op, 'name', '') != 'tir.call_extern'
+                    or not len(call.args)):
+                raise ValueError('unsupported evaluation')
+            kind = getattr(call.args[0], 'value', None)
+            modes = {'tl.tpu.copy': (1, 2), 'tl.tpu.add': (2, 1, 1)}.get(kind)
+            if not modes or len(call.args) != len(modes) + 1:
+                raise ValueError('unsupported operation or operand count')
             accesses = []
             for i, region in enumerate(call.args[1:]):
                 if (not isinstance(region, tir.Call) or getattr(region.op, 'name', '') != 'tl.region' or
@@ -140,7 +145,7 @@ def read_ir(module):
                 load = region.args[0]; b = load.buffer
                 shape = canonical(b)
                 mode = constant(region.args[1], {})
-                if mode != i+1:
+                if mode != modes[i]:
                     raise ValueError('Copy direction changed')
                 begin = [constant(x, env) for x in load.indices]
                 extent = [constant(x, env) for x in region.args[2:]]
@@ -161,11 +166,16 @@ def read_ir(module):
                                  'shape': shape, 'dtype': str(b.dtype), 'scope': b.scope(),
                                  'region': [[x,x+n] for x,n in zip(begin,extent)],
                                  'path': path+['value','args',i+1,'args',0]})
-            if [a['space'] for a in accesses] not in (['GMEM','LMEM'], ['LMEM','GMEM']):
+            spaces = [a['space'] for a in accesses]
+            if kind == 'tl.tpu.add':
+                if spaces != ['LMEM'] * 3:
+                    raise ValueError('Add requires local operands')
+            elif spaces not in (['GMEM','LMEM'], ['LMEM','GMEM']):
                 raise ValueError('only load/store Copy subset')
-            if accesses[0]['region'][0][1]-accesses[0]['region'][0][0] != accesses[1]['region'][0][1]-accesses[1]['region'][0][0] or extent != [b-a for a,b in accesses[0]['region']]:
-                raise ValueError('Copy shape differs')
-            ops.append({'ordinal': len(ops), 'path': path+['value'], 'iterations': iterations, 'accesses': accesses})
+            if any([hi-lo for lo,hi in a['region']] != extent for a in accesses):
+                raise ValueError('unequal tile shapes')
+            ops.append({'ordinal': len(ops), 'path': path+['value'], 'iterations': iterations,
+                        'operation': str(kind), 'accesses': accesses})
             if len(ops) > 32:
                 raise ValueError('Copy instance budget')
         else:
@@ -182,29 +192,61 @@ def read_ir(module):
             'parameters': parameters, 'allocations': allocations, 'operations': ops}
 
 
+def symbolic_flow(facts, names):
+    """Read all inputs before each write. Keep ordered, per-operation FP16 boundaries.
+
+    Intern expression trees by digest to bound fan-out. A value carries its
+    defining source task as well as its expression, even for identical loads.
+    """
+    memory, trace, writes = {}, {}, []
+    if len(names) != len(facts['operations']) or len(names) > 32:
+        raise ValueError('value-flow operation count')
+    for n, op in zip(names, facts['operations']):
+        kind = op.get('operation', 'tl.tpu.copy')
+        args = op['accesses']
+        modes = {'tl.tpu.copy': [1, 2], 'tl.tpu.add': [2, 1, 1]}.get(kind)
+        if not modes or not wire_equal([a['mode'] for a in args], modes) or n in trace:
+            raise ValueError('operation, arity, modes or task identity')
+        shape = [hi-lo for lo, hi in args[0]['region']]
+        if len(shape) != 2 or min(shape) < 1 or prod(shape) > 4096:
+            raise ValueError('routing cell budget')
+        cells, reads = [], []
+        for a in args:
+            if ([hi-lo for lo,hi in a['region']] != shape or a['dtype'] != 'float16'
+                    or any(lo < 0 for lo,hi in a['region'])):
+                raise ValueError('routing geometry')
+            coords = list(product(*(range(lo,hi) for lo,hi in a['region'])))
+            cells.append(coords)
+            if a['mode'] == 1:
+                values = []
+                for cell in coords:
+                    key = (a['space'], a['instance'], cell)
+                    if key in memory:
+                        values.append(memory[key])
+                    elif a['space'] == 'GMEM':
+                        values.append(('input', a['owner'], cell))
+                    else:
+                        raise ValueError('undefined local read')
+                reads.append(values)
+        dst = modes.index(2)
+        target = args[dst]
+        if kind == 'tl.tpu.add':
+            if any(a['space'] != 'LMEM' for a in args):
+                raise ValueError('nonlocal arithmetic')
+            values = [digest(['FP16Add', l, r, 'round=0', 'sat=0,false'])
+                      for l,r in zip(*reads)]
+        else:
+            values = reads[0]
+        trace[n] = digest([kind, reads, values])
+        for cell, value in zip(cells[dst], values):
+            memory[target['space'],target['instance'],cell] = (n, value)
+            if target['space'] == 'GMEM':
+                writes.append([n,target['owner'],list(cell),value])
+    return {'tasks':trace, 'global_writes':writes}
+
+
 def value_trace(facts):
-    """Synchronous Copy abstraction only; not an RV completion theorem."""
-    memory, writes = {}, []
-    if len(facts['operations']) > 32:
-        raise ValueError('value-flow operation budget')
-    for op in facts['operations']:
-        source, target = op['accesses']
-        sizes = [prod(hi-lo for lo,hi in a['region']) for a in (source,target)]
-        if sizes[0] != sizes[1] or not 0 < sizes[0] <= 4096 or any(
-                lo < 0 or hi <= lo for a in (source,target) for lo,hi in a['region']):
-            raise ValueError('value-flow region budget/shape')
-        regions = [product(*(range(lo,hi) for lo,hi in a['region'])) for a in (source,target)]
-        values = []
-        for cell in regions[0]:
-            key = (source['space'],source['instance'],cell)
-            if key not in memory:
-                if source['space'] != 'GMEM': raise ValueError('undefined local value')
-                memory[key] = ['external',source['owner'],list(cell)]
-            values.append(memory[key])
-        for cell, value in zip(regions[1], values):
-            memory[target['space'],target['instance'],cell] = value
-            if target['space'] == 'GMEM': writes.append([op['ordinal'],target['owner'],list(cell),value])
-    return writes
+    return symbolic_flow(facts, [op['ordinal'] for op in facts['operations']])['global_writes']
 
 
 def check_facts(original, shadow, program, index, request, provenance):
@@ -225,6 +267,9 @@ def check_facts(original, shadow, program, index, request, provenance):
         for ordinal,(a,b,t,link) in enumerate(zip(old,new,program['tasks'],provenance['operations'])):
             need(link['source_task']==t['name'] and link['source_origin']==t['origin'] and
                  wire_equal(link['source_iteration'],t['iteration']) and link['shadow_ordinal']==ordinal, 'task_order_or_provenance')
+            if (a.get('operation','tl.tpu.copy') != t['operation'] or b.get('operation','tl.tpu.copy') != t['operation']
+                    or not len(a['accesses']) == len(b['accesses']) == len(t['accesses'])):
+                raise ValueError('operation_or_arity_changed')
             expected_links=[]
             for i,(x,y) in enumerate(zip(a['accesses'],b['accesses'])):
                 loc=index['task_uses'][t['name']][i]['sites']['before_address']
@@ -247,13 +292,14 @@ def check_facts(original, shadow, program, index, request, provenance):
         for sid,owner in slot_to_owner.items():
             s=slots[sid];a=shadow['allocations'][owner];template=s['allocation_templates']['before_address']
             need(a['shape']==[int(x) for x in template['shape']] and a['dtype']==template['dtype'] and a['scope']==template['scope'], 'slot_template_changed')
-        need(value_trace(original)==value_trace(shadow), 'Copy_symbolic_value_flow_changed')
+        names = [t['name'] for t in program['tasks']]
+        need(symbolic_flow(original,names)==symbolic_flow(shadow,names), 'symbolic_value_flow_changed')
     except (KeyError,ValueError,TypeError,IndexError) as exc:
         bad.append('unsupported_or_malformed_shadow:'+str(exc))
         slot_to_owner={}
     return {'status':'INVALID' if bad else 'VALID_UNDER_CONTRACT', 'violations':sorted(set(bad)),
             'slot_to_owner':slot_to_owner,'original_IR':original['IR_digest'],'shadow_IR':shadow['IR_digest'],
-            'symbolic_domain':'finite synchronous FP16 Copy routing; no asynchronous or hardware proof',
+            'symbolic_domain':'finite synchronous FP16 Copy/Add routing; no asynchronous or hardware proof',
             'production_applied':False,'async_schedule_applied':False,'execution_allowed':False}
 
 
@@ -271,7 +317,8 @@ def check_addresses(problem, addresses, facts, slot_to_owner, limits):
     def need(ok,rule):
         if not ok:bad.append(rule)
     try:
-        need(problem['buffer_count']==len(facts['allocations'])==len(addresses), 'native_buffer_count')
+        need(problem['buffer_count']==len(problem['buffers'])==len(facts['allocations'])==len(addresses),
+             'native_buffer_count')
         cap=problem['capacity'];align=problem['alignment'];banks=problem['bank_count'];bank_size=problem['bank_size']
         need(cap>0 and align>0 and banks*bank_size==cap,'native_capacity_geometry')
         need(0<limits['budget']<=cap,'reservation_budget')
@@ -354,6 +401,7 @@ def check_c(original_program, original_code, shadow_program, shadow_code):
             return [(observed['instances'][t['name']]['call']['name'],
                      observed['instances'][t['name']]['call']['args'],
                      [(x['name'], x['args'][0], x['args'][1:3], x['args'][4])
+                      if x['name'] in ('rvt_tr', 'rvt_gr') else (x['name'], x['args'])
                       for x in observed['instances'][t['name']]['configurations']]) for t in program['tasks']]
         if sequence(old, original_program) != sequence(new, shadow_program):
             bad.append('issue_or_configuration_order_changed')

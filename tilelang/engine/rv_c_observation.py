@@ -163,9 +163,18 @@ def inspect_c(program, code, *, stage_waits=False, wrapper_wait_required=True):
         for origin, record in unique.items():
             fragment = record['emitted_c']
             positions = [m.start() for m in re.finditer(re.escape(fragment),body)]
-            if len(positions) != 1:
+            # Unrolled, slot-reusing Add groups can be byte-identical.
+            # Require exact multiplicity and bind each occurrence once, in
+            # source order. The IR order and every operand are checked below.
+            repeated = [o for o, rec in unique.items() if rec['emitted_c'] == fragment]
+            if (not fragment or len(positions) != len(repeated)
+                    or (len(positions) > 1 and (loop or record['operation'] != 'tl.tpu.add'))):
                 bad.append('fragment_not_uniquely_present:' + origin); continue
-            spans[origin] = (positions[0], positions[0]+len(fragment))
+            start = positions[repeated.index(origin)]
+            spans[origin] = (start, start+len(fragment))
+        ordered_spans = sorted(spans.values())
+        if any(a[1] > b[0] for a,b in zip(ordered_spans, ordered_spans[1:])):
+            bad.append('overlapping_operation_fragments')
         actual_calls = calls(body)
         lane=[c for c in actual_calls if c['name']=='rvt_cfg_lanemask']
         if len(lane)!=1 or lane[0]['args']!=['gdma_get_lane_mask()'] or any(
@@ -240,6 +249,16 @@ def inspect_c(program, code, *, stage_waits=False, wrapper_wait_required=True):
                 expected='rvt_fadd'; operand_regs=op['args']
             else: raise UnsupportedC('unsupported operation/effect ordering')
             if op['name'] != expected or len(operand_regs)!=len(modes): bad.append('instruction_operand_class_mismatch'); continue
+            # Fixed-register issue ABI. Sidecar equality alone cannot detect
+            # a jointly altered register number or swapped configuration calls.
+            abi = {
+                'rvt_fadd': (['10','8','9'], [('rvt_tr','8'),('rvt_tr','9'),('rvt_tr','10'),
+                                             ('rvt_cfg_satu','0'),('rvt_cfg_round_mode','0')]),
+                'rvt_dma_ld': (['9','32'], [('rvt_gr','32'),('rvt_tr','9')]),
+                'rvt_dma_st': (['32','8'], [('rvt_tr','8'),('rvt_gr','32')]),
+            }
+            if expected in abi and (op['args'], [(v['name'],v['args'][0]) for v in cfg]) != abi[expected]:
+                bad.append('fixed_configuration_sequence_mismatch:' + t['name'])
             descriptors = {}
             for c in cfg:
                 if c['name'] not in ('rvt_tr','rvt_gr'): continue
@@ -283,7 +302,7 @@ def inspect_c(program, code, *, stage_waits=False, wrapper_wait_required=True):
                     if (base not in aligned or not initializers[base][0]<aligned[base]<spans[t['origin']][0] or
                             root_fields['stride']!='{0}' or root_fields['default_stride']!='false'):
                         raise UnsupportedC('native stride initialization not observed before use')
-                    if tensor!=base and (initializers[tensor][1]['stride']!=base+'.stride' or
+                    if tensor!=base and (aligned[base] >= initializers[tensor][0] or initializers[tensor][1]['stride']!=base+'.stride' or
                                          initializers[tensor][1]['default_stride']!=base+'.default_stride'):
                         bad.append('native_view_stride_or_default_mismatch')
                     allocation=[e for e in records if e['kind']=='allocation' and e['buffer']==base]

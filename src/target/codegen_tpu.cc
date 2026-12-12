@@ -130,9 +130,11 @@ static size_t ShadowIndex(const String& text, size_t limit) {
 
 void CodeGenTileLangTPU::EnableRVShadow(
     const Array<Map<String, String>>& events, const Array<PrimExpr>& source_calls,
-    bool model_wait) {
+    bool model_wait, bool mixed) {
+  RV_SHADOW_REQUIRE(!mixed || !model_wait);
+  rv_shadow_mixed_ = mixed;
   RV_SHADOW_REQUIRE_EQ(target_programming_model_, "rv");
-  if (model_wait) RV_SHADOW_REQUIRE_EQ(target_chip_, "bm1690e");
+  if (model_wait || mixed) RV_SHADOW_REQUIRE_EQ(target_chip_, "bm1690e");
   RV_SHADOW_REQUIRE(!rv_draft_ && !rv_shadow_);
   RV_SHADOW_REQUIRE_GE(source_calls.size(), 1U); RV_SHADOW_REQUIRE_LE(source_calls.size(), 32U);
   RV_SHADOW_REQUIRE_GE(events.size(), 3U); RV_SHADOW_REQUIRE_LE(events.size(), 128U);
@@ -868,7 +870,7 @@ void CodeGenTileLangTPU::VisitExpr_(const CallNode *op, std::ostream &os) {
     ICHECK(op_name_node) << "TPU call_extern function name must be a StringImm";
     std::string op_name = op_name_node->value;
     if (rv_shadow_) {
-      RV_SHADOW_REQUIRE_EQ(op_name, "tl.tpu.copy");
+      RV_SHADOW_REQUIRE(op_name == "tl.tpu.copy" || (rv_shadow_mixed_ && op_name == "tl.tpu.add"));
       RV_SHADOW_REQUIRE_LT(rv_shadow_cursor_ + 1, rv_shadow_events_.size());
       const auto& e = rv_shadow_events_[rv_shadow_cursor_];
       RV_SHADOW_REQUIRE_EQ(std::string(e.at("kind")), "configure");
@@ -1805,21 +1807,91 @@ void CodeGenTileLangTPU::PrintVecElemLoadExpr(DataType t, int i,
 void CodeGenTileLangTPU::AddFunction(const PrimFunc &f) {
   if (rv_shadow_) {
     // Do not accept hidden calls, loops or control flow in this finite outlet.
-    size_t copies = 0;
+    size_t operations = 0, adds = 0;
+    std::set<const VarNode*> allocated, globals;
+    std::set<const BufferNode*> declared, used;
+    for (auto kv : f->buffer_map) globals.insert(kv.second->data.get());
+    // Only the canonical static, dominating Allocate/DeclBuffer prefix.
+    bool in_sequence = false;
     std::function<void(const Stmt&)> visit = [&](const Stmt& s) {
-      if (auto* n = s.as<SeqStmtNode>()) { for (auto child : n->seq) visit(child); }
-      else if (auto* n = s.as<AllocateNode>()) visit(n->body);
-      else if (auto* n = s.as<DeclBufferNode>()) visit(n->body);
+      if (auto* n = s.as<SeqStmtNode>()) {
+        RV_SHADOW_REQUIRE(!rv_shadow_mixed_ || !in_sequence);
+        in_sequence = true;
+        for (auto child : n->seq) visit(child);
+      } else if (auto* n = s.as<AllocateNode>()) {
+        if (rv_shadow_mixed_) {
+          RV_SHADOW_REQUIRE(!in_sequence && allocated.size() < 16U);
+          RV_SHADOW_REQUIRE(allocated.insert(n->buffer_var.get()).second);
+          RV_SHADOW_REQUIRE(n->dtype == DataType::Float(16) && n->extents.size() == 2U);
+          RV_SHADOW_REQUIRE(is_one(n->condition));
+          auto* d = n->body.as<DeclBufferNode>();
+          RV_SHADOW_REQUIRE(d && d->buffer->data.same_as(n->buffer_var));
+          RV_SHADOW_REQUIRE(d->buffer->shape.size() == 2U && d->buffer.scope() == "shared.dyn");
+          for (int i = 0; i < 2; ++i) {
+            auto* a = n->extents[i].as<IntImmNode>();
+            auto* b = d->buffer->shape[i].as<IntImmNode>();
+            RV_SHADOW_REQUIRE(a && b && a->value == b->value && a->value > 0);
+          }
+          declared.insert(d->buffer.get());
+          visit(d->body);
+        } else {
+          visit(n->body);
+        }
+      } else if (auto* n = s.as<DeclBufferNode>()) {
+        RV_SHADOW_REQUIRE(!rv_shadow_mixed_);
+        visit(n->body);
+      }
       else {
         auto* evaluated = s.as<EvaluateNode>(); RV_SHADOW_REQUIRE(evaluated);
         auto* call = evaluated->value.as<CallNode>(); RV_SHADOW_REQUIRE(call);
-        RV_SHADOW_REQUIRE(call->op.same_as(builtin::call_extern()) && call->args.size() == 3);
+        RV_SHADOW_REQUIRE(call->op.same_as(builtin::call_extern()) && !call->args.empty());
         auto* name = call->args[0].as<StringImmNode>();
-        RV_SHADOW_REQUIRE(name && name->value == "tl.tpu.copy");
-        ++copies;
+        const bool add = name && name->value == "tl.tpu.add";
+        RV_SHADOW_REQUIRE(name && (name->value == "tl.tpu.copy" || (rv_shadow_mixed_ && add)));
+        RV_SHADOW_REQUIRE_EQ(call->args.size(), add ? 4U : 3U);
+        if (rv_shadow_mixed_) {
+          RV_SHADOW_REQUIRE(in_sequence && call->dtype.is_handle());
+          int global_count = 0;
+          int64_t tile[2] = {};
+          for (size_t i = 1; i < call->args.size(); ++i) {
+            auto* r = call->args[i].as<CallNode>();
+            RV_SHADOW_REQUIRE(r && r->op.same_as(tl::RegionOp::Get()) && r->args.size() == 4U);
+            auto* load = r->args[0].as<BufferLoadNode>();
+            auto* mode = r->args[1].as<IntImmNode>();
+            RV_SHADOW_REQUIRE(mode && mode->value == (add ? (i == 1 ? 2 : 1) : int(i)));
+            RV_SHADOW_REQUIRE(load && load->indices.size() == 2U);
+            auto b = load->buffer;
+            RV_SHADOW_REQUIRE(b->dtype == DataType::Float(16) && b->shape.size() == 2U);
+            RV_SHADOW_REQUIRE(b->strides.empty() && is_zero(b->elem_offset));
+            const bool global = b.scope() == "global";
+            if (global) {
+              RV_SHADOW_REQUIRE(globals.count(b->data.get()));
+              ++global_count;
+            } else {
+              RV_SHADOW_REQUIRE(declared.count(b.get()));
+              used.insert(b.get());
+            }
+            for (int j = 0; j < 2; ++j) {
+              auto* size = b->shape[j].as<IntImmNode>();
+              auto* offset = load->indices[j].as<IntImmNode>();
+              auto* extent = r->args[j+2].as<IntImmNode>();
+              RV_SHADOW_REQUIRE(size && offset && extent && extent->value > 0 && extent->value <= 4096);
+              RV_SHADOW_REQUIRE(offset->value >= 0 && offset->value <= size->value - extent->value);
+              RV_SHADOW_REQUIRE(global || extent->value == size->value);
+              if (i == 1) tile[j] = extent->value;
+              RV_SHADOW_REQUIRE_EQ(tile[j], extent->value);
+            }
+          }
+          RV_SHADOW_REQUIRE_EQ(global_count, add ? 0 : 1);
+          RV_SHADOW_REQUIRE(tile[0] * tile[1] <= 4096);
+        }
+        ++operations;
+        if (add) ++adds;
       }
     };
-    visit(f->body); RV_SHADOW_REQUIRE_EQ(copies, rv_shadow_calls_.size());
+    visit(f->body);
+    RV_SHADOW_REQUIRE_EQ(operations, rv_shadow_calls_.size());
+    RV_SHADOW_REQUIRE(!rv_shadow_mixed_ || (adds && adds < operations && used == declared));
   }
   const bool tail_elided = rv_draft_ &&
       std::string(rv_draft_events_[2].at("rule")) == "rvt-model-loop-tail-elision-v1";
