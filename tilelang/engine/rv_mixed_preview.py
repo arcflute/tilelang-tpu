@@ -408,23 +408,16 @@ def preview_safely(analysis, source, before, after, original, target, options, i
                     receipt['measured'] = metrics(p,shadow['rebound_plan'],shadow['rebound_check']['plan_check'])
                     # Re-enter the original domain from the actual source. Only
                     # event requests and measured storage cross this boundary.
-                    from .rv_plan_verify import verify_plan
-                    probe = original_plan(real)
-                    for key in ('bindings','allocations','events'):
-                        probe[key] = deepcopy(shadow['rebound_plan'][key])
-                    for event in probe['events']:
-                        if event['kind']=='wait':
-                            event['source'] = 'unbound abstract wait request'
-                            event.pop('coverage_model', None)
-                    actual = verify_plan(real,probe,analysis['capability_contract'],
-                                         analysis['verification_context']).as_dict()
-                    receipt['real_check'] = {'plan':probe, 'status':actual['status'],
-                                             'violations':actual['violations'],
-                                             'obligations':actual['obligations']}
+                    from .rv_descriptor_lifetime import fixed_obligations, lifetimes
+                    actual = fixed_obligations(analysis, shadow['rebound_plan'])
+                    receipt['real_check'] = actual
                     if cfg['staged']:
                         from .rv_mixed_completion import staged_check
                         receipt['staged'] = staged_check(analysis,spec,shadow,cfg)
-                        if receipt['staged']['status'] != VALID:
+                        if receipt['staged']['status'] == VALID:
+                            receipt['descriptor_use'] = lifetimes(
+                                real, shadow['rebound_plan'], receipt['staged']['case'], identity)
+                        else:
                             receipt['status'] = 'CHECK_FAILED'
                     if actual['status'] == 'INVALID':
                         receipt['status'] = 'CHECK_FAILED'

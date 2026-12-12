@@ -135,7 +135,13 @@ def _actions(mask, kind, early, waiting, coupled):
                 yield flag, name
 
 
-def _explore(c, weak, coupled, history, max_states, max_edges, seconds):
+TR_READ, TR_FREE = 1 << 14, 1 << 15
+
+
+def _explore(c, weak, coupled, history, max_states, max_edges, seconds, *,
+             postpone=None, tr_only=()):
+    # Directed tests use the same enabled edges as exhaustive exploration.
+    steps = []
     start = monotonic()
     ref, uses, outputs = _reference(c)
     ops, profile = c['issued'], c['profile']
@@ -145,6 +151,8 @@ def _explore(c, weak, coupled, history, max_states, max_edges, seconds):
     full = [(ISSUE | CONFIG | FREE | R0 | S0 | VALUE | WRITE | PUB | TARGET | DEVICE | CREDIT
              | ((R1 | S1) if t['kind'] == 'add' else 0)
              | (HOST if t['kind'] == 'store' else 0)) for t in ops]
+    for i in tr_only:
+        full[i] |= TR_READ | TR_FREE
     locations = sorted({k for t in ops for k in [*t['reads'], t['dest']]})
     dst = [locations.index(t['dest']) for t in ops]
     src = [[locations.index(k) for k in t['reads']] for t in ops]
@@ -167,7 +175,8 @@ def _explore(c, weak, coupled, history, max_states, max_edges, seconds):
                 direction=ops[i]['kind']+'->'+ops[j]['kind'],
                 fields=sorted(set(ops[i]['fields']) & set(ops[j]['fields'])),
                 slots=sorted({locations[k] for k in set(src[i]+[dst[i]]) & set(src[j]+[dst[j]])}),
-                latest_read='issue_return' if early[i] else 'group_wait',
+                latest_read=('TR9_only_at_issue_return' if i in tr_only else
+                             'issue_return' if early[i] else 'group_wait'),
                 required='before_next_overwrite', credits=[classes[i], classes[j]],
                 scope='synthetic_test', real='UNKNOWN'))
     host.append(('wrapper', -1))
@@ -196,6 +205,9 @@ def _explore(c, weak, coupled, history, max_states, max_edges, seconds):
                       source_values=ref, writes=outputs, atomic=_atomic(c),
                       max_states=max_states, max_transitions=max_edges, seconds_limit=seconds,
                       publication_history=keep, weak=weak, credit_at_publish=coupled)
+        if postpone is not None:
+            result.update(route=steps, postponed=list(postpone), exhaustive=False,
+                          final_masks=list(masks), final_pc=pc, final_memory=list(memory))
         if reason:
             chain, cur = [], state
             while parents[cur] is not None:
@@ -219,7 +231,8 @@ def _explore(c, weak, coupled, history, max_states, max_edges, seconds):
         ok = True
         updated = masks
         if action == 'configure':
-            conflict = [(key,j) for key,j in overwrites[i] if not masks[j] & FREE]
+            conflict = [(key,j) for key,j in overwrites[i] if not masks[j] &
+                        (TR_FREE if j in tr_only and key == 'TR9' else FREE)]
             if conflict:
                 return finish('INVALID', 'configuration_live', [i, conflict, 'expected free',
                               [(j,masks[j]) for _,j in conflict]])
@@ -230,7 +243,7 @@ def _explore(c, weak, coupled, history, max_states, max_edges, seconds):
                 return finish('INVALID', 'credit_unavailable', [i, used])
             updated = masks[:i]+(ISSUE,)+masks[i+1:]
         elif action == 'return':
-            ok = not early[i] or masks[i] & FREE
+            ok = (masks[i] & TR_FREE if i in tr_only else not early[i] or masks[i] & FREE)
         elif action == 'leave_wait':
             ok = all(masks[j] & ~relaxed == full[j] & ~relaxed for j in c['prefixes'][i])
             if ok:
@@ -246,7 +259,12 @@ def _explore(c, weak, coupled, history, max_states, max_edges, seconds):
             key = (m, ops[j]['kind'], early[j], pc > entered[j], coupled)
             if key not in cache:
                 cache[key] = list(_actions(*key))
-            for flag, label in cache[key]:
+            actions = cache[key]
+            if j in tr_only and not m & TR_FREE:
+                actions = actions + ([(TR_FREE, 'TR_reusable')] if m & TR_READ
+                                     else [(TR_READ, 'last_TR_read')])
+                actions = [(f, a) for f, a in actions if not f & PUB or m & TR_READ]
+            for flag, label in actions:
                 image, order = memory, published
                 if flag in READ:
                     r = READ.index(flag)
@@ -274,6 +292,16 @@ def _explore(c, weak, coupled, history, max_states, max_edges, seconds):
                 possible.append(((pc, masks[:j]+(m | flag,)+masks[j+1:], image, order), [label, j]))
         if not possible:
             return finish('INVALID', 'deadlock')
+        if postpone is not None:
+            choices = [(v, s) for v, s in possible if tuple(s) != postpone]
+            if not choices:
+                return finish('BLOCKED', 'postponed_edge_required', [action, i])
+            # Device steps first, delaying only one particular return of rights.
+            child, step = min(choices, key=lambda item: item[0][0])
+            steps.append(dict(pc=pc, host=[action, i], masks=list(masks), memory=list(memory),
+                              published=list(published), enabled=[s for _, s in possible],
+                              taken=step))
+            possible = [(child, step)]
         for child, step in possible:
             if transitions >= max_edges or (child not in parents and len(parents) >= max_states):
                 return finish('BOUNDED', 'transitions' if transitions >= max_edges else 'states')
@@ -281,6 +309,8 @@ def _explore(c, weak, coupled, history, max_states, max_edges, seconds):
             if child not in parents:
                 parents[child] = (state, step)
                 todo.append(child)
+    if postpone is not None:
+        return finish('BOUNDED', 'one_path')
     return finish(VALID if terminals else 'INVALID', None if terminals else 'empty')
 
 
@@ -444,3 +474,47 @@ def staged_check(real, spec, shadow, cfg):
     except (AttributeError, TypeError, ValueError, RecursionError, OverflowError) as exc:
         out.update(status='INVALID', reason=str(exc))
     return out
+
+
+def directed(case, postpone, weaken=None, *, transcript=None):
+    """One reproducible existence witness. Never a proof by exhaustion."""
+    try:
+        _validate(case)
+        label, task = postpone
+        _require(type(task) is int and 0 <= task < len(case['source'])
+                 and label in ('release0', 'release1', 'target_reusable')
+                 and (weaken is None or weaken in RELAX), 'invalid delay')
+        report = _explore(case, weaken, False, True, 50000, 500000, 30,
+                          postpone=(label, task))
+        report['case_identity'] = digest(case)
+        if transcript is not None:
+            _require(wire_equal(report, transcript), 'altered path or state')
+        return report
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, RecursionError) as exc:
+        return dict(status='INVALID', reason=str(exc), exhaustive=False)
+
+
+def sensitivity(case, policy):
+    """Counterfactuals on fixed V1 groups only. No effect on contract or admission."""
+    from copy import deepcopy
+    try:
+        _validate(case)
+        _require(policy in ('held', 'load_TR_return', 'virtual'), 'policy')
+        c = deepcopy(case)
+        c['profile'] = 'P0'
+        conflicts = set()
+        for group in c['groups']:
+            if len(group) == 2:
+                i, j = group
+                op = c['issued'][i]
+                if op['kind'] == 'load' and c['issued'][j]['kind'] == 'add':
+                    conflicts.add(i)
+                    if policy == 'virtual':
+                        args = op['fields'].pop('TR9')
+                        op['fields']['T*'] = ['*', *args[1:]]
+        result = _explore(c, None, False, False, 50000, 500000, 30,
+                          tr_only=conflicts if policy == 'load_TR_return' else ())
+        return dict(result, counterfactual=policy, source=digest(case),
+                    loads=sorted(conflicts), execution_allowed=False, real='UNKNOWN')
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, RecursionError) as exc:
+        return dict(status='INVALID', reason=str(exc))
