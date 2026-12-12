@@ -144,6 +144,35 @@ rows.append({'case':'manual_load_variant','counts':vo['counts'],'body_waits':vo[
              'wrapper_waits':1,'plan':vo['real_plan_check']['status']})
 save(WORK/'RESULTS.json',rows)
 
+def assert_shadow_unchanged(before, after, specification):
+    # Fresh TVM maps can serialize in another order, changing IR digests and
+    # analysis-local buffer ordinals. Compare actual modules, complete node
+    # facts and literal C, then independently recheck each new identity.
+    assert before['schedule_source'] == after['schedule_source']
+    assert before['storage_reference']['shadow_source'] == after['storage_reference']['shadow_source']
+    for key in ('actual_addresses', 'native_problem', 'rebound_plan'):
+        assert before[key] == after[key], key
+    for key in ('reference_facts', 'scheduled_facts', 'allocated_facts'):
+        assert {k:v for k,v in before[key].items() if k!='IR_digest'} == {
+            k:v for k,v in after[key].items() if k!='IR_digest'}, key
+    for key in ('schedule_before_address', 'schedule_after_address'):
+        assert tvm.ir.structural_equal(tvm.ir.load_json(before[key]), tvm.ir.load_json(after[key])), key
+    p,c,ctx=(specification[k] for k in ('program','contract','context'))
+    for sh in (before, after):
+        actual=tvm.ir.load_json(sh['schedule_after_address'])
+        assert digest(sh['schedule_after_address'])==sh['allocated_facts']['IR_digest']
+        facts=OLD.read_schedule(actual,sh['reference_facts'],p)
+        assert {k:v for k,v in facts.items() if k!='IR_digest'} == {
+            k:v for k,v in sh['allocated_facts'].items() if k!='IR_digest'}
+        checked=OLD.check_relation(sh['reference_facts'],sh['allocated_facts'],p,sh['rebound_plan'],
+                                  c,ctx,sh['allocated_event_binding'])
+        assert checked['status']=='VALID_UNDER_CONTRACT',checked
+        code={'source':sh['schedule_source'],'events':sh['schedule_analysis']['emission_events'],
+              'format':'rv-copy-add-C-v1'}
+        checked=OLD.check_c(sh['schedule_analysis']['lifecycle'],code,facts['source_tasks'],
+                            sh['rebound_plan'],sh['storage_reference']['shadow_source'])
+        assert checked['status']=='VALID_UNDER_CONTRACT',checked
+
 # Semantic C mutations with freshly rebound text identities, not hash-only refusals.
 mutdir=WORK/'mutations';mutdir.mkdir()
 def ccheck(label,text,events=None):
@@ -221,7 +250,9 @@ bad=deepcopy(REVIEWED_BUILDS);bad['engine']='0'*64
 failed=compile_(f,**options,rv_shadow_schedule=spec,rv_model_wait_binding={'builds':bad})
 assert failed.rv_analysis['model_wait_binding']['status']=='WAIT_BINDING_REJECTED'
 assert failed.kernel_source==base.kernel_source
-assert failed.rv_analysis['shadow_schedule']==shadow
+save(WORK/'FAULT_BINDING_COMPARISON.json',{'before':shadow,'after':failed.rv_analysis['shadow_schedule'],
+     'changed_fields':changed(shadow,failed.rv_analysis['shadow_schedule'])})
+assert_shadow_unchanged(shadow,failed.rv_analysis['shadow_schedule'],spec)
 with patch.object(tvm._ffi,'get_global_func',wraps=tvm._ffi.get_global_func) as ffi:
     realget=ffi._mock_wraps
     def fault(name,*a,**kw):

@@ -185,6 +185,22 @@ def preview_safely(analysis, before, target, spec, shadow, builds, source_identi
         out.update(status='CONDITIONAL_MODEL_WAIT_OBSERVED',SDK_wait_binding='CONDITIONAL_MODEL_ONLY',
                    host_status='UNKNOWN',condition_instance_status='UNKNOWN',
                    concrete_body_waits=len(out['C_check']['waits']),wrapper_SDK_calls=1)
+        # This diagnostic establishes no runtime fact and cannot alter the
+        # existing conditional text, provider or admission result.
+        try:
+            from .rv_counter_period import diagnose_period, check_diagnostic
+            reference = shadow['storage_reference']['shadow_source']
+            period = diagnose_period(out, reference)
+            if period.get('scope') == 'FIRST_N2_ENTRY_NOT_INSTANTIATED':
+                period['independent_check'] = check_diagnostic(out, reference, period)
+                if period['independent_check']['status'] == 'INVALID':
+                    period['status'] = 'INVALID'
+                    period['violations'].extend(period['independent_check']['violations'])
+            out['counter_period'] = period
+        except Exception as exc:
+            out['counter_period'] = {'status': 'UNKNOWN', 'coherent_period': 'UNKNOWN',
+                                     'diagnostics': [type(exc).__name__ + ': ' + str(exc)],
+                                     'execution_allowed': False}
     except Exception as exc:
         out['diagnostics'].append(type(exc).__name__+': '+str(exc))
     return deepcopy(out)

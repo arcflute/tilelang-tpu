@@ -254,3 +254,8 @@ M25 adds [conditional model wait binding](M25_CONDITIONAL_WAIT.md) beside the
 UNBOUND outlet. The guarded native text uses a reviewed model API branch;
 runtime conditions, real plan admission and host obligations remain UNKNOWN.
 No synthetic rights enter the real provider and no execution permit is created.
+
+M26 adds a [finite counter-period diagnostic](M26_COUNTER_PERIOD.md) for the
+fixed first-N2 question. Submission targets, completion bases, threshold
+sampling and reset control publication are checked separately. The entry
+relation remains UNKNOWN; synthetic traces grant no real permissions.
