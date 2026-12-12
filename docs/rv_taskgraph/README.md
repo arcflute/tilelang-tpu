@@ -263,3 +263,6 @@ relation remains UNKNOWN; synthetic traces grant no real permissions.
 [M27–M29 mixed Shadow preview](M27_M29_MIXED_SHADOW.md) covers explicit
 Copy/Add projections, bounded group selection and checked native placement
 feedback. Waits remain abstract and all mixed artifacts are non-executable.
+
+[M30–M32 stage checks](M30_M32_STAGED_SHADOW.md) documents native assignment
+replay, the opt-in mixed Copy/Add phase oracle, class limits and adaptive search.
