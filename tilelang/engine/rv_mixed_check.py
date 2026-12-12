@@ -134,7 +134,12 @@ def check_result(real, spec, result, ordinary, identity):
                 'invalid source request')
         require(wire_equal(result['source_identity'], identity)
                 and result['source_inputs']==digest([source,spec]), 'stale source or compiler')
-        require(result['kind']=='RV_MIXED_SHADOW_TEXT_UNBOUND_V1' and result['SDK_wait_binding']=='UNBOUND'
+        kind = 'RV_MIXED_SHADOW_TEXT_UNBOUND_V1'
+        if q.get('load_tr'):
+            kind = 'RV_MIXED_SHADOW_TEXT_UNBOUND_V2'
+            require(result['synthetic_only'] is True and result['descriptor_ownership']=='UNKNOWN',
+                    'descriptor ownership')
+        require(result['kind']==kind and result['SDK_wait_binding']=='UNBOUND'
                 and result['real_backend_admission']=='UNKNOWN' and wire_equal(result['H'],0)
                 and all(result[k] is False for k in ('production_schedule_applied','execution_allowed',
                                                      'board_allowed','automatic_application_allowed')),
@@ -190,10 +195,10 @@ def check_result(real, spec, result, ordinary, identity):
             stage = 'shadow' if materialized else 'schedule'
             tags = None
             if not materialized:
-                from .rv_shadow_schedule_check import span_prefix
+                from .rv_shadow_schedule_check import span_prefix, source_tag
                 stem = span_prefix(loaded,p)
                 numbers = {t['name']:str(i) for i,t in enumerate(p['tasks'])}
-                tags = [stem+numbers[n] for n in record['allocated_facts']['source_tasks']]
+                tags = [source_tag(stem,p,int(numbers[n]),q) for n in record['allocated_facts']['source_tasks']]
             af = record['allocated_facts']
             actual, offsets = read_assignment(record[stage+'_after_address'],af,tags)
             require(wire_equal([actual,offsets],[problem,addresses]), 'IR address or problem mismatch')
@@ -245,7 +250,11 @@ def check_result(real, spec, result, ordinary, identity):
         require(trace==symbolic_flow(actual,actual['source_tasks']), 'ordered expressions or GMEM writes')
         analysis = result['schedule_analysis']
         actual_code = code(result['schedule_source'],analysis)
-        observed = check_c(analysis['lifecycle'],actual_code,actual['source_tasks'],rebound,ref['shadow_source'])
+        if rebound.get('load_tr'):
+            from .rv_descriptor_check import check_native
+            check_native(p,rebound,c,ctx,result['native_descriptor'],stem)
+        observed = check_c(analysis['lifecycle'],actual_code,actual['source_tasks'],rebound,ref['shadow_source'],
+                           descriptor_pool=ctx.get('descriptor_pool'))
         require(observed['status']==VALID and result['C_check']['status']==VALID
                 and wire_equal(observed['waits'],result['C_check']['waits'])
                 and wire_equal(result['wrapper_SDK_calls'],1), 'final guarded C')

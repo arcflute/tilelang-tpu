@@ -76,6 +76,10 @@ def _number(expr, env):
 
 
 def inspect_c(program, code, *, stage_waits=False, wrapper_wait_required=True):
+    return _inspect_c(program, code, stage_waits, wrapper_wait_required, {})
+
+
+def _inspect_c(program, code, stage_waits, wrapper_wait_required, load_registers):
     """Independently relate actual final calls/arguments to IR and native data."""
     bad, gaps, instances = [], [], {}
     result = {'violations': bad, 'obligations': gaps, 'instances': instances, 'structure': 'UNKNOWN'}
@@ -251,10 +255,11 @@ def inspect_c(program, code, *, stage_waits=False, wrapper_wait_required=True):
             if op['name'] != expected or len(operand_regs)!=len(modes): bad.append('instruction_operand_class_mismatch'); continue
             # Fixed-register issue ABI. Sidecar equality alone cannot detect
             # a jointly altered register number or swapped configuration calls.
+            ld = str(load_registers.get(t['name'], 9))
             abi = {
                 'rvt_fadd': (['10','8','9'], [('rvt_tr','8'),('rvt_tr','9'),('rvt_tr','10'),
                                              ('rvt_cfg_satu','0'),('rvt_cfg_round_mode','0')]),
-                'rvt_dma_ld': (['9','32'], [('rvt_gr','32'),('rvt_tr','9')]),
+                'rvt_dma_ld': ([ld,'32'], [('rvt_gr','32'),('rvt_tr',ld)]),
                 'rvt_dma_st': (['32','8'], [('rvt_tr','8'),('rvt_gr','32')]),
             }
             if expected in abi and (op['args'], [(v['name'],v['args'][0]) for v in cfg]) != abi[expected]:

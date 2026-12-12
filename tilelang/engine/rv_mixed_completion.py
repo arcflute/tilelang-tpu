@@ -73,7 +73,16 @@ def _validate(c):
         _require(kind == op['kind'] and orig['name'] == op['name']
                  and len(orig['reads']) == len(op['reads']) == (2 if kind == 'add' else 1),
                  'operation or source identity')
-        _require(set(op['fields']) == FIELDS[kind], 'partial configuration')
+        expected = FIELDS[kind]
+        if 'descriptor_pool' in c:
+            from .rv_descriptor_check import spare
+            reg = spare(c['descriptor_pool'])
+            _require(c['profile'] == 'P0', 'nonconservative descriptor model')
+            paired = any(len(g)==2 and g[0]==i and ops[g[1]]['kind']=='add' for g in c['groups'])
+            if paired and kind == 'load' and reg:
+                expected = {'GR32', 'TR'+str(reg)}
+                _require(op['fields']['TR'+str(reg)][0] == str(reg), 'load register value')
+        _require(set(op['fields']) == expected, 'partial configuration')
         if kind == 'add':
             _require(wire_equal(op['fields']['CFG:satu'], ['0', 'false']) and
                      wire_equal(op['fields']['CFG:round_mode'], ['0']), 'numeric mode')
@@ -362,6 +371,8 @@ def decode(real, spec, shadow, cfg):
              'domain escalation')
     res = check_projection(real['lifecycle'], p, c, ctx)
     profile = cfg['scenario']
+    if not wire_equal(cfg.get('descriptor_pool'),ctx.get('descriptor_pool')):
+        raise ValueError('descriptor context substitution')
     facts = c['facts']
     _require(facts['configuration_capture_at_issue']['value'] is (profile == 'P2')
              and ('configuration_read_complete_on_issue_return' in facts) == (profile == 'P1')
@@ -381,6 +392,10 @@ def decode(real, spec, shadow, cfg):
     ref = shadow['storage_reference']
     actual = shadow['allocated_facts']
     q = shadow['rebound_plan']
+    if 'descriptor_pool' in ctx or 'load_tr' in q:
+        from .rv_descriptor_check import verify_bindings
+        verify_bindings(p,q,c,ctx)
+        _require(wire_equal(q.get('load_tr'),spec['plan'].get('load_tr')), 'changed descriptors')
     _require(wire_equal(q['events'],spec['plan']['events']) and
              wire_equal(q['bindings'],spec['plan']['bindings']) and
              q['program_digest']==digest(p), 'event/binding source')
@@ -392,7 +407,8 @@ def decode(real, spec, shadow, cfg):
     analysis = shadow['schedule_analysis']
     names = actual['source_tasks']
     checked = check_c(analysis['lifecycle'], dict(source=shadow['schedule_source'],
-        events=analysis['emission_events'], format='rv-copy-add-C-v1'), names, q, ref['shadow_source'])
+        events=analysis['emission_events'], format='rv-copy-add-C-v1'), names, q, ref['shadow_source'],
+        descriptor_pool=ctx.get('descriptor_pool'))
     _require(checked['status'] == VALID, 'actual C')
     source = ref['original_facts']['operations']
     tasks = real['lifecycle']['tasks']
@@ -440,7 +456,11 @@ def decode(real, spec, shadow, cfg):
                    else 'CFG:'+fn[len('rvt_cfg_'):])
             _require(key not in regs, 'duplicate register')
             regs[key] = args
-        _require({'state:'+key for key in regs} == {x['storage'] for x in tasks[i]['states']},
+        footprint = {x['storage'] for x in tasks[i]['states']}
+        if name in q.get('load_tr', {}):
+            footprint.remove('state:TR9')
+            footprint.add('state:TR'+str(q['load_tr'][name]))
+        _require({'state:'+key for key in regs} == footprint,
                  'configuration footprint')
         issued[i] = dict(_tile(actual['operations'][k],addresses,shape), name=name, fields=regs,
                          bindings=q['bindings'][name], generation=k, descriptors=obj['operands'])
@@ -458,7 +478,8 @@ def decode(real, spec, shadow, cfg):
     _require(start==len(names), 'final wait')
     return dict(profile=profile, shape=shape, credits=cfg['credits'], source=original,
                 limits={k:(caps or {}).get('tensor_'+k,cfg['credits']) for k in ('dma','arithmetic')},
-                issued=issued, groups=groups, prefixes=prefixes)
+                issued=issued, groups=groups, prefixes=prefixes,
+                **({'descriptor_pool':cfg['descriptor_pool']} if 'descriptor_pool' in cfg else {}))
 
 
 def staged_check(real, spec, shadow, cfg):
@@ -499,6 +520,7 @@ def sensitivity(case, policy):
     from copy import deepcopy
     try:
         _validate(case)
+        _require('descriptor_pool' not in case, 'V1 only')
         _require(policy in ('held', 'load_TR_return', 'virtual'), 'policy')
         c = deepcopy(case)
         c['profile'] = 'P0'

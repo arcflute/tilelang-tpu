@@ -29,7 +29,8 @@ namespace codegen {
 Map<String, ObjectRef> BuildTileLangTPUObserved(IRModule mod, Target target, bool explain,
     Optional<Array<Map<String, String>>> draft = NullOpt,
     Optional<Array<Map<String, String>>> shadow = NullOpt,
-    Array<PrimExpr> source_calls = {}, bool model_wait = false, bool mixed = false) {
+    Array<PrimExpr> source_calls = {}, bool model_wait = false, bool mixed = false,
+    bool synthetic_tr = false) {
   bool output_ssa = false;
   tl::tpu::TargetSelection selection =
       tl::tpu::ResolveTarget(target, "TileLang TPU codegen");
@@ -40,7 +41,7 @@ Map<String, ObjectRef> BuildTileLangTPUObserved(IRModule mod, Target target, boo
     cg.EnableRVExplain();
   }
   if (draft.defined()) cg.EnableRVDraft(draft.value());
-  if (shadow.defined()) cg.EnableRVShadow(shadow.value(), source_calls, model_wait, mixed);
+  if (shadow.defined()) cg.EnableRVShadow(shadow.value(), source_calls, model_wait, mixed, synthetic_tr);
 
   ICHECK_EQ(mod->functions.size(), 1U)
       << "TileLang TPU runtime codegen currently accepts exactly one PrimFunc "
@@ -101,6 +102,16 @@ TVM_REGISTER_GLOBAL("target.describe.tilelang_rv_mixed_shadow_v1")
         throw std::invalid_argument("mixed Shadow requires one PrimFunc");
       return BuildTileLangTPUObserved(mod, target, true, NullOpt, events, source_calls,
                                      false, true);
+    });
+
+// Synthetic descriptor pool. The guard and abstract waits are unconditional.
+TVM_REGISTER_GLOBAL("target.describe.tilelang_rv_mixed_shadow_v2")
+    .set_body_typed([](IRModule mod, Target target, Array<Map<String, String>> events,
+                       Array<PrimExpr> source_calls) {
+      if (mod->functions.size() != 1U || !(*mod->functions.begin()).second.as<PrimFuncNode>())
+        throw std::invalid_argument("descriptor Shadow requires one PrimFunc");
+      return BuildTileLangTPUObserved(mod, target, true, NullOpt, events, source_calls,
+                                     false, true, true);
     });
 
 // No build/launch/permit counterpart. The same finite native node/event checks

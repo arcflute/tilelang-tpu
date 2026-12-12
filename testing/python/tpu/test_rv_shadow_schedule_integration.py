@@ -119,6 +119,7 @@ for label,f in fixtures:
     if 'schedule_source' in out:(folder/'schedule.c').write_text(out['schedule_source'])
     print(label,out['status'],out['diagnostics'],out['counts'],flush=True)
     assert out['status']=='SHADOW_SCHEDULE_OBSERVED',out['diagnostics']
+    assert out['reference_facts']['IR_digest']==out['storage_reference']['shadow_facts']['IR_digest']
     assert result.kernel_source==original.kernel_source
     assert {k:v for k,v in result.rv_analysis.items() if k!='shadow_schedule'}==g
     assert not out['production_schedule_applied'] and not out['execution_allowed'] and out['H']==0
@@ -368,7 +369,9 @@ stale_result=compile_(f,**options,rv_shadow_schedule=stale)
 assert stale_result.kernel_source==original.kernel_source
 record('changed_request_not_trusted',{'status':'INVALID' if stale_result.rv_analysis['shadow_schedule']['status']=='SHADOW_SCHEDULE_REJECTED' else 'ACCEPTED'})
 repeat=compile_(f,**options,rv_shadow_schedule=spec);repeat_out=repeat.rv_analysis['shadow_schedule']
-assert repeat_out==out
+if repeat_out!=out:
+    save(WORK/'repeat_mismatch.json',dict(first=out,repeated=repeat_out))
+assert repeat_out==out, sorted(k for k in set(out)|set(repeat_out) if repeat_out.get(k)!=out.get(k))
 repeat_out['schedule_source']='caller mutation'
 assert result.rv_analysis['shadow_schedule']['schedule_source']==out['schedule_source']
 assert digest(spec)==digest(json.loads((WORK/'copy_n2/request_source.json').read_text())['spec'])

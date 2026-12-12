@@ -22,7 +22,7 @@ def reorder(module, program, plan):
     for i,(n,op) in enumerate(zip(names,reference['operations'])):
         node=f
         for part in op['path']:node=node[part] if type(part) is int else getattr(node,part)
-        span=ir.Span(ir.SourceName(prefix+str(i)),1,1,1,1)
+        span=ir.Span(ir.SourceName(check.source_tag(prefix,program,i,plan)),1,1,1,1)
         calls[n]=tir.Evaluate(tir.Call(node.dtype,node.op,node.args,span))
     ordered=[calls[e['task']] for e in plan['events'] if e['kind']=='issue']
     def replace(node):
@@ -35,7 +35,7 @@ def reorder(module, program, plan):
     return ir.IRModule({gv:f.with_body(replace(f.body))},attrs=module.attrs)
 
 
-def native_events(p,q):
+def native_events(p,q,span_stem=None):
     """Serialize bounded source identities and exact boundaries, no scheduling."""
     import json
     tasks={t['name']:(i,t) for i,t in enumerate(p['tasks'])};result=[];issued=[];node=0
@@ -48,6 +48,12 @@ def native_events(p,q):
             result.append({'kind':e['kind'],'task':t['name'],'origin':t['origin'],
                            'iteration':json.dumps(t['iteration'],separators=(',',':')),
                            'source_ordinal':str(ordinal),'node_index':str(node)})
+            if q.get('load_tr'):
+                from .rv_descriptor_check import spare, VERSION
+                slot = spare(p['projection']['descriptor_pool'])
+                load = t['operation']=='tl.tpu.copy' and t['accesses'][0]['space']=='GMEM'
+                result[-1].update(pool=VERSION+':'+str(slot), span=check.source_tag(span_stem,p,ordinal,q),
+                                  load_tr=str(q['load_tr'].get(t['name'], 9 if load else 0)))
             if e['kind']=='issue':issued.append(ordinal);node+=1
     return result
 
@@ -88,14 +94,24 @@ def preview_safely(analysis,original_source,before,after,original_module,target,
             raise ValueError('only explicit, independently valid synthetic events enter this outlet')
         out['counts']['events_validated']=len(q['events'])
         # Consume live compiler modules through M23/M22, not a saved verdict.
-        reference=storage.preview_safely(analysis,original_source,before,after,original_module,target,spec,source_identity)
+        live = []
+        reference=storage.preview_safely(analysis,original_source,before,after,original_module,target,spec,
+                                         source_identity, _unaddressed=None if mixed else live)
         out['storage_reference']=reference
         if mixed and reference.get('candidate_rebinding', {}).get('validation', {}).get('status') not in (
                 None, 'VALID_UNDER_CONTRACT'):
             raise ValueError('original order native allocation failed plan revalidation')
         if reference['status']!='SHADOW_STORAGE_OBSERVED':raise ValueError('live M23 storage/request checks failed')
         out['counts']['requests_consumed']=1
-        base=tvm.ir.load_json(reference['shadow_before_address'])
+        # Loading TVM JSON can permute Map nodes on the next save. Copy
+        # spans bind the original live materialization. Mixed receipts have
+        # their own, separately checked reference_IR for the round trip.
+        if mixed:
+            base=tvm.ir.load_json(reference['shadow_before_address'])
+        else:
+            base, = live
+            if tvm.ir.save_json(base) != reference['shadow_before_address']:
+                raise ValueError('live unaddressed Copy module changed')
         baseline=sv.read_ir(base)
         if mixed:
             out['reference_IR'] = tvm.ir.save_json(base)
@@ -108,7 +124,7 @@ def preview_safely(analysis,original_source,before,after,original_module,target,
         out['counts']['IR_reordered']=1
         out['shadow_event_order_applied']=True
         out.update(schedule_before_address=tvm.ir.save_json(scheduled),schedule_before_text=scheduled.script())
-        facts=check.read_schedule(scheduled,baseline,p)
+        facts=check.read_schedule(scheduled,baseline,p,q)
         binding={'IR_digest':facts['IR_digest'],'plan_digest':digest(q),'source_tasks':facts['source_tasks'],
                  'waits':deepcopy(out['event_check']['waits'])}
         relation=check.check_relation(baseline,facts,p,q,c,ctx,binding)
@@ -138,7 +154,7 @@ def preview_safely(analysis,original_source,before,after,original_module,target,
         actual_check=sv.check_native(assigned,owners,limits)
         out['address_check']=actual_check
         if actual_check['status']=='INVALID' or actual_check['actual_addresses']!=addresses:raise ValueError('actual native reservation rejected')
-        allocated=check.read_schedule(assigned,baseline,p)
+        allocated=check.read_schedule(assigned,baseline,p,q)
         # Refresh only addresses/geometry from this native result, not candidate
         # first-fit assumptions. Original program/order/dependencies stay fixed.
         rebound=storage.rebound_copy(q,spec['requirements']);by_binding={}
@@ -166,8 +182,12 @@ def preview_safely(analysis,original_source,before,after,original_module,target,
         out['allocated_event_binding']=final_binding
         out['allocated_IR_check']=check.check_relation(baseline,allocated,p,rebound,c,ctx,final_binding)
         if out['allocated_IR_check']['status']!='VALID_UNDER_CONTRACT':raise ValueError('allocated schedule relation changed')
-        descriptor=native_events(p,rebound)
+        descriptor=native_events(p,rebound,check.span_prefix(baseline,p))
         outlet = 'tilelang_rv_mixed_shadow_v1' if mixed else 'tilelang_rv_shadow_schedule'
+        if mixed and rebound.get('load_tr'):
+            outlet = 'tilelang_rv_mixed_shadow_v2'
+            out.update(kind='RV_MIXED_SHADOW_TEXT_UNBOUND_V2', synthetic_only=True,
+                       descriptor_ownership='UNKNOWN')
         native=tvm._ffi.get_global_func('target.describe.' + outlet)(
             assigned,target,tvm.runtime.convert(descriptor),tvm.runtime.convert(source_calls(assigned,allocated,p)))
         source=str(native['source']);out['counts']['native_texts']=1
@@ -176,7 +196,8 @@ def preview_safely(analysis,original_source,before,after,original_module,target,
         observed=explain(scheduled,assigned,native['events'],scheduled,scope)
         code={'source':source,'events':observed['emission_events'],'format':'rv-copy-add-C-v1'}
         out['schedule_analysis']=observed
-        result=check.check_c(observed['lifecycle'],code,allocated['source_tasks'],rebound,reference['shadow_source'])
+        result=check.check_c(observed['lifecycle'],code,allocated['source_tasks'],rebound,reference['shadow_source'],
+                             descriptor_pool=ctx.get('descriptor_pool'))
         out.update(schedule_source=source,schedule_analysis=observed,native_descriptor=descriptor,C_check=result)
         if result['status']=='INVALID':raise ValueError('independent actual schedule C rejected')
         # Cross-check the post-codegen native geometry against the pre-codegen

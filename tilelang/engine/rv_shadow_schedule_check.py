@@ -65,7 +65,21 @@ def span_prefix(reference, program):
     return 'rv-shadow-source:'+digest([reference['IR_digest'],digest(program)])+':'
 
 
-def read_schedule(module, reference, program):
+def source_tag(prefix, program, i, plan):
+    tag = prefix + str(i)
+    if plan and plan.get('load_tr'):
+        import json
+        from .rv_descriptor_check import VERSION, spare
+        t = program['tasks'][i]
+        fields = [t['name'], t['origin'], json.dumps(t['iteration'], separators=(',',':')),
+                  VERSION+':'+str(spare(program['projection']['descriptor_pool']))]
+        if any('|' in field or not field for field in fields):
+            raise ValueError('invalid source tag')
+        tag += '|' + '|'.join(fields)
+    return tag
+
+
+def read_schedule(module, reference, program, plan=None):
     """Read registered source tags on actual nodes; no names/ordinal guessing."""
     from tvm import ir
     facts = storage.read_ir(module)
@@ -76,8 +90,9 @@ def read_schedule(module, reference, program):
         node=f
         for part in op['path']:node=node[part] if type(part) is int else getattr(node,part)
         tag=str(node.span.source_name.name) if node.span else ''
-        suffix=tag[len(prefix):] if tag.startswith(prefix) else ''
-        if not suffix.isdecimal() or str(int(suffix))!=suffix or not 0<=int(suffix)<len(names):
+        suffix=tag[len(prefix):].split('|',1)[0] if tag.startswith(prefix) else ''
+        if (not suffix.isdecimal() or len(suffix)>3 or int(suffix)>=len(names)
+                or tag != source_tag(prefix,program,int(suffix),plan)):
             raise ValueError('source_span_not_bound_to_reference_IR')
         source_tasks.append(names[int(suffix)])
     facts['source_tasks']=source_tasks
@@ -121,7 +136,7 @@ def check_relation(reference, actual, program, q, c, ctx, event_binding):
             'execution_allowed':False}
 
 
-def check_c(program, code, source_tasks, q, reference_source):
+def check_c(program, code, source_tasks, q, reference_source, *, descriptor_pool=None):
     """Parse each abstract wait and its location, then strict legacy C grammar.
 
 Only a recognized marker is replaced by equal-length whitespace for the old
@@ -148,7 +163,28 @@ missing metadata, wrong registers, or native-log/C disagreement still reject.
         if any(not begin<=m.start()<m.end()<=end for m in matches):raise ValueError('marker_outside_kernel')
         projected=pattern.sub(lambda m:' '*len(m[0]),source)
         p=deepcopy(program);p['scope']['code_id']='generated-C-sha256:'+raw_sha(projected)
-        observed=inspect_c(p,{**code,'source':projected})
+        if q.get('load_tr'):
+            from .rv_descriptor_check import spare
+            from .rv_c_observation import _inspect_c
+            tr = spare(descriptor_pool)
+            if (not tr or guard != MIXED_GUARD or len(source_tasks) != len(p['tasks']) or
+                    len(set(source_tasks)) != len(source_tasks)):
+                raise ValueError('unbound descriptor mode')
+            # Reconstruct the changed destinations from the actual operation
+            # directions and marker boundaries, not from the native sidecar.
+            regs, requested = {}, {}
+            for k, name in enumerate(source_tasks):
+                task = p['tasks'][k]
+                if [a['space'] for a in task['accesses']] != ['GMEM','LMEM']:
+                    continue
+                if name in q['load_tr']:
+                    regs[task['name']] = tr
+                    requested[name] = tr
+            if not wire_equal(q['load_tr'],requested):
+                raise ValueError('invalid synthetic destination')
+            observed = _inspect_c(p,{**code,'source':projected},False,True,regs)
+        else:
+            observed=inspect_c(p,{**code,'source':projected})
         if observed['structure']!='MATCHED_SUPPORTED_C_STRUCTURE' or observed['violations']:
             raise ValueError('strict_actual_C_rejected')
         if observed['body_waits']:raise ValueError('SDK_body_wait_not_authorized')
@@ -173,6 +209,18 @@ missing metadata, wrong registers, or native-log/C disagreement still reject.
             else:
                 expected.append({'kind':e['kind'],'task':e['task']})
                 if e['kind']=='issue':prefix.append(e['task'])
+        if q.get('load_tr'):
+            pairs, start = {}, 0
+            for w in waits:
+                stop = w['after_nodes']
+                group = p['tasks'][start:stop]
+                if len(group) == 2 and group[0]['accesses'][0]['space']=='GMEM' and group[1]['operation']=='tl.tpu.add':
+                    pairs[source_tasks[start]] = tr
+                elif len(group) != 1:
+                    raise ValueError('unresolved configuration pair')
+                start = stop
+            if not wire_equal(pairs, requested):
+                raise ValueError('unjustified load descriptor')
         if recovered!=expected or waits!=expected_waits:raise ValueError('C_event_order_or_wait_boundary')
         # No new helper/ABI/lifecycle changes; wrapper is retained separately.
         def outside(text):

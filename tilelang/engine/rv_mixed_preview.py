@@ -298,6 +298,9 @@ def compare(p, c, ctx, cfg, pools):
     from .rv_plan_verify import verify_plan
     from .rv_mixed_check import metrics, VALID
     from .rv_shadow_schedule_check import check_events
+    from .rv_mapping_types import wire_equal
+    if not wire_equal(cfg.get('descriptor_pool'), ctx.get('descriptor_pool')):
+        raise ValueError('descriptor selection scope changed')
     evidence = collect_evidence(p,c,ctx)
     rules = mapping_rules('synthetic','all_prior_tasks')
     inputs = [digest(x) for x in (p,c,ctx)]

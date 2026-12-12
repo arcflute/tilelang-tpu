@@ -130,8 +130,13 @@ static size_t ShadowIndex(const String& text, size_t limit) {
 
 void CodeGenTileLangTPU::EnableRVShadow(
     const Array<Map<String, String>>& events, const Array<PrimExpr>& source_calls,
-    bool model_wait, bool mixed) {
+    bool model_wait, bool mixed, bool synthetic_tr) {
   RV_SHADOW_REQUIRE(!mixed || !model_wait);
+  RV_SHADOW_REQUIRE(!synthetic_tr || mixed);
+  rv_shadow_synthetic_tr_ = synthetic_tr;
+  std::string pool, stem;
+  size_t group_size = 0;
+  bool needs_add = false, changed = false;
   rv_shadow_mixed_ = mixed;
   RV_SHADOW_REQUIRE_EQ(target_programming_model_, "rv");
   if (model_wait || mixed) RV_SHADOW_REQUIRE_EQ(target_chip_, "bm1690e");
@@ -146,8 +151,9 @@ void CodeGenTileLangTPU::EnableRVShadow(
     RV_SHADOW_REQUIRE(e.count("kind"));
     std::string kind = e.at("kind");
     if (kind == "configure") {
-      RV_SHADOW_REQUIRE_EQ(e.size(), 6U); RV_SHADOW_REQUIRE_LT(i + 1, events.size());
-      const auto& next = events[i + 1]; RV_SHADOW_REQUIRE_EQ(next.size(), 6U);
+      RV_SHADOW_REQUIRE_EQ(e.size(), synthetic_tr ? 9U : 6U);
+      RV_SHADOW_REQUIRE_LT(i + 1, events.size());
+      const auto& next = events[i + 1]; RV_SHADOW_REQUIRE_EQ(next.size(), synthetic_tr ? 9U : 6U);
       RV_SHADOW_REQUIRE(next.count("kind"));
       RV_SHADOW_REQUIRE_EQ(std::string(next.at("kind")), "issue");
       for (const char* k : {"task", "origin", "iteration", "source_ordinal", "node_index"}) {
@@ -163,13 +169,61 @@ void CodeGenTileLangTPU::EnableRVShadow(
       RV_SHADOW_REQUIRE(source_calls[n]->span.defined());
       std::string tag = source_calls[n]->span->source_name->name;
       const std::string prefix = "rv-shadow-source:";
-      RV_SHADOW_REQUIRE_EQ(tag.size(), prefix.size() + 64 + 1 + std::to_string(n).size());
+      std::string suffix = ":" + std::to_string(n);
+      if (synthetic_tr) {
+        // The source span was installed before reordering. Equality of the
+        // two caller event records alone cannot establish instance identity.
+        for (const char* k : {"task", "origin", "iteration", "pool"}) {
+          RV_SHADOW_REQUIRE(e.count(k));
+          const std::string component = e.at(k);
+          RV_SHADOW_REQUIRE(!component.empty() && component.find('|') == std::string::npos);
+          suffix += "|" + component;
+        }
+      }
+      RV_SHADOW_REQUIRE_EQ(tag.size(), prefix.size() + 64 + suffix.size());
       RV_SHADOW_REQUIRE_EQ(tag.substr(0, prefix.size()), prefix);
-      RV_SHADOW_REQUIRE_EQ(tag.substr(prefix.size() + 64), ":" + std::to_string(n));
+      RV_SHADOW_REQUIRE_EQ(tag.substr(prefix.size() + 64), suffix);
       for (char ch : tag.substr(prefix.size(), 64)) RV_SHADOW_REQUIRE(std::isxdigit(ch));
       for (size_t j = 0; j < n; ++j) RV_SHADOW_REQUIRE(!source_calls[n].same_as(source_calls[j]));
+      if (synthetic_tr) {
+        for (const char* k : {"pool", "load_tr", "span"}) {
+          RV_SHADOW_REQUIRE(e.count(k) && next.count(k));
+          RV_SHADOW_REQUIRE_EQ(std::string(e.at(k)), std::string(next.at(k)));
+        }
+        RV_SHADOW_REQUIRE_EQ(tag, std::string(e.at("span")));
+        if (stem.empty()) stem = tag.substr(0, prefix.size() + 64);
+        RV_SHADOW_REQUIRE_EQ(stem, tag.substr(0, prefix.size() + 64));
+        const std::string key = "synthetic-load-tr-v1:";
+        if (pool.empty()) pool = e.at("pool");
+        RV_SHADOW_REQUIRE_EQ(pool, std::string(e.at("pool")));
+        RV_SHADOW_REQUIRE_EQ(pool.substr(0, key.size()), key);
+        size_t spare = ShadowIndex(pool.substr(key.size()), 32);
+        RV_SHADOW_REQUIRE_GE(spare, 11U);
+        size_t tr = ShadowIndex(e.at("load_tr"), 32);
+        RV_SHADOW_REQUIRE_LE(++group_size, 2U);
+        const auto* call = source_calls[n].as<CallNode>();
+        RV_SHADOW_REQUIRE(call->args.size() >= 3U);
+        const auto* name = call->args[0].as<StringImmNode>();
+        RV_SHADOW_REQUIRE(name);
+        bool add = name->value == "tl.tpu.add";
+        RV_SHADOW_REQUIRE(add || name->value == "tl.tpu.copy");
+        const auto* region = call->args[1].as<CallNode>();
+        RV_SHADOW_REQUIRE(region && !region->args.empty());
+        const auto* src = region->args[0].as<BufferLoadNode>();
+        RV_SHADOW_REQUIRE(src);
+        bool load = !add && src->buffer.scope() == "global";
+        RV_SHADOW_REQUIRE(group_size == 1 || (needs_add && add));
+        RV_SHADOW_REQUIRE(i + 2 < events.size() && events[i+2].count("kind"));
+        bool paired = std::string(events[i+2].at("kind")) == "configure";
+        RV_SHADOW_REQUIRE(!paired || (load && group_size == 1));
+        RV_SHADOW_REQUIRE_EQ(tr, paired ? spare : load ? 9U : 0U);
+        needs_add = paired;
+        changed |= paired;
+      }
       i += 2;
     } else {
+      RV_SHADOW_REQUIRE(!needs_add);
+      group_size = 0;
       RV_SHADOW_REQUIRE_EQ(kind, "wait"); RV_SHADOW_REQUIRE_EQ(e.size(), 5U);
       for (const char* k : {"event_id", "node_index", "coverage", "covers"}) RV_SHADOW_REQUIRE(e.count(k));
       RV_SHADOW_REQUIRE(i > 0 && std::string(events[i-1].at("kind")) == "issue");
@@ -182,6 +236,7 @@ void CodeGenTileLangTPU::EnableRVShadow(
       ++i;
     }
   }
+  RV_SHADOW_REQUIRE(!synthetic_tr || changed);
   RV_SHADOW_REQUIRE_EQ(issued.size(), source_calls.size());
   RV_SHADOW_REQUIRE_EQ(std::string(events.back().at("kind")), "wait");
   rv_shadow_ = true; rv_shadow_events_ = events; rv_shadow_calls_ = source_calls;
@@ -877,6 +932,9 @@ void CodeGenTileLangTPU::VisitExpr_(const CallNode *op, std::ostream &os) {
       size_t n = ShadowIndex(e.at("source_ordinal"), rv_shadow_calls_.size());
       RV_SHADOW_REQUIRE(rv_shadow_calls_[n].get() == op);
       RV_SHADOW_REQUIRE_EQ(ShadowIndex(e.at("node_index"), 32), static_cast<size_t>(rv_task_index_ - 1));
+      if (rv_shadow_synthetic_tr_) {
+        rv_shadow_load_tr_ = static_cast<int>(ShadowIndex(e.at("load_tr"), 32));
+      }
       rv_shadow_cursor_ += 2;
     }
     if (rv_draft_) {

@@ -52,7 +52,7 @@ public:
   // Non-executable, bounded event text. No SDK wait binding or runtime export.
   void EnableRVShadow(const Array<Map<String, String>>& events,
                       const Array<PrimExpr>& source_calls, bool model_wait = false,
-                      bool mixed = false);
+                      bool mixed = false, bool synthetic_tr = false);
   Array<Map<String, String>> RVEvents() const { return rv_events_; }
   void RecordRVEvent(Map<String, String> event);
 
@@ -246,6 +246,8 @@ private:
   bool rv_shadow_{false};
   bool rv_shadow_model_wait_{false};
   bool rv_shadow_mixed_{false};
+  bool rv_shadow_synthetic_tr_{false};
+  int rv_shadow_load_tr_{9};
   Array<Map<String, String>> rv_shadow_events_;
   Array<PrimExpr> rv_shadow_calls_;
   size_t rv_shadow_cursor_{0};

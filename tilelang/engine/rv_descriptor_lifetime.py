@@ -51,6 +51,7 @@ def lifetimes(source, plan, case, identity):
     if [n for k, n in issues] != [tasks[i]['name'] for i in sequence] or len(waits) != len(case['groups']):
         raise ValueError('descriptor order')
     generation, current, uses = Counter(), {}, {}
+    identity_key = digest([source, plan, case, identity])
     for i, op in enumerate(case['source']):
         for j, loc in enumerate(op['reads']):
             if loc in current:
@@ -83,7 +84,11 @@ def lifetimes(source, plan, case, identity):
                               physical=reg, generation=generation[reg], payload=payload,
                               descriptor=operand, binding=op['bindings'][idx] if operand else None,
                               configure=issue-1, issue=issue, returned_before=issue+1,
+                              version=(plan['allocations'][op['bindings'][idx]]['version']
+                                       if operand else None),
                               data_consumers=uses[i], wait=waits[g], next_write=None,
+                              identity=identity_key, hold=('until_group_wait' if case['profile']=='P0'
+                                  or op['kind']=='add' and case['profile']=='P1' else 'issue_return'),
                               real_last_read='UNKNOWN', real_release='UNKNOWN')
                 if reg in last:
                     prior = last[reg]
@@ -100,7 +105,13 @@ def lifetimes(source, plan, case, identity):
                                commands=dict(Counter(x[1] for x in producers)),
                                required=['complete', 'source_free', 'target_free', 'device_visibility',
                                          'configuration_free', 'return_credit'], SDK='UNBOUND'))
+    checks = []
+    for item in definitions:
+        if item['logical']=='TR9' and item['direction']=='load':
+            checks.append(dict(task=item['task'], generation=item['generation'],
+                               binding=digest(item), diagnostic=audit_load(item,item,{})))
     return deepcopy(dict(source=digest(source), plan=digest(plan), build=digest(identity),
+                         checks=checks, identity=identity_key,
                          observed=digest(case), definitions=definitions, waits=boundaries,
                          ownership='UNKNOWN', execution_allowed=False))
 

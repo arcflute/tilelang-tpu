@@ -31,6 +31,8 @@ def verify_bindings(p, q, c, ctx):
     configuration leases of these tasks; their logical memory edges stay intact.
     """
     projection = p.get('projection') or {}
+    if not isinstance(projection, dict):
+        raise ValueError('invalid projection')
     if 'descriptor_pool' not in projection:
         if 'load_tr' in q or 'descriptor_pool' in ctx:
             raise ValueError('unexpected descriptor mapping')
@@ -85,3 +87,33 @@ def verify_bindings(p, q, c, ctx):
     if not wire_equal(q.get('load_tr', {}), expected) or ('load_tr' in q and not expected):
         raise ValueError('descriptor allocation mismatch')
     return expected
+
+
+def check_native(p, q, c, ctx, events, stem):
+    """Check the emitted request against the registered source identities."""
+    import json
+    regs = verify_bindings(p, q, c, ctx)
+    tasks = {t['name']:(i,t) for i,t in enumerate(p['tasks'])}
+    order = []
+    if len(events) != len(q['events']):
+        raise ValueError('native descriptor count')
+    for index, event in enumerate(q['events']):
+        kind = event['kind']
+        if kind == 'wait':
+            expected = dict(kind=kind, coverage='all_prior_tasks', event_id=str(index),
+                            node_index=str(len(order)), covers=','.join(map(str, sorted(order))))
+        else:
+            name = event['task']
+            i,t = tasks[name]
+            dst = 9 if t['accesses'][0]['space']=='GMEM' else 0
+            expected = dict(kind=kind, task=name, origin=t['origin'], source_ordinal=str(i),
+                            node_index=str(len(order)),
+                            iteration=json.dumps(t['iteration'],separators=(',',':')),
+                            pool=VERSION+':'+str(spare(ctx['descriptor_pool'])),
+                            load_tr=str(regs.get(name, dst)))
+            expected['span'] = stem+str(i)+'|'+'|'.join(
+                expected[k] for k in ('task','origin','iteration','pool'))
+            if kind == 'issue':
+                order.append(i)
+        if not wire_equal(events[index],expected):
+            raise ValueError('native descriptor mismatch at '+str(index))

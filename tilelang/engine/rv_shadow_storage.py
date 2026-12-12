@@ -116,7 +116,8 @@ def reserve_separately(problem,limits):
     return addresses
 
 
-def preview_safely(analysis, original_source, before, after, original_module, target, spec, source_identity=None):
+def preview_safely(analysis, original_source, before, after, original_module, target, spec, source_identity=None,
+                   *, _unaddressed=None):
     """Default-off lower boundary. Return only detached observation artifacts."""
     out={'status':'SHADOW_REJECTED','production_applied':False,'async_schedule_applied':False,
          'H':0,'execution_allowed':False,'board_allowed':False,'automatic_application_allowed':False,
@@ -243,6 +244,10 @@ def preview_safely(analysis, original_source, before, after, original_module, ta
         out['real_semantic_admission']='UNKNOWN'
         out['storage_scope']='lexical and finite Copy/Add routing only; async releases unproved'
         out['shadow_allocation_use_index']=allocation_use_index(shadow,shadow,assigned,observed['lifecycle'])
+        # Preserve the checked live node for the internal Copy consumer. No
+        # compiler object is exposed in the serialized storage observation.
+        if _unaddressed is not None:
+            _unaddressed.append(shadow)
         return deepcopy(out)
     except Exception as exc:
         out['diagnostics'].append(type(exc).__name__+': '+str(exc))

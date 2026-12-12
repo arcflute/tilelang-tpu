@@ -248,7 +248,8 @@ void CodeGenTileLangTPU::EmitRVCopy(const std::string &src, bool src_is_global,
   const int src_register = src_is_global ? 32 : 8;
   // A single-global-operand transfer can reuse GR32.  GR33 is only needed
   // when both endpoints are global and GR32 is already occupied by src.
-  const int dst_register = dst_is_global ? (src_is_global ? 33 : 32) : 9;
+  const int dst_register = dst_is_global ? (src_is_global ? 33 : 32)
+                                         : (rv_shadow_synthetic_tr_ ? rv_shadow_load_tr_ : 9);
   EmitRVDescriptor(src, src_register, src_is_global, src_dtype, false);
   EmitRVDescriptor(dst, dst_register, dst_is_global, dst_dtype, false);
 
