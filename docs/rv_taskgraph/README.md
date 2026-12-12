@@ -259,3 +259,7 @@ M26 adds a [finite counter-period diagnostic](M26_COUNTER_PERIOD.md) for the
 fixed first-N2 question. Submission targets, completion bases, threshold
 sampling and reset control publication are checked separately. The entry
 relation remains UNKNOWN; synthetic traces grant no real permissions.
+
+[M27–M29 mixed Shadow preview](M27_M29_MIXED_SHADOW.md) covers explicit
+Copy/Add projections, bounded group selection and checked native placement
+feedback. Waits remain abstract and all mixed artifacts are non-executable.
