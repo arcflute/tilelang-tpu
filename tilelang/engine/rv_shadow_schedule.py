@@ -126,6 +126,9 @@ def preview_safely(analysis,original_source,before,after,original_module,target,
         addresses=storage._addresses(assigned,problem)
         initial_check=sv.check_addresses(problem,addresses,facts,owners,limits)
         out.update(native_problem=problem,default_addresses=addresses,default_address_check=initial_check)
+        if mixed:
+            out['placement_witness'] = dict(problem=tvm.ir.save_json(problem_ir),
+                                            greedy=tvm.ir.save_json(assigned))
         if initial_check['status']=='INVALID':
             addresses=storage.reserve_separately(problem,limits)
             out['reservation_check']=sv.check_addresses(problem,addresses,facts,owners,limits)

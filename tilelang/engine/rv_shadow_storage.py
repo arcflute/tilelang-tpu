@@ -176,6 +176,10 @@ def preview_safely(analysis, original_source, before, after, original_module, ta
         addresses=_addresses(greedy,problem)
         greedy_check=check_addresses(problem,addresses,new_facts,ir_check['slot_to_owner'],limits)
         out.update(native_problem=problem,greedy_addresses=addresses,greedy_check=greedy_check)
+        if any(t['operation']=='tl.tpu.add' for t in real['tasks']):
+            out['placement_witness'] = dict(problem=tvm.ir.save_json(problem_ir),
+                                            greedy=tvm.ir.save_json(greedy),
+                                            input=tvm.ir.save_json(before))
         assigned=greedy
         if greedy_check['status']=='INVALID':
             addresses=reserve_separately(problem,limits)

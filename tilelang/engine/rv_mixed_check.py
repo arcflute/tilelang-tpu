@@ -6,7 +6,8 @@ from copy import deepcopy
 
 from .rv_contracts import digest, known
 from .rv_mapping_types import wire_equal
-from .rv_resources import bounds
+from .rv_resources import bounds, original_capacity
+from .rv_native_facts import independent_reservation, read_assignment, need
 from .rv_shadow_check import check_addresses, check_facts, symbolic_flow
 from .rv_shadow_schedule_check import check_c, check_relation
 
@@ -64,6 +65,8 @@ def check_projection(source, p, c, ctx):
     resource, bad, gaps = bounds(p, ctx)
     if bad or gaps or resource['outstanding'] > 2:
         raise ValueError('unverified resources')
+    if original_capacity(source) != (262144, False):
+        raise ValueError('unmatched source capacity')
     return resource
 
 
@@ -108,12 +111,13 @@ def metrics(p, q, checked):
 
 def check_result(real, spec, result, ordinary, identity):
     """Cross-check actual observations by source, independently of the chooser."""
-    p,q,c,ctx,req = (spec[k] for k in ('program','plan','contract','context','requirements'))
     bad = []
     def require(condition, why):
         if not condition:
             bad.append(why)
     try:
+        p,q,c,ctx,req = (spec[k] for k in ('program','plan','contract','context','requirements'))
+        reject_permissions(result)
         source = real['lifecycle']
         resource = check_projection(source,p,c,ctx)
         from .rv_storage_requirements import check_storage_requirements
@@ -129,16 +133,33 @@ def check_result(real, spec, result, ordinary, identity):
                                                      'board_allowed','automatic_application_allowed')),
                 'permission or outlet mismatch')
         ref = result['storage_reference']
+        require(result['status']=='SHADOW_SCHEDULE_OBSERVED' and ref['status']=='SHADOW_STORAGE_OBSERVED'
+                and result['shadow_event_order_applied'] is True and result['shadow_schedule_text_generated'] is True
+                and ref['real_semantic_admission']=='UNKNOWN', 'status mismatch')
         from .rv_shadow_check import check_c as check_storage_c
         def code(text, analysis):
             return {'source':text,'events':analysis['emission_events'],'format':'rv-copy-add-C-v1'}
         require(wire_equal(ref['source_identity'],identity), 'stale storage compiler')
+        # Legacy snapshots omit both witnesses. A present pair must replay;
+        # a live preview separately requires the pair even on first-fit success.
+        require(('placement_witness' in ref)==('placement_witness' in result),
+                'incomplete native observations')
+        for key in ('storage_check','allocated_storage_check','C_relation_check'):
+            require(ref[key]['status']==VALID,'storage decision mismatch')
+        require(ref['candidate_rebinding']['validation']['status']==VALID,
+                'invalid storage plan validation')
         prior = check_storage_c(source,code(ordinary,real),ref['shadow_analysis']['lifecycle'],
                                 code(ref['shadow_source'],ref['shadow_analysis']))
         require(prior['status']==VALID, 'original or storage C changed')
         limits = result['allocation_limits']
         require(wire_equal(limits, {'budget':spec['placement']['budget'], 'reserved':resource['reserved']})
                 and limits['budget'] <= resource['budget'], 'placement changed')
+        require(wire_equal(ref['resource_conditions']['original'],ctx['resources'])
+                and wire_equal(ref['resource_conditions']['offline_limits'],limits)
+                and wire_equal(ref['request_check'],checked)
+                and ref['entry_check']['status']==VALID
+                and ref['entry_check']['input_IR']==index['stages']['input']['ir_digest'],
+                'unbound resource or entry observation')
         original = ref['original_facts']
         require(original['IR_digest']==index['stages']['before_address']['ir_digest'], 'stale original IR')
         owners = {}
@@ -158,7 +179,28 @@ def check_result(real, spec, result, ordinary, identity):
         for record,plan in ((ref,ref['candidate_rebinding']['plan']), (result,rebound)):
             addresses = record['actual_addresses']
             problem = record['native_problem']
-            geometry = check_addresses(problem,addresses,record['allocated_facts'],owners,limits)
+            materialized = record is ref
+            stage = 'shadow' if materialized else 'schedule'
+            tags = None
+            if not materialized:
+                from .rv_shadow_schedule_check import span_prefix
+                stem = span_prefix(loaded,p)
+                numbers = {t['name']:str(i) for i,t in enumerate(p['tasks'])}
+                tags = [stem+numbers[n] for n in record['allocated_facts']['source_tasks']]
+            af = record['allocated_facts']
+            actual, offsets = read_assignment(record[stage+'_after_address'],af,tags)
+            require(wire_equal([actual,offsets],[problem,addresses]), 'IR address or problem mismatch')
+            # check_native reads the IR before event provenance is attached.
+            native_facts = {k:v for k,v in af.items() if k!='source_tasks'}
+            geometry = check_addresses(actual,offsets,native_facts,owners,limits)
+            require(wire_equal(record['address_check'],dict(geometry,actual_problem=actual,
+                    actual_addresses=offsets,actual_IR=af['IR_digest'])), 'invalid native receipt')
+            if 'placement_witness' in record:
+                initial = record['shadow_facts' if materialized else 'scheduled_facts']
+                if materialized:
+                    _request_source(record,spec,index)
+                want, _ = _placements(record, initial, owners, limits, tags)
+                require(wire_equal(want,offsets), 'placement selection differs from actual IR')
             require(geometry['status']==VALID, 'native geometry or reservation')
             require(wire_equal(record['address_check']['actual_addresses'],addresses) and
                     wire_equal(record['address_check']['actual_problem'],problem), 'address receipt')
@@ -187,14 +229,19 @@ def check_result(real, spec, result, ordinary, identity):
             observed = result[facts]
             require(digest(result[ir])==observed['IR_digest'], 'stale scheduled facts')
             relation = check_relation(ref['shadow_facts'],observed,p,plan,c,ctx,result[binding])
-            require(relation['status']==VALID, 'event/plan/source relation')
+            key = 'allocated_IR_check' if facts=='allocated_facts' else 'IR_check'
+            ev = 'rebound_check' if facts=='allocated_facts' else 'event_check'
+            require(relation['status']==VALID and result[key]['status']==VALID
+                    and result[ev]['status']==VALID, 'event/plan/source relation')
         actual = result['allocated_facts']
         trace = symbolic_flow(original,[t['name'] for t in source['tasks']])
         require(trace==symbolic_flow(actual,actual['source_tasks']), 'ordered expressions or GMEM writes')
         analysis = result['schedule_analysis']
         actual_code = code(result['schedule_source'],analysis)
         observed = check_c(analysis['lifecycle'],actual_code,actual['source_tasks'],rebound,ref['shadow_source'])
-        require(observed['status']==VALID, 'final guarded C')
+        require(observed['status']==VALID and result['C_check']['status']==VALID
+                and wire_equal(observed['waits'],result['C_check']['waits'])
+                and wire_equal(result['wrapper_SDK_calls'],1), 'final guarded C')
         calls = analysis['lifecycle']['tasks']
         require(len(calls)==len(actual['operations']), 'operation count')
         for op,t in zip(actual['operations'], calls):
@@ -207,14 +254,16 @@ def check_result(real, spec, result, ordinary, identity):
                 else:
                     offset = (a['region'][0][0]*a['shape'][1]+a['region'][1][0])*2
                     require(b['base']==a['owner'] and b['byte_offset']==offset, 'external routing')
-    except (ValueError,KeyError,IndexError,TypeError,AttributeError) as exc:
+    except (ValueError,KeyError,IndexError,TypeError,AttributeError,RecursionError,OverflowError) as exc:
         bad.append(str(exc))
     return {'status':'INVALID' if bad else VALID, 'violations':bad, 'execution_allowed':False}
 
 
-def placement_conflict(real, spec, ref, identity):
+def _conflict(real, spec, ref, identity):
     """Retry only after reproducing both placement failures on the same input."""
-    if 'reservation_check' not in ref:
+    if (ref.get('status')!='SHADOW_REJECTED' or 'actual_addresses' in ref
+            or ref.get('diagnostics') != ['ValueError: insufficient or invalid conservative storage reservation']
+            or 'reservation_check' not in ref):
         return []
     from .rv_storage_requirements import check_storage_requirements
     p, q, c, ctx, req = (spec[k] for k in ('program', 'plan', 'contract', 'context', 'requirements'))
@@ -233,12 +282,74 @@ def placement_conflict(real, spec, ref, identity):
             or limits['budget'] > resource['budget']
             or not wire_equal(limits, ref['resource_conditions']['offline_limits'])):
         return []
-    hard = {'reservation_budget_exceeded', 'native_capacity'}
-    for step, allowed in [('greedy', hard | {'reserved_overlap', 'distinct_slots_overlap'}),
-                          ('reservation', hard)]:
-        actual = check_addresses(ref['native_problem'], ref[step+'_addresses'], facts,
-                                 storage['slot_to_owner'], limits)
-        if (not wire_equal(actual, ref[step+'_check']) or actual['status'] != 'INVALID'
-                or not set(actual['violations']) <= allowed):
-            return []
-    return actual['violations']
+    need(ref['entry_check']['status']==VALID
+         and ref['entry_check']['input_IR']==index['stages']['input']['ir_digest']
+         and wire_equal(ref['resource_conditions']['original'],ctx['resources']),
+         'stale rejected placement')
+    reject_permissions(ref)
+    _request_source(ref, spec, index)
+    _, errors = _placements(ref, facts, storage['slot_to_owner'], limits)
+    return errors
+
+
+def reject_permissions(tree):
+    """No attachment in this offline domain can grant execution."""
+    if isinstance(tree, dict):
+        for key,value in tree.items():
+            if key in ('execution_allowed','board_allowed','automatic_application_allowed',
+                       'execution_authorized','execution_authorization','production_schedule_applied',
+                       'production_applied','async_schedule_applied','applied','applied_to_IR',
+                       'compile_allowed','private_build_allowed','executable'):
+                need(value is False, 'permission conflict: '+key)
+            elif key in ('real_semantic_admission','real_backend_admission',
+                         'real_command_credits','real_reserved_regions'):
+                need(value=='UNKNOWN','admission conflict')
+            elif key=='SDK_wait_binding':
+                need(value=='UNBOUND','wait mapping conflict')
+            elif key == 'H':
+                need(wire_equal(value,0), 'unexpected configuration hoist')
+            reject_permissions(value)
+    elif isinstance(tree,(list,tuple)):
+        for value in tree:
+            reject_permissions(value)
+
+
+def _request_source(record, spec, index):
+    raw = record['placement_witness']['input']
+    p,q,c,x,request = (spec[k] for k in ('program','plan','contract','context','requirements'))
+    need(digest(raw)==index['stages']['before_address']['ir_digest'] and
+         record['source_inputs']==digest([raw,p,q,c,x,index,request]), 'placement input identity')
+
+
+def _placements(record, facts, owners, limits, tags=None):
+    witness = record['placement_witness']
+    problem,_ = read_assignment(witness['problem'],facts,tags,problem_only=True)
+    greedy,offsets = read_assignment(witness['greedy'],facts,tags)
+    stage = 'greedy' if tags is None else 'default'
+    need(wire_equal(greedy,problem) and wire_equal(problem,record['native_problem'])
+         and wire_equal(offsets,record[stage+'_addresses']), 'native placement inputs')
+    first = check_addresses(problem,offsets,facts,owners,limits)
+    check = record['greedy_check' if tags is None else 'default_address_check']
+    need(wire_equal(first,check), 'inconsistent greedy assessment')
+    if first['status']==VALID:
+        need('reservation_check' not in record and 'reservation_addresses' not in record,
+             'unexpected second placement')
+        return offsets,[]
+    need(set(first['violations']) <= {'distinct_slots_overlap','reserved_overlap',
+                                     'reservation_budget_exceeded'}, 'invalid greedy placement')
+    expected = independent_reservation(problem,limits)
+    if tags is None:
+        need(wire_equal(record['reservation_addresses'],expected),'forged separate reservation')
+    second = check_addresses(problem,expected,facts,owners,limits)
+    need(wire_equal(second,record['reservation_check']) and
+         set(second['violations']) <= {'native_capacity','reservation_budget_exceeded'},
+         'inconsistent reservation assessment')
+    return expected,second['violations']
+
+
+def placement_conflict(real, spec, ref, identity):
+    """Only independently reproducible placement failures allow reselection."""
+    try:
+        return _conflict(real,spec,ref,identity)
+    except (ValueError,TypeError,KeyError,IndexError,AttributeError,OverflowError,RecursionError):
+        return []
