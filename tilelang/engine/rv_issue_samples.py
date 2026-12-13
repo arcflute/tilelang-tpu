@@ -244,22 +244,33 @@ def propagate(before, after, threshold, effects):
         selector = None if mode is None else mode != 'history'
         active = mode == 'snapshot' if selector else None
         sample = before.get('sample')
+        refreshed = False
+        fresh_pair = None
         if mode is None:
             kill(['selector', 'active'], -1, 'missing_mode')
         for i, effect in enumerate(effects):
             if effect in WRITES:
                 kill(WRITES[effect], i, effect)
+                if 'snapshot' in WRITES[effect]:
+                    refreshed = False
             elif effect == 'enable_history':
                 selector = False
                 lost.discard('selector')
             elif effect == 'incomplete_refresh':
+                refreshed = False
                 kill(['snapshot', 'active'], i, effect)
             elif 'selector' in lost:
+                if effect == 'refresh':
+                    refreshed = False
                 kill(['active'] if effect == 'disable' else ['active', 'snapshot'], i, effect)
             elif selector:
                 active = effect == 'refresh'
                 lost.discard('active')
                 if active:
+                    # Even an unknown prior generation cannot put stale
+                    # counter values into a known successful refresh.
+                    refreshed = True
+                    fresh_pair = None if 'current' in lost else pair
                     if ('snapshot' in lost or 'current' in lost or sample is None
                             or sample['generation'] == 2**32-1):
                         kill(['snapshot'], i, 'unknown_origin')
@@ -286,7 +297,12 @@ def propagate(before, after, threshold, effects):
                 return result('INVALID', 'activity_without_writer')
             if mode == 'snapshot':
                 required.add('snapshot')
-                if sample is None or after.get('sample') is None:
+                observed = after.get('sample')
+                if refreshed and observed is not None and (
+                        observed['origin']!='after_issue' or
+                        (fresh_pair is not None and not wire_equal(observed['pair'],fresh_pair))):
+                    return result('INVALID', 'inconsistent_refresh')
+                if sample is None or observed is None:
                     kill(['snapshot'], len(effects), 'missing_sample')
                 elif 'snapshot' not in lost and not wire_equal(sample, after['sample']):
                     return result('INVALID', 'snapshot_without_writer')

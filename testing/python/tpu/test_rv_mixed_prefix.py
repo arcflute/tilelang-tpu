@@ -70,3 +70,13 @@ class WriterEffects(unittest.TestCase):
         self.assertEqual(out['first_loss']['epoch'],[-1,'wrap'])
         self.assertEqual(S.propagate(dict(self.a,pair=[41,91]),
                                      dict(self.b,pair=[41,92]),100,[])['status'],'CONDITIONAL')
+
+    def test_refresh_has_partial_information(self):
+        def observed(pair,origin='after_issue',effects=('refresh',)):
+            end = dict(self.b,mode='snapshot',sample=dict(pair=pair,origin=origin,generation=4))
+            return S.propagate(self.a,end,100,list(effects))['status']
+        self.assertEqual(observed([12,39]),'INVALID')
+        self.assertEqual(observed([12,40],'unrelated'),'INVALID')
+        self.assertEqual(observed([12,40]),'UNKNOWN')
+        self.assertEqual(observed([12,39],effects=['refresh','foreign_issue']),'INVALID')
+        self.assertEqual(observed([12,39],effects=['refresh','command_reset']),'UNKNOWN')
