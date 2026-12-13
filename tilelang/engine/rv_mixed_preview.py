@@ -25,6 +25,12 @@ def _options(options):
             from .rv_address_feedback import validate
             validate(options['address_study'])
             defaults['address_study'] = None
+            if 'execution_study' in options:
+                from . import rv_issue_samples as samples
+                samples.validate(options['execution_study'])
+                if options['address_study']['mode'] != 'unknown':
+                    raise ValueError('keep the reference placement neutral')
+                defaults['execution_study'] = None
     if (not isinstance(options, dict) or set(options) - set(defaults) !=
             {'scenario', 'budget', 'credits', 'reserved'}):
         raise ValueError('explicit synthetic scenario and resource bounds required')
@@ -490,6 +496,13 @@ def preview_safely(analysis, source, before, after, original, target, options, i
                         from .rv_address_feedback_check import verify_mapping
                         receipt['actual_mapping'] = mapping(spec,shadow)
                         verify_mapping(spec,shadow,receipt['actual_mapping'])
+                        if 'execution_study' in cfg and receipt['status'] == 'OBSERVED':
+                            from . import rv_issue_samples as samples
+                            if receipt['dependency_check'] == 'MATCHED':
+                                points = samples.collect(analysis, spec, receipt, cfg)
+                                if samples.check(analysis, spec, receipt, cfg, points) != 'MATCHED':
+                                    raise ValueError('invalid V2 issue samples')
+                                receipt['sampling'] = points
                     if actual['status'] == 'INVALID':
                         receipt['status'] = 'CHECK_FAILED'
             else:

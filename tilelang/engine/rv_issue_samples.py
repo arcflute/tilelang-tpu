@@ -1,0 +1,182 @@
+# Copyright (c) Tile-AI Corporation.
+# Licensed under the MIT License.
+"""Read-only mixed issue points. Synthetic samples never identify a live worker."""
+from copy import deepcopy
+
+from .rv_contracts import digest
+from .rv_mapping_types import wire_equal
+
+VERSION = 'synthetic-execution-study-v1'
+MODES = ('current', 'history', 'fixed', 'group_entry', 'resample', 'unknown')
+SUBJECT = ('module', 'worker', 'core', 'tls', 'object', 'lifetime', 'epoch')
+WRITERS = ('initialization_or_poll', 'control_update', 'snapshot_refresh',
+           'prior_wait_effect', 'callback_or_reentry', 'counter_reset')
+GAPS = dict(current=['same_epoch', 'accepted_prefix', 'stable_selector'],
+            snapshot=['same_epoch', 'committed_sample', 'generation', 'stable_selector'],
+            history=['same_epoch', 'initial_tables', 'layout_and_access_history'])
+
+
+def validate(options):
+    if (type(options) is not dict or set(options) != {'version', 'mode', 'policy', 'max_end'}
+            or options['version'] != VERSION or options['mode'] not in MODES
+            or options['policy'] not in ('dependency', 'geometry')
+            or (options['max_end'] is not None and
+                (type(options['max_end']) is not int or not 0 < options['max_end'] < 2**32))):
+        raise ValueError('explicit bounded synthetic execution study required')
+
+
+def transition(before, after, threshold, changes):
+    """Check a claimed local DMA step in a synthetic writer test, not a real trace.
+
+    A completed refresh samples both counters after the step. A changed
+    selector alone cannot justify a new generation. Unknown writes stop flow.
+    """
+    from .rv_counter_period import u32, threshold_branch
+    try:
+        missing = False
+        allowed = set(SUBJECT) | {'pair', 'accepted', 'mode', 'sample'}
+        for x in (before, after):
+            if type(x) is not dict or set(x)-allowed:
+                return 'INVALID'
+            for k in SUBJECT:
+                if x.get(k) is None:
+                    missing = True
+                elif k in ('core', 'worker', 'lifetime', 'epoch'):
+                    u32(x[k])
+                elif type(x[k]) is not str or not x[k]:
+                    return 'INVALID'
+            if x.get('mode') is None:
+                missing = True
+            elif x['mode'] not in GAPS:
+                return 'INVALID'
+            if x.get('pair') is None:
+                missing = True
+            elif type(x['pair']) is not list or len(x['pair']) != 2:
+                return 'INVALID'
+            else:
+                for value in x['pair']:
+                    u32(value)
+            if 'accepted' in x and type(x['accepted']) is not bool:
+                return 'INVALID'
+            if x.get('mode') == 'snapshot':
+                s = x.get('sample')
+                if s is None:
+                    missing = True
+                elif (type(s) is not dict or set(s) != {'generation', 'pair', 'origin'}
+                      or type(s['pair']) is not list or len(s['pair']) != 2
+                      or type(s['origin']) is not str or not s['origin']):
+                    return 'INVALID'
+                else:
+                    u32(s['generation'])
+                    for v in s['pair']:
+                        u32(v)
+        if any(before.get(k) is not None and after.get(k) is not None
+               and not wire_equal(before[k], after[k]) for k in SUBJECT):
+            return 'INVALID'
+        if (type(changes) is not list or any(w not in
+                ('refresh', 'disable', 'enable_history', 'incomplete_refresh', 'unknown_writer',
+                 'marker', 'reset', 'wide_store', 'tls_rebind') for w in changes)):
+            return 'INVALID'
+        if threshold is not None:
+            u32(threshold)
+        if (missing or not before.get('accepted') or threshold is None or
+                set(changes)-{'refresh', 'disable', 'enable_history'}):
+            return 'UNKNOWN'
+        bd, dma = before['pair']
+        if dma == 2**32-1 or threshold_branch(bd, dma+1, threshold):
+            return 'UNKNOWN'
+        if after['pair'] != [bd, dma+1]:
+            return 'INVALID'
+        mode, sample = before['mode'], before.get('sample')
+        for event in changes:
+            if event == 'enable_history':
+                mode = 'history'
+            elif mode != 'history':
+                if event == 'disable':
+                    mode = 'current'
+                else:
+                    if sample is None:
+                        return 'UNKNOWN'
+                    sample = dict(generation=sample['generation']+1, pair=after['pair'],
+                                  origin='after_issue')
+                    mode = 'snapshot'
+        if mode != after['mode'] or (mode == 'snapshot' and not wire_equal(sample,after['sample'])):
+            return 'INVALID'
+        return 'CONDITIONAL'
+    except (KeyError, TypeError, ValueError, IndexError, AttributeError, RecursionError):
+        return 'INVALID'
+
+
+def _scope(real, spec, s, cfg, ledger):
+    return dict(version=VERSION, domain='synthetic_test', real_mode='UNKNOWN',
+                real_subject=dict.fromkeys(SUBJECT), required=deepcopy(GAPS),
+                target=deepcopy(real['lifecycle']['scope']), cpu=deepcopy(s['source_identity']),
+                layout=digest(s['schedule_after_address']), text=digest(s['schedule_source']),
+                plan=digest(spec['plan']), rebound=digest(s['rebound_plan']),
+                subject=digest([ledger, cfg, real['allocation_use_index']]),
+                execution_allowed=False, SDK_wait_binding='UNBOUND')
+
+
+def collect(real, spec, receipt, cfg):
+    """Retain actual events separately from counterfactual sampling instants."""
+    s, ledger = receipt['shadow'], receipt['physical']
+    head = _scope(real, spec, s, cfg, ledger)
+    rows = []
+    for rank, field in enumerate(receipt['dependency']['issues']):
+        g = field['group']
+        defs = [d for d in ledger['generations'] if d['task'] == field['task']]
+        first = not rank or rows[-1]['group'] != g
+        row = dict(rank=rank, source=field['source'], task=field['task'], group=g,
+                   registers=[d['key'] for d in defs], configure=defs[0]['config'],
+                   issue=defs[0]['reader'], marker=defs[0]['marker'],
+                   local_writers=list(WRITERS), possible=list(GAPS),
+                   before=field['before'], after=field['after'], side=field['engine'],
+                   fixed=dict(pair=[10,34], generation=0, origin='prior'),
+                   group_entry=dict(pair=field['before'] if first else rows[-1]['before'],
+                                    generation=g+1, origin='group_entry'),
+                   resample=dict(pair=field['before'], generation=rank+1,
+                                 origin='group_entry' if first else 'after_issue'))
+        rows.append(row)
+    return deepcopy(dict(head, samples=rows))
+
+
+def check(real, spec, receipt, cfg, observed):
+    """Reconstruct issue order from allocated IR, marker positions and verified C."""
+    from .rv_dependency_trace import check as check_fields
+    try:
+        s, ledger = receipt['shadow'], receipt['physical']
+        if check_fields(real,spec,s,cfg,ledger,receipt['dependency']) != 'MATCHED':
+            return 'INVALID'
+        head = _scope(real, spec, s, cfg, ledger)
+        if not wire_equal(head, {k:v for k,v in observed.items() if k != 'samples'}):
+            return 'INVALID'
+        facts = s['allocated_facts']
+        order = facts['source_tasks']
+        orig = [t['name'] for t in real['lifecycle']['tasks']]
+        counters = [12,37]
+        seen = 0
+        if not isinstance(observed['samples'],list) or len(order) != len(observed['samples']):
+            return 'INVALID'
+        for g,wait in enumerate(s['C_check']['waits']):
+            initial = counters[:]
+            for j in range(seen,wait['after_nodes']):
+                task = order[j]
+                side = int(facts['operations'][j]['operation'] != 'tl.tpu.add')
+                event = 2*j+g
+                before = counters[:]
+                counters[side] += 1
+                expected = dict(rank=j, source=orig.index(task), task=task, group=g,
+                    registers=[d['key'] for d in ledger['generations'] if d['config']==event],
+                    configure=event, issue=event+1, marker=wait['event_id'],
+                    local_writers=list(WRITERS), possible=list(GAPS),
+                    before=before, after=counters, side=side,
+                    fixed={'generation':0,'origin':'prior','pair':[10,34]},
+                    group_entry={'generation':g+1,'origin':'group_entry','pair':initial},
+                    resample={'generation':j+1,'origin':'group_entry' if j==seen else 'after_issue',
+                              'pair':before})
+                if not wire_equal(observed['samples'][j],expected):
+                    return 'INVALID'
+            seen = wait['after_nodes']
+        return 'MATCHED' if seen == len(order) else 'INVALID'
+    except (ValueError, KeyError, AttributeError, TypeError, IndexError, RecursionError):
+        return 'INVALID'
