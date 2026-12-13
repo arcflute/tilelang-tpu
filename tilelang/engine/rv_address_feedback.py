@@ -11,18 +11,19 @@ VERSION = 'synthetic-v2-address-study-v1'
 
 
 TAIL_VERSION = 'synthetic-v2-address-study-v2'
+PRUNED_VERSION = 'synthetic-v2-address-study-v3'
 
 
 def validate(options):
     keys = {'version','mode','attempts','replays'}
-    if type(options) is dict and options.get('version') == TAIL_VERSION:
+    if type(options) is dict and options.get('version') in (TAIL_VERSION, PRUNED_VERSION):
         keys.add('max_end')
         limit = options.get('max_end')
         if (options.get('mode') != 'unknown' or (limit is not None and
                 (type(limit) is not int or not 0 < limit < 2**32))):
             raise ValueError('invalid synthetic shortlist limit')
     if (type(options) is not dict or set(options)!=keys or
-            options['version'] not in (VERSION,TAIL_VERSION) or options['mode'] not in ('history','current','snapshot','unknown')
+            options['version'] not in (VERSION,TAIL_VERSION,PRUNED_VERSION) or options['mode'] not in ('history','current','snapshot','unknown')
             or any(type(options[k]) is not int or not 1 <= options[k] <= cap
                    for k,cap in [('attempts',4096),('replays',4)])):
         raise ValueError('bounded synthetic V2 address study required')
@@ -88,10 +89,20 @@ def propose(s, plan, options):
     limit = options.get('max_end')
     if limit is not None and original[4] > limit:
         raise ValueError('reference outside synthetic end limit')
+
+    bounded = options['version'] == PRUNED_VERSION
+    if bounded and (alignment != 64 or sizes != [64]*len(base)):
+        raise ValueError('bounded domain requires aligned 64-byte slots')
+    end = min(p['capacity'],limit) if limit is not None else p['capacity']
+    # A colliding partial edit can participate in a valid exchange. Only
+    # remove points that cannot be valid even in isolation.
+    domains = {i:[a for a in domain if a != base[i] and
+                  (not bounded or a+sizes[i] <= end)] for i in sorted(involved)}
+
     def choices():
         for count in (1,2):
             for owners in combinations(sorted(involved),count):
-                sets = [[a for a in domain if a!=base[i]] for i in owners]
+                sets = [domains[i] for i in owners]
                 for values in product(*sets):
                     x = base[:]
                     for i,value in zip(owners,values):
@@ -132,7 +143,15 @@ def propose(s, plan, options):
     result = dict(request=dict(options),plan=digest(plan),baseline=base[:],original=original,
                 attempts=len(costs),rejected=dict(rejected),limited=limited,records=costs,
                 finalists=finalists)
-    if options['version'] == TAIL_VERSION:
+    if bounded:
+        def cardinality(widths):
+            return sum(widths) + sum(a*b for a,b in combinations(widths,2))
+        original_count = cardinality([len(domain)-1]*len(domains))
+        total = cardinality([len(v) for v in domains.values()])
+        result['domain'] = dict(bound=end, owner_points=[[i,v] for i,v in domains.items()],
+            original=original_count, removed=original_count-total, retained=total,
+            unvisited=total-len(costs), submitted=[costs.index([x,score(x)]) for x in finalists])
+    if options['version'] in (TAIL_VERSION, PRUNED_VERSION):
         # Holes use addressable space, not the independent reservation budget.
         def hole(x):
             end = min(p['capacity'],limit) if limit is not None else p['capacity']

@@ -39,7 +39,8 @@ def verify(study,options,problem,base,limits,facts,plan):
     Only replay slots from this exact experiment may differ from the default.
     The ordinary placement checker remains mandatory for the reference.
     """
-    v2 = options.get('version') == 'synthetic-v2-address-study-v2'
+    bounded = options.get('version') == 'synthetic-v2-address-study-v3'
+    v2 = bounded or options.get('version') == 'synthetic-v2-address-study-v2'
     keys = {'version','mode','attempts','replays'}
     end = None
     if v2:
@@ -69,21 +70,24 @@ def verify(study,options,problem,base,limits,facts,plan):
         points.add(hi+(-hi%64))
     points = sorted(points)
 
+    maximum = cap if end is None else min(end,cap)
+    # Derive independent per-owner domains from the verified problem.
+    kept = {}
+    for i in sorted(active):
+        last = maximum - problem['buffers'][i]['size']
+        kept[i] = [v for v in points if v != base[i] and (not bounded or v <= last)]
+
     def trials():
         for i in sorted(active):
-            for v in points:
-                if v!=base[i]:
-                    yield base[:i]+[v]+base[i+1:]
+            for v in kept[i]:
+                yield base[:i]+[v]+base[i+1:]
         for i in sorted(active):
             for j in sorted(active):
                 if j<=i:
                     continue
-                for v in points:
-                    if v==base[i]:
-                        continue
-                    for u in points:
-                        if u!=base[j]:
-                            yield base[:i]+[v]+base[i+1:j]+[u]+base[j+1:]
+                for v in kept[i]:
+                    for u in kept[j]:
+                        yield base[:i]+[v]+base[i+1:j]+[u]+base[j+1:]
 
     def cost(x):
         masks = [v>>13 for v in x]
@@ -137,6 +141,21 @@ def verify(study,options,problem,base,limits,facts,plan):
             finalists.append(short[-1])
     expected = dict(request=options,plan=digest(plan),baseline=base,original=initial,
                     attempts=examined,rejected=dict(counts),limited=limited,finalists=finalists)
+    if bounded:
+        need(all(type(b['size']) is int for b in problem['buffers']) and
+             type(problem['alignment']) is int, 'slot representation')
+        def count(widths):
+            total = previous = 0
+            for width in widths:
+                total += width*(1+previous)
+                previous += width
+            return total
+        full = count(sum(p!=base[i] for p in points) for i in sorted(active))
+        left = count(map(len,kept.values()))
+        expected['domain'] = dict(bound=maximum,owner_points=[[i,kept[i]] for i in sorted(active)],
+            original=full, removed=full-left, retained=left, unvisited=left-examined,
+            submitted=[competitive[tuple(x)] for x in finalists])
+        need(examined==min(left,options['attempts']) and limited==(left>examined), 'charge')
     if v2:
         def gap(x):
             boundary = cap if end is None else min(cap,end)
@@ -173,7 +192,7 @@ def verify_choice(comparison, baseline, plan, options):
     from .rv_dependency_trace import supported
     reject_permissions(comparison)
     s = baseline['shadow']
-    if options.get('version') == 'synthetic-v2-address-study-v2':
+    if options.get('version') in ('synthetic-v2-address-study-v2','synthetic-v2-address-study-v3'):
         end = options['max_end']
         sizes = [b['size'] for b in s['native_problem']['buffers']]
         addresses = s['actual_addresses']
