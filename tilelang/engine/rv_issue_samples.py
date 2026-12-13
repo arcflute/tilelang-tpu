@@ -198,51 +198,103 @@ WRITES = {
 
 
 def propagate(before, after, threshold, effects):
-    """Synthetic preservation test. Return the smallest affected field set.
+    """Check one conditional DMA increment, then ordered possible writes.
 
-    Effects are listed in order, after the issue point and before the next
-    sample. Absence of an effect here is a hypothesis, never a runtime fact.
+    A known subject mismatch contradicts this same-subject claim. A possible
+    write kills only the fields it reaches. In particular an unknown selector
+    does not license a different counter or a replacement command.
     """
     from .rv_counter_period import threshold_branch
+    lost, first = set(), {}
     changes = ('disable', 'refresh', 'enable_history')
-    bad = dict(status='INVALID', affected=[], real='UNKNOWN')
+
+    def result(status, reason):
+        return dict(status=status, reason=reason, affected=sorted(lost),
+                    first_loss=first, real='UNKNOWN')
+
+    def kill(fields, index, writer):
+        for field in fields:
+            first.setdefault(field, [index, writer])
+            lost.add(field)
+
     try:
-        if type(effects) is not list:
-            return bad
-        lost = set()
-        actions = []
-        for effect in effects:
-            if effect in changes:
-                actions.append(effect)
-            elif effect == 'incomplete_refresh':
-                lost.update(('snapshot', 'active'))
-            elif effect in WRITES:
-                lost.update(WRITES[effect])
-            else:
-                return bad
-        state = transition(before, after, threshold, actions)
-        # Identity and structural contradictions are not made benign by a gap.
-        if state == 'INVALID':
-            return bad
-        if not before.get('accepted'):
-            lost.update(('accepted', 'command', 'published'))
-        if before.get('pair') is None or threshold is None:
-            lost.update(WRITES['command_reset'])
+        if type(effects) is not list or len(effects) > 128 or any(
+                type(x) is not str or x not in (*changes, 'incomplete_refresh', *WRITES)
+                for x in effects):
+            return result('INVALID', 'effect')
+        # Request structural/identity validation only. Do not check equations
+        # for the deterministic subsequence with unknown effects removed.
+        if transition(before, after, threshold, ['unknown_writer'] +
+                      [x for x in effects if x in changes]) == 'INVALID':
+            return result('INVALID', 'shape_or_subject')
+        if any(x.get(k) is None for k in SUBJECT for x in (before, after)):
+            kill(['subject'], -1, 'missing_identity')
+        if not before.get('accepted') or after.get('accepted') is False:
+            kill(['accepted', 'command', 'published'], -1, 'unconfirmed_accept')
+        pair = before.get('pair')
+        if pair is None or threshold is None:
+            kill(WRITES['command_reset'], -1, 'unknown_reset')
         else:
-            tiu, dma = before['pair']
+            tiu, dma = pair
             if dma == 2**32-1 or threshold_branch(tiu, dma+1, threshold):
-                lost.update(WRITES['command_reset'])
+                kill(WRITES['command_reset'], -1, 'wrap' if dma == 2**32-1 else 'threshold')
+            pair = [tiu, dma+1]
+
+        mode = before.get('mode')
+        selector = None if mode is None else mode != 'history'
+        active = mode == 'snapshot' if selector else None
+        sample = before.get('sample')
+        if mode is None:
+            kill(['selector', 'active'], -1, 'missing_mode')
+        for i, effect in enumerate(effects):
+            if effect in WRITES:
+                kill(WRITES[effect], i, effect)
+            elif effect == 'enable_history':
+                selector = False
+                lost.discard('selector')
+            elif effect == 'incomplete_refresh':
+                kill(['snapshot', 'active'], i, effect)
+            elif 'selector' in lost:
+                kill(['active'] if effect == 'disable' else ['active', 'snapshot'], i, effect)
+            elif selector:
+                active = effect == 'refresh'
+                lost.discard('active')
+                if active:
+                    if ('snapshot' in lost or 'current' in lost or sample is None
+                            or sample['generation'] == 2**32-1):
+                        kill(['snapshot'], i, 'unknown_origin')
+                    else:
+                        sample = dict(pair=pair, generation=sample['generation']+1, origin='after_issue')
+
+        if after.get('pair') is None:
+            kill(['current'], len(effects), 'missing_pair')
+        elif 'current' not in lost and not wire_equal(after['pair'], pair):
+            return result('INVALID', 'counter_without_writer')
+        mode = after.get('mode')
         required = {'subject', 'epoch', 'selector', 'current', 'command', 'accepted'}
-        if after.get('mode') == 'history':
+        if mode is None:
+            kill(['selector'], len(effects), 'missing_mode')
+        elif 'selector' not in lost and selector != (mode != 'history'):
+            return result('INVALID', 'selector_without_writer')
+        elif mode == 'history':
             required.add('history')
         else:
             required.add('active')
-            if after.get('mode') == 'snapshot':
+            if active is None:
+                kill(['active'], len(effects), 'unknown_activity')
+            if 'active' not in lost and active != (mode == 'snapshot'):
+                return result('INVALID', 'activity_without_writer')
+            if mode == 'snapshot':
                 required.add('snapshot')
-        return dict(status='UNKNOWN' if required & lost else state,
-                    affected=sorted(lost), real='UNKNOWN')
+                if sample is None or after.get('sample') is None:
+                    kill(['snapshot'], len(effects), 'missing_sample')
+                elif 'snapshot' not in lost and not wire_equal(sample, after['sample']):
+                    return result('INVALID', 'snapshot_without_writer')
+        if required & lost:
+            return result('UNKNOWN', 'missing_or_clobbered')
+        return result('CONDITIONAL', 'preserved_under_hypotheses')
     except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
-        return bad
+        return result('INVALID', 'malformed')
 
 
 def interval_report(receipt):

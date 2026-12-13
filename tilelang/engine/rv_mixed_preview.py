@@ -35,6 +35,11 @@ def _options(options):
                 if options['address_study']['mode'] != 'unknown':
                     raise ValueError('keep the reference placement neutral')
                 defaults['execution_study'] = None
+                if 'prefix_study' in options:
+                    from .rv_mixed_prefix_check import VERSION
+                    if options['prefix_study'] != VERSION:
+                        raise ValueError('unknown mixed prefix request')
+                    defaults['prefix_study'] = None
                 if 'snapshot_study' in options:
                     from .rv_snapshot_check import validate
                     validate(options['snapshot_study'])
@@ -618,6 +623,18 @@ def preview_safely(analysis, source, before, after, original, target, options, i
                                   allocated_ir=artifact['schedule_after_address'],
                                   protected_text=artifact['schedule_source'], execution_allowed=False)
                     extra = {}
+                    if 'prefix_study' in cfg:
+                        from . import rv_mixed_prefix, rv_mixed_prefix_check
+                        if 'sampling' not in entity:
+                            raise ValueError('mixed prefix requires checked V2')
+                        spec = dict(program=p, plan=row['plan'], contract=c, context=ctx,
+                                    requirements=entity['requirements'],
+                                    placement={'budget':cfg['placement_budget']})
+                        prefix = rv_mixed_prefix.describe(deepcopy(entity), deepcopy(export))
+                        if rv_mixed_prefix_check.check(
+                                analysis,spec,entity,cfg,export,prefix) != 'MATCHED':
+                            raise ValueError('mixed prefix verification failed')
+                        extra.update(wait_prefix=prefix)
                     if 'snapshot_study' in cfg:
                         from . import rv_snapshot_scope, rv_snapshot_check
                         model = cfg['snapshot_study']
@@ -626,7 +643,7 @@ def preview_safely(analysis, source, before, after, original, target, options, i
                         verdict = rv_snapshot_check.check(entity, choice, model, control_ir)
                         if verdict != 'MATCHED':
                             raise ValueError('snapshot control verification: '+verdict)
-                        extra = dict(snapshot=deepcopy(control_ir), snapshot_check=verdict)
+                        extra.update(snapshot=deepcopy(control_ir), snapshot_check=verdict)
                     if roots() != root or not seal.matches(receipt, comparison, requested):
                         raise ValueError('stale execution study at export')
                     out.update(execution_choice=choice, execution_export=deepcopy(export), **extra)
