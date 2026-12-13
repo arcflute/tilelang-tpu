@@ -49,8 +49,10 @@ def envelope(entity, export):
 def check(real,spec,entity,cfg,export,observed):
     """Called at the sealed export boundary and after full root replay."""
     from .rv_mixed_completion import decode
+    from .rv_mixed_check import reject_permissions
     from .rv_physical_leases import check as leases
     try:
+        reject_permissions([entity,export,observed])
         s = entity['shadow']
         need(entity['status']=='OBSERVED' and s['kind']=='RV_MIXED_SHADOW_TEXT_UNBOUND_V2'
              and export['execution_allowed'] is False and export['entity']==digest(entity)
@@ -62,7 +64,9 @@ def check(real,spec,entity,cfg,export,observed):
         stage = entity['staged']
         need(wire_equal(case,stage['case']) and case['profile']=='P0'
              and stage['status']=='VALID_UNDER_CONTRACT' and stage['weak'] is None
-             and stage['terminals']==1 and wire_equal(stage['cut_sizes'],[1]*len(case['groups']))
+             and stage['domain']=='synthetic_test' and stage['real']=='UNKNOWN'
+             and stage['execution_allowed'] is False and stage['credit_at_publish'] is False
+             and wire_equal(stage['terminals'],1) and wire_equal(stage['cut_sizes'],[1]*len(case['groups']))
              and leases(real,spec,s,cfg,s['source_identity'],entity['physical'])['status']=='MATCHED',
              'strong V2 source required')
         need(wire_equal(envelope(entity,export),

@@ -80,3 +80,13 @@ class WriterEffects(unittest.TestCase):
         self.assertEqual(observed([12,40]),'UNKNOWN')
         self.assertEqual(observed([12,39],effects=['refresh','foreign_issue']),'INVALID')
         self.assertEqual(observed([12,39],effects=['refresh','command_reset']),'UNKNOWN')
+
+    def test_no_commit_is_not_an_arbitrary_store(self):
+        s = dict(pair=[12,39], generation=1, origin='prior')
+        old = dict(self.a,mode='snapshot',sample=s)
+        new = dict(self.b,mode='snapshot',sample=dict(pair=[12,40],generation=2,origin='after_issue'))
+        for events,status in ((['incomplete_refresh'],'INVALID'),
+                              (['incomplete_refresh','callback'],'UNKNOWN'),
+                              (['callback','incomplete_refresh'],'UNKNOWN'),
+                              (['refresh','incomplete_refresh'],'UNKNOWN')):
+            self.assertEqual(S.propagate(old,new,100,events)['status'],status)

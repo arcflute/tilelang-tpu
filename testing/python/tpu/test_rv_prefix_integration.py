@@ -54,3 +54,18 @@ if __name__=='__main__':
     m,_ = verified('pair',f,cfg,c)
     assert [x['total'] for x in m['wait_prefix']['cuts']]==[
         [0,1],[0,2],[1,3],[1,4],[1,5],[2,5],[2,6]]
+    # Also challenge the standalone reader with fresh hashes. The caller
+    # cannot authorize a stage or substitute a Boolean for a terminal count.
+    from tilelang.engine.rv_contracts import digest
+    import json
+    graph = json.loads((WORK/'pair'/'analysis.json').read_text())
+    receipt = m['address_comparison']['trials'][m['execution_choice']['selected']]
+    root = next(v['plan'] for v in m['candidates'] if v['plan_digest']==m['selected'])
+    spec = dict(program=m['program'], plan=root, context=m['context'], contract=m['contract'],
+                requirements=receipt['requirements'], placement={'budget':m['options']['placement_budget']})
+    for change in (dict(terminals=True),dict(terminals=1.0),dict(execution_allowed=True)):
+        altered = dict(receipt,staged={**receipt['staged'],**change})
+        exported = dict(m['execution_export'],entity=digest(altered))
+        report = dict(m['wait_prefix'],binding=digest([rv_mixed_prefix_check.VERSION,altered,exported]))
+        assert rv_mixed_prefix_check.check(
+            graph,spec,altered,m['options'],exported,report)=='INVALID'

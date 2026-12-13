@@ -246,6 +246,7 @@ def propagate(before, after, threshold, effects):
         sample = before.get('sample')
         refreshed = False
         fresh_pair = None
+        uncommitted = None
         if mode is None:
             kill(['selector', 'active'], -1, 'missing_mode')
         for i, effect in enumerate(effects):
@@ -253,14 +254,20 @@ def propagate(before, after, threshold, effects):
                 kill(WRITES[effect], i, effect)
                 if 'snapshot' in WRITES[effect]:
                     refreshed = False
+                    uncommitted = None
             elif effect == 'enable_history':
                 selector = False
                 lost.discard('selector')
             elif effect == 'incomplete_refresh':
+                # This event explicitly stops before the store. The previous
+                # generation can still be present, but no new one is committed.
+                if 'snapshot' not in lost:
+                    uncommitted = sample
                 refreshed = False
                 kill(['snapshot', 'active'], i, effect)
             elif 'selector' in lost:
                 if effect == 'refresh':
+                    uncommitted = None
                     refreshed = False
                 kill(['active'] if effect == 'disable' else ['active', 'snapshot'], i, effect)
             elif selector:
@@ -269,6 +276,7 @@ def propagate(before, after, threshold, effects):
                 if active:
                     # Even an unknown prior generation cannot put stale
                     # counter values into a known successful refresh.
+                    uncommitted = None
                     refreshed = True
                     fresh_pair = None if 'current' in lost else pair
                     if ('snapshot' in lost or 'current' in lost or sample is None
@@ -298,6 +306,9 @@ def propagate(before, after, threshold, effects):
             if mode == 'snapshot':
                 required.add('snapshot')
                 observed = after.get('sample')
+                if uncommitted is not None and observed is not None and not wire_equal(
+                        uncommitted, observed):
+                    return result('INVALID', 'generation_without_commit')
                 if refreshed and observed is not None and (
                         observed['origin']!='after_issue' or
                         (fresh_pair is not None and not wire_equal(observed['pair'],fresh_pair))):
