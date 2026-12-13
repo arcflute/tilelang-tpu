@@ -274,3 +274,6 @@ guarded V2 mixed Shadow observer.
 [M36–M38 physical leases and address feedback](M36_M38_ADDRESS_FEEDBACK.md)
 describes generation checks, conditional dependency fields and bounded
 native replays on one fixed mixed plan.
+
+[M39–M41 execution dependencies](M39_M41_EXECUTION.md) follows independent
+issue samples through conditional read gates and checked layout selection.

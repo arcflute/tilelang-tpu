@@ -222,12 +222,14 @@ def check(real,spec,receipt,cfg,observed):
             if edges:
                 expected[key] = edges
         need(set(observed['runs'])==set(expected),'staged reuse')
+        truncated = False
         for key,edges in expected.items():
             results = observed['runs'][key]
             need(set(results)=={'read','publish'},'missing gate')
             for b,result in results.items():
                 if result['status']=='BOUNDED':
-                    return 'BOUNDED'
+                    truncated = True
+                    continue
                 need(wire_equal({k:result[k] for k in fixed},fixed) and result['exhaustive'] is True and
                      result['deadlock'] is False and result['boundary']==b and result['witnesses']
                      and wire_equal(result['edges'],edges),'incomplete conditional model')
@@ -235,8 +237,115 @@ def check(real,spec,receipt,cfg,observed):
                 need(wire_equal({k:result[k] for k in ref},ref),'independent action sets')
                 for k in ('source_values','writes','consumers','cut_sizes','reuse','atomic'):
                     need(wire_equal(result[k],original[k]),'changed cut or original values')
-        return 'MATCHED'
+        return 'BOUNDED' if truncated else 'MATCHED'
     except TimeoutError:
         return 'BOUNDED'
+    except (KeyError, AttributeError, TypeError, IndexError, ValueError, RecursionError):
+        return 'INVALID'
+
+
+def check_choice(receipt, comparison, options, result):
+    """Audit decision after checking each entity and M38 search independently.
+
+    Compute geometry from actual allocation owners. Compare edge sets rather
+    than field magnitudes or the number of explored interleavings.
+    """
+    from .rv_issue_samples import validate
+    from .rv_address_feedback_check import contacts
+    from .rv_mixed_check import reject_permissions
+    try:
+        validate(options)
+        reject_permissions(result)
+        header = dict(request=options,plan=receipt['plan_digest'],real='retain_native',
+                      domain='synthetic_test',execution_allowed=False)
+        need(comparison['selected']=='baseline','non-neutral prior choice')
+        trials = comparison['trials']
+        if 'sampling' not in receipt:
+            need(not trials and not receipt['shadow']['rebound_plan'].get('load_tr')
+                 and wire_equal(result,dict(header,reason='outside_sampled_v2',selected='baseline')),
+                 'wrong control fallback')
+            return 'MATCHED'
+        base = receipt['shadow']['actual_addresses']
+        entities = [receipt]+trials
+        for r in entities:
+            bind = r['sampling']
+            entity = r['shadow']
+            need(r['plan_digest']==bind['plan']==header['plan']
+                 and bind['rebound']==digest(entity['rebound_plan'])
+                 and bind['layout']==digest(entity['schedule_after_address'])
+                 and bind['text']==digest(entity['schedule_source'])
+                 and r['conditional']['entity']==digest(bind)
+                 and r['conditional']['original']==digest(r['staged']),
+                 'inconsistent materialization')
+        records = result['scenarios']
+        need(set(records)==set(MODES),'scenario cardinality')
+        index = reason = None
+        for name,record in records.items():
+            costs, addresses, edges, keys, fit = [],[],[],[],[]
+            need(set(record)=={'layouts','policies','frontier'}
+                 and len(record['layouts'])==len(entities), 'missing placement')
+            for i,r in enumerate(entities):
+                s = r['shadow']
+                need(r['plan_digest']==header['plan'] and r['conditional_check']=='MATCHED'
+                     and r['status']=='OBSERVED', 'unverified receipt')
+                p = s['native_problem']
+                pairs,adds = contacts(s['allocated_facts'],s['rebound_plan'])
+                x = s['actual_addresses']
+                z = [v//p['bank_size'] for v in x]
+                high = max(v+b['size'] for v,b in zip(x,p['buffers']))
+                costs.append([sum(any(x[d]//b==x[a]//b for a in operands)
+                                  for d,*operands in pairs) for b in (8192,p['bank_size'])] + [
+                    sum((z[i]==z[j])+(z[i]==z[k])+(z[j]==z[k]) for i,j,k in adds),
+                    sum(b['size'] for b in p['buffers']),high,
+                    sum(x[j]!=base[j] for j in range(len(base)))])
+                addresses.append(x)
+                keys.append(digest(s['schedule_after_address']))
+                if options['max_end'] is None or high<=options['max_end']:
+                    fit.append(i)
+                scenario = r['conditional']['scenarios'][name]
+                extra = scenario['edges']
+                edges.append(set(tuple(e) for e in extra) if extra is not None else None)
+                ordered,free = [],[]
+                if extra is not None:
+                    for g,seq in enumerate(r['measured']['order']):
+                        if len(seq)==2:
+                            (ordered if any(t in seq for _,t in extra) else free).append(g)
+                expected = dict(layout=keys[i],text=digest(s['schedule_source']),
+                    scenario=scenario['id'],positions=x,edges=extra,restricted=ordered,
+                    unordered=free,costs=costs[i],live=r['measured']['active'],fits=i in fit)
+                need(wire_equal(record['layouts'][i],expected),'entity or score')
+            need(0 in fit and len(set(keys))==len(keys),'reference infeasible or reused')
+            equal = [j for j in fit if edges[j]==edges[0]]
+            frontier = []
+            for j in equal:
+                if not any(max(a-b for a,b in zip(costs[k],costs[j]))<=0
+                           and sum(costs[k])<sum(costs[j]) for k in equal):
+                    frontier.append(keys[j])
+            need(record['frontier']==frontier,'pareto')
+            need(set(record['policies'])=={'geometry','dependency'},'policy set')
+            for policy,decision in record['policies'].items():
+                winner = 0
+                why = 'unresolved'
+                if edges[0] is not None:
+                    if policy=='geometry':
+                        for j in equal:
+                            if (costs[j],addresses[j])<(costs[winner],addresses[winner]):
+                                winner = j
+                        why = 'geometry_at_equal_edges' if winner else 'retain_geometry'
+                    else:
+                        for j in fit:
+                            if edges[j]-edges[0] or edges[j]==edges[0]:
+                                continue
+                            if (len(edges[j]),costs[j],addresses[j]) < (
+                                    len(edges[winner]),costs[winner],addresses[winner]):
+                                winner = j
+                        why = 'strict_edge_reduction' if winner else 'no_strict_edge_reduction'
+                need(wire_equal(decision,dict(layout=keys[winner],reason=why)),'winner')
+                if policy==options['policy'] and name==options['mode']:
+                    index,reason = winner,why
+        need(index is not None and wire_equal(result,dict(header,scenarios=records,
+            selected=index-1 if index else 'baseline',reason=reason,
+            chosen=records[options['mode']]['layouts'][index])), 'decision binding')
+        return 'MATCHED'
     except (KeyError, AttributeError, TypeError, IndexError, ValueError, RecursionError):
         return 'INVALID'

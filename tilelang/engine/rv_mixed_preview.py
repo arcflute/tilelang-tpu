@@ -571,6 +571,14 @@ def preview_safely(analysis, source, before, after, original, target, options, i
                             comparison['reason']='no_address_credit_for_counter_or_unknown_mode'
                 from .rv_address_feedback_check import verify_choice
                 verify_choice(comparison,receipt,row['plan'],options)
+                if 'execution_study' in cfg:
+                    from .rv_execution_layout import choose
+                    from .rv_execution_check import check_choice
+                    requested = cfg['execution_study']
+                    choice = choose(receipt, comparison, requested)
+                    if check_choice(receipt, comparison, requested, choice) != 'MATCHED':
+                        raise ValueError('execution-aware selection disagrees')
+                    out['execution_choice'] = choice
             out['baseline_selected'] = row['pool']==0
             out.update(status='MIXED_SHADOW_OBSERVED', selected=row['plan_digest'],
                        shadow_event_order_applied=True, shadow_schedule_text_generated=True)

@@ -35,6 +35,10 @@ def relation(low, reference, guaranteed, producer_ids, *, comparable, delivered,
             u32(code)
             if u32(task)>=32:
                 return 'INVALID', None, None
+        if len(set(producer_ids.values()))!=len(producer_ids):
+            return 'INVALID', None, None
+        if not isinstance(implied,(list,tuple)) or any(u32(t)>=32 for t in implied):
+            return 'INVALID', None, None
         if normal is False:
             return 'control_or_exception', None, None
         if normal is None or delivered is not True:
