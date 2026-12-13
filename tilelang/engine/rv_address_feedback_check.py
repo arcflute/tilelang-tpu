@@ -39,8 +39,15 @@ def verify(study,options,problem,base,limits,facts,plan):
     Only replay slots from this exact experiment may differ from the default.
     The ordinary placement checker remains mandatory for the reference.
     """
-    need(set(options)=={'version','mode','attempts','replays'} and
-         options['version']=='synthetic-v2-address-study-v1' and
+    v2 = options.get('version') == 'synthetic-v2-address-study-v2'
+    keys = {'version','mode','attempts','replays'}
+    end = None
+    if v2:
+        keys.add('max_end')
+        end = options['max_end']
+        need(options['mode']=='unknown' and (end is None or
+             (type(end) is int and 0 < end < 2**32 and max(base)+64 <= end)), 'reference end')
+    need(set(options)==keys and (v2 or options['version']=='synthetic-v2-address-study-v1') and
          options['mode'] in ('unknown','current','snapshot','history') and
          type(options['attempts']) is int and 1<=options['attempts']<=4096 and
          type(options['replays']) is int and 1<=options['replays']<=4,'study scope')
@@ -87,6 +94,7 @@ def verify(study,options,problem,base,limits,facts,plan):
         return covers+[inner,n*64,max(x)+64,n-sum(x[j]==base[j] for j in range(n))]
 
     best,short = None,None
+    competitive, other = {}, 0
     counts = Counter()
     initial = cost(base)
     examined = 0
@@ -106,13 +114,18 @@ def verify(study,options,problem,base,limits,facts,plan):
             if any(base[i]//bank!=base[j]//bank and x[i]//bank==x[j]//bank
                    for a,b,c in adds for i,j in ((a,b),(b,c),(a,c))):
                 score = 'extra_intra_add'
+            elif end is not None and max(x)>end-64:
+                score = 'tail_limit'
             elif score<initial:
+                competitive[tuple(x)] = examined
                 long_key = (score,x)
                 short_key = (score[0],score[4],score[5],score,x)
                 if best is None or best>long_key:
                     best = long_key
                 if short is None or short>short_key:
                     short = short_key
+            else:
+                other += 1
         if isinstance(score,str):
             counts[score] += 1
         need(wire_equal([x,score],study['records'][examined]),'wrong search prefix or cost')
@@ -122,11 +135,21 @@ def verify(study,options,problem,base,limits,facts,plan):
         finalists.append(best[-1])
         if options['replays']>=2 and best[-1]!=short[-1]:
             finalists.append(short[-1])
+    expected = dict(request=options,plan=digest(plan),baseline=base,original=initial,
+                    attempts=examined,rejected=dict(counts),limited=limited,finalists=finalists)
+    if v2:
+        def gap(x):
+            boundary = cap if end is None else min(cap,end)
+            free = [(0,boundary)]
+            for lo,hi in list(limits['reserved']) + [(v,v+64) for v in x]:
+                free = [(l,h) for a,b in free for l,h in ((a,min(lo,b)),(max(hi,a),b)) if l<h]
+            return max((b-a for a,b in free),default=0)
+        expected['shortlist'] = dict(proposals=[competitive[tuple(x)] for x in finalists],
+            untested_improvements=len(competitive)-len(finalists), ties_or_worse=other, duplicates=0,
+            largest_free=list(map(gap,[base]+finalists)), quota=options['replays'],
+            search='BOUNDED' if limited else 'PREFIX_COMPLETE')
     need(len(study['records'])==examined and wire_equal(
-        {k:v for k,v in study.items() if k!='records'},
-        dict(request=options,plan=digest(plan),baseline=base,original=initial,
-             attempts=examined,rejected=dict(counts),limited=limited,finalists=finalists)),
-        'budget or decision mismatch')
+        {k:v for k,v in study.items() if k!='records'}, expected), 'budget or decision mismatch')
     return finalists
 
 

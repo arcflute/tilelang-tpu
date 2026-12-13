@@ -10,9 +10,19 @@ from .rv_dependency_trace import PAGE, supported
 VERSION = 'synthetic-v2-address-study-v1'
 
 
+TAIL_VERSION = 'synthetic-v2-address-study-v2'
+
+
 def validate(options):
-    if (type(options) is not dict or set(options)!={'version','mode','attempts','replays'} or
-            options['version']!=VERSION or options['mode'] not in ('history','current','snapshot','unknown')
+    keys = {'version','mode','attempts','replays'}
+    if type(options) is dict and options.get('version') == TAIL_VERSION:
+        keys.add('max_end')
+        limit = options.get('max_end')
+        if (options.get('mode') != 'unknown' or (limit is not None and
+                (type(limit) is not int or not 0 < limit < 2**32))):
+            raise ValueError('invalid synthetic shortlist limit')
+    if (type(options) is not dict or set(options)!=keys or
+            options['version'] not in (VERSION,TAIL_VERSION) or options['mode'] not in ('history','current','snapshot','unknown')
             or any(type(options[k]) is not int or not 1 <= options[k] <= cap
                    for k,cap in [('attempts',4096),('replays',4)])):
         raise ValueError('bounded synthetic V2 address study required')
@@ -75,6 +85,9 @@ def propose(s, plan, options):
     # Reject a newly shared pair even if a different pair stopped sharing.
     separate = {(i,j) for aa in adds for i,j in combinations(aa,2) if base[i]//bank!=base[j]//bank}
     original = score(base)
+    limit = options.get('max_end')
+    if limit is not None and original[4] > limit:
+        raise ValueError('reference outside synthetic end limit')
     def choices():
         for count in (1,2):
             for owners in combinations(sorted(involved),count):
@@ -99,12 +112,15 @@ def propose(s, plan, options):
             reason = 'overlap'
         else:
             cost = score(x)
-            if not any(x[i]//bank==x[j]//bank for i,j in separate):
+            if any(x[i]//bank==x[j]//bank for i,j in separate):
+                reason = 'extra_intra_add'
+            elif limit is not None and cost[4] > limit:
+                reason = 'tail_limit'
+            else:
                 costs.append([x,cost])
                 if cost < original:
                     feasible.append((cost,x))
                 continue
-            reason = 'extra_intra_add'
         costs.append([x,reason])
         rejected[reason] += 1
     finalists = []
@@ -113,9 +129,28 @@ def propose(s, plan, options):
         compact = min(feasible,key=lambda t:(t[0][0],t[0][4],t[0][5],t))[1]
         if compact!=finalists[0] and options['replays']>1:
             finalists.append(compact)
-    return dict(request=dict(options),plan=digest(plan),baseline=base[:],original=original,
+    result = dict(request=dict(options),plan=digest(plan),baseline=base[:],original=original,
                 attempts=len(costs),rejected=dict(rejected),limited=limited,records=costs,
                 finalists=finalists)
+    if options['version'] == TAIL_VERSION:
+        # Holes use addressable space, not the independent reservation budget.
+        def hole(x):
+            end = min(p['capacity'],limit) if limit is not None else p['capacity']
+            used = [(a,a+b) for a,b in zip(x,sizes)] + list(limits['reserved'])
+            cursor = largest = 0
+            for a,b in sorted(used,key=lambda interval:interval[0]):
+                largest = max(largest,min(end,a)-cursor)
+                cursor = max(cursor,b)
+            return max(largest,end-cursor)
+        result['shortlist'] = dict(
+            proposals=[next(i for i,(x,_) in enumerate(costs) if x==winner)
+                       for winner in finalists],
+            untested_improvements=len(feasible)-len(finalists),
+            ties_or_worse=sum(isinstance(c,list) and c>=original for _,c in costs),
+            duplicates=len(costs)-len({tuple(x) for x,_ in costs}),
+            largest_free=[hole(x) for x in [base]+finalists],
+            quota=options['replays'], search='BOUNDED' if limited else 'PREFIX_COMPLETE')
+    return result
 
 
 def mapping(spec, s):

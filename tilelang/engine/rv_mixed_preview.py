@@ -22,8 +22,12 @@ def _options(options):
     if isinstance(options, dict) and 'descriptor_pool' in options:
         defaults['descriptor_pool'] = None
         if 'address_study' in options:
-            from .rv_address_feedback import validate
+            from .rv_address_feedback import validate, TAIL_VERSION
             validate(options['address_study'])
+            if options['address_study']['version'] == TAIL_VERSION and (
+                    type(options.get('execution_study')) is not dict or
+                    options['execution_study'].get('max_end') != options['address_study']['max_end']):
+                raise ValueError('shortlist must use the execution study limit')
             defaults['address_study'] = None
             if 'execution_study' in options:
                 from . import rv_issue_samples as samples
