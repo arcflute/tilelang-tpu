@@ -58,7 +58,7 @@ def transition(before, after, threshold, changes):
                     u32(value)
             if 'accepted' in x and type(x['accepted']) is not bool:
                 return 'INVALID'
-            if x.get('mode') == 'snapshot':
+            if x.get('mode') == 'snapshot' or (x is before and 'refresh' in changes and x.get('sample') is not None):
                 s = x.get('sample')
                 if s is None:
                     missing = True

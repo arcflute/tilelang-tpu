@@ -1,0 +1,242 @@
+# Copyright (c) Tile-AI Corporation.
+# Licensed under the MIT License.
+"""Independent command prefix and event-ideal checks on fully drained V2 groups."""
+from math import prod
+from time import monotonic
+
+from .rv_contracts import digest
+from .rv_issue_samples import MODES, check as check_samples
+from .rv_mapping_types import wire_equal
+from .rv_native_facts import need
+
+
+def _dag(group, members, issued, edges, boundary):
+    """Local predecessors as event names. No mask or transition oracle imports."""
+    pred = {}
+    host = []
+    for i in members:
+        for name in ('configure','submit','return'):
+            host.append((name,i))
+    enter, leave = ('enter_wait',group), ('leave_wait',group)
+    host.extend([enter,leave])
+    for j,node in enumerate(host):
+        pred[node] = set(host[j-1:j]) if j else set()
+    for i in members:
+        op = issued[i]
+        submit = ('submit',i)
+        last, pub = ('last_configuration_read',i), ('publish',i)
+        pred[last] = {submit}
+        pred['configuration_reusable',i] = {enter,pub,last}
+        reads = set()
+        for n in range(len(op['reads'])):
+            read = ('read'+str(n),i)
+            pred[read] = {submit}
+            pred['release'+str(n),i] = {read}
+            reads.add(read)
+        pred['produce',i] = reads
+        pred['write',i] = {('produce',i)}
+        pred[pub] = {('write',i),last}
+        for name in ('target_reusable','device_visible','return_credit'):
+            pred[name,i] = {pub}
+        if op['kind']=='store':
+            pred['synthetic_host_visible',i] = {pub}
+        for parent,child in edges:
+            if child==i:
+                for node in reads if boundary=='read' else {pub}:
+                    pred[node].add(('publish',parent))
+    pred[leave] = set(pred)-{leave}
+    return pred
+
+
+def _ideals(graph, capacity, budget, deadline):
+    nodes = list(graph)
+    bits = {node:1<<i for i,node in enumerate(nodes)}
+    need(len(nodes)<=32,'local action bound')
+    requirements = [(bits[n],sum(bits[p] for p in graph[n])) for n in nodes]
+    frontier = [0]
+    seen = {0}
+    pubs = {b:n[1] for n,b in bits.items() if n[0]=='publish'}
+    pubmask = sum(pubs)
+    first = set()
+    cost = 0
+    while frontier:
+        state = frontier.pop()
+        for bit,req in requirements:
+            if state & bit or state & req != req:
+                continue
+            if bit & pubmask and not state & pubmask:
+                first.add(pubs[bit])
+            cost += 1
+            nxt = state | bit
+            if nxt not in seen:
+                frontier.append(nxt)
+                seen.add(nxt)
+        if len(seen)>capacity or cost>budget or monotonic()>deadline:
+            raise TimeoutError('independent action-set budget')
+    need((1<<len(nodes))-1 in seen,'unreachable cut')
+    return len(seen)-1,cost,sorted(first)
+
+
+def _path(graph, witness, edges, boundary):
+    taken = set()
+    for node in witness['prefix']:
+        key = tuple(node)
+        need(len(key)==2 and type(key[1]) is int and key not in taken
+             and graph[key]<=taken,'witness skipped a predecessor')
+        taken.add(key)
+    label,task = witness['action']
+    need(type(task) is int and label in ('read0','read1','write','publish'),'probe action')
+    missing = [i for i,j in edges if task==j and ('publish',i) not in taken]
+    blocked = label.startswith('read') if boundary=='read' else label=='publish'
+    key = (label,task)
+    need(missing and key not in taken and wire_equal(witness['missing'],missing)
+         and witness['blocked'] is blocked and set(witness)=={'prefix','action','missing','blocked'},
+         'witness publication')
+    need(graph[key]-taken == ({('publish',i) for i in missing} if blocked else set()),
+         'wrong blocking action')
+    return key
+
+
+def reference(case, edges, boundary, witnesses=()):
+    """Independent P0 projection. Applicable only after unrestricted safety checks.
+
+    Disjoint group footprints, singleton full-drain cuts and fixed definitions
+    make each local done set determine memory, rights and the host position.
+    """
+    need(case['profile']=='P0' and boundary in ('read','publish'), 'unsupported reference')
+    states, transitions, first = 2,1,[]  # initial and completed wrapper
+    graph = {}
+    deadline = monotonic()+30
+    for g,members in enumerate(case['groups']):
+        need(1<=len(members)<=min(2,case['credits']), 'group size')
+        ops = [case['issued'][i] for i in members]
+        if len(ops)==2:
+            a,b = ops
+            need(not set(a['fields']).intersection(b['fields'])
+                 and a['dest'] not in b['reads']+[b['dest']] and b['dest'] not in a['reads']
+                 and (a['kind']=='add') != (b['kind']=='add'), 'nonseparable group')
+        local = _dag(g,members,case['issued'],edges,boundary)
+        ds,dt,pubs = _ideals(local,100001-states,1000000-transitions,deadline)
+        states += ds
+        transitions += dt
+        first.append(pubs)
+        if g:
+            local['configure',members[0]].add(('leave_wait',g-1))
+        graph.update(local)
+    if witnesses:
+        expected = set()
+        for _,child in edges:
+            for n in range(len(case['issued'][child]['reads'])):
+                expected.add(('read'+str(n),child))
+            if boundary=='publish':
+                expected.update([('write',child),('publish',child)])
+        actual = [_path(graph,w,edges,boundary) for w in witnesses]
+        need(len(actual)==len(expected) and set(actual)==expected, 'missing probe')
+    return dict(states=states,transitions=transitions,first_publishers=first,
+                completion_orders=prod(map(len,first)))
+
+
+def _verify_fields(mode, receipt, scenario):
+    """Count original-side publications at the group boundary, not at the consumer."""
+    rows = receipt['sampling']['samples']
+    groups = receipt['staged']['case']['groups']
+    ops = receipt['shadow']['allocated_facts']['operations']
+    sides = [int(op['operation']!='tl.tpu.add') for op in ops]
+    edges = []
+    seen = 0
+    fields = scenario['fields']
+    need(len(rows)==len(fields)==len(ops),'command count')
+    for g,members in enumerate(groups):
+        d = [base+sides[:seen].count(i) for i,base in enumerate((12,37))]
+        for offset,index in enumerate(members):
+            k = seen+offset
+            side = sides[k]
+            other = 1-side
+            sample = rows[k].get(mode)
+            low = None
+            if mode=='history':
+                low = receipt['dependency']['issues'][k]['history']
+            elif mode=='current':
+                low = rows[k]['before'][other] & 0xfffff
+            elif mode!='unknown':
+                low = sample['pair'][other] & 0xfffff
+            reference_id = d[side]
+            target, parent, relation = None,None,'UNKNOWN'
+            if low is not None:
+                high = reference_id >> 20
+                options = [v for h in range(high-1,high+2) for v in [(h<<20)+low]
+                           if 0<=v<2**32 and -(1<<19)<=v-reference_id<1<<19]
+                target, = options
+                relation = 'covered'
+                if target>d[other]:
+                    parent, = [rows[j]['source'] for j in range(seen,k)
+                               if sides[j]==other and rows[j]['after'][other]==target]
+                    edges.append([parent,index])
+                    relation = 'additional'
+            expected = dict(issue=rows[k]['issue'],source=index,side=side,group=g,
+                            command=rows[k]['after'][side],reference=reference_id,
+                            low=low,sample=sample,target=target,guaranteed=d[other],
+                            relation=relation,parent=parent,
+                            action='before_any_input_read' if parent is not None else None)
+            need(wire_equal(fields[k],expected),'producer, target or publication bound')
+        seen += len(members)
+    return edges
+
+
+def check(real,spec,receipt,cfg,observed):
+    """Check a conditional result against this artifact without invoking its producer."""
+    try:
+        from .rv_mixed_completion import decode
+        samples = receipt['sampling']
+        original = receipt['staged']
+        need(check_samples(real,spec,receipt,cfg,samples)=='MATCHED','sampling')
+        case = decode(real,spec,receipt['shadow'],cfg)
+        need(wire_equal(case,original['case']) and original['status']=='VALID_UNDER_CONTRACT'
+             and original['terminals']==1 and original['weak'] is None
+             and wire_equal(original['cut_sizes'],[1]*len(case['groups'])),'unrestricted baseline')
+        fixed = dict(terminals=1, distinct_outputs=1, status='VALID_UNDER_CONTRACT',
+                     reason=None, weak=None, credit_at_publish=False, publication_history=False,
+                     max_states=100000, max_transitions=1000000, seconds_limit=30)
+        baseline = reference(case, [], 'read')
+        baseline.pop('first_publishers')
+        numbers = {**fixed, **baseline}
+        need(wire_equal({k:original[k] for k in numbers},numbers),'unrestricted state counts')
+        entity = digest(samples)
+        conditions = ['same_subject_and_period','ordered_unit_publications','accepted_intact',
+                      'no_external_producers','normal_enabled_data_commands','full_prefix_drain',
+                      'own_reference_at_group_entry','publication_models_completion',
+                      'first_input_read_models_execution']
+        header = {k:v for k,v in observed.items() if k not in ('scenarios','runs')}
+        need(wire_equal(header,dict(entity=entity,conditions=conditions,original=digest(original),
+                                    real='UNKNOWN',execution_allowed=False)),'study identity')
+        need(set(observed['scenarios'])==set(MODES),'scenario set')
+        expected = {}
+        for mode in MODES:
+            row = observed['scenarios'][mode]
+            edges = _verify_fields(mode,receipt,row)
+            key = digest([entity,edges]) if edges else None
+            need(wire_equal(row,dict(id=digest([entity,conditions,mode,row['fields']]),
+                 fields=row['fields'],edges=edges if mode!='unknown' else None,run=key,
+                 basis='UNKNOWN' if mode=='unknown' else ('constrained' if edges else 'original'))),
+                 'scenario scope or edges')
+            if edges:
+                expected[key] = edges
+        need(set(observed['runs'])==set(expected),'staged reuse')
+        for key,edges in expected.items():
+            results = observed['runs'][key]
+            need(set(results)=={'read','publish'},'missing gate')
+            for b,result in results.items():
+                if result['status']=='BOUNDED':
+                    return 'BOUNDED'
+                need(wire_equal({k:result[k] for k in fixed},fixed) and result['exhaustive'] is True and
+                     result['deadlock'] is False and result['boundary']==b and result['witnesses']
+                     and wire_equal(result['edges'],edges),'incomplete conditional model')
+                ref = reference(case,edges,b,result['witnesses'])
+                need(wire_equal({k:result[k] for k in ref},ref),'independent action sets')
+                for k in ('source_values','writes','consumers','cut_sizes','reuse','atomic'):
+                    need(wire_equal(result[k],original[k]),'changed cut or original values')
+        return 'MATCHED'
+    except TimeoutError:
+        return 'BOUNDED'
+    except (KeyError, AttributeError, TypeError, IndexError, ValueError, RecursionError):
+        return 'INVALID'

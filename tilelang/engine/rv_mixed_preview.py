@@ -503,6 +503,13 @@ def preview_safely(analysis, source, before, after, original, target, options, i
                                 if samples.check(analysis, spec, receipt, cfg, points) != 'MATCHED':
                                     raise ValueError('invalid V2 issue samples')
                                 receipt['sampling'] = points
+                                from . import rv_execution_edges, rv_execution_check
+                                conditional = rv_execution_edges.project(receipt)
+                                receipt['conditional'] = conditional
+                                status = rv_execution_check.check(analysis, spec, receipt, cfg, conditional)
+                                receipt['conditional_check'] = status
+                                if status != 'MATCHED':
+                                    raise ValueError('execution edge check: '+status)
                     if actual['status'] == 'INVALID':
                         receipt['status'] = 'CHECK_FAILED'
             else:

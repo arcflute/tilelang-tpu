@@ -148,7 +148,7 @@ TR_READ, TR_FREE = 1 << 14, 1 << 15
 
 
 def _explore(c, weak, coupled, history, max_states, max_edges, seconds, *,
-             postpone=None, tr_only=()):
+             postpone=None, tr_only=(), gate=None):
     # Directed tests use the same enabled edges as exhaustive exploration.
     steps = []
     start = monotonic()
@@ -203,6 +203,15 @@ def _explore(c, weak, coupled, history, max_states, max_edges, seconds, *,
     keep = history or bool(weak)
     cache = {}
 
+    # A gate is an experimental execution boundary. It never orders host
+    # submissions, register reads or lease returns. Record the first legal
+    # prefix reaching each observed boundary, before filtering transitions.
+    incoming = {}
+    probes = {}
+    if gate is not None:
+        for parent, child in gate[1]:
+            incoming.setdefault(child, []).append(parent)
+
     def finish(status, reason=None, detail=None):
         # Products only across proven singleton cuts, never on weakened waits.
         unique_cuts = all(len(x) == 1 for x in exits)
@@ -214,6 +223,10 @@ def _explore(c, weak, coupled, history, max_states, max_edges, seconds, *,
                       source_values=ref, writes=outputs, atomic=_atomic(c),
                       max_states=max_states, max_transitions=max_edges, seconds_limit=seconds,
                       publication_history=keep, weak=weak, credit_at_publish=coupled)
+        if gate is not None:
+            result.update(boundary=gate[0], edges=gate[1], witnesses=list(probes.values()),
+                          first_publishers=[sorted(x) for x in orders],
+                          deadlock=reason=='deadlock', exhaustive=status==VALID and unique_cuts)
         if postpone is not None:
             result.update(route=steps, postponed=list(postpone), exhaustive=False,
                           final_masks=list(masks), final_pc=pc, final_memory=list(memory))
@@ -274,6 +287,19 @@ def _explore(c, weak, coupled, history, max_states, max_edges, seconds, *,
                                      else [(TR_READ, 'last_TR_read')])
                 actions = [(f, a) for f, a in actions if not f & PUB or m & TR_READ]
             for flag, label in actions:
+                if j in incoming and (flag in READ or flag in (WRITE, PUB)):
+                    missing = [k for k in incoming[j] if not masks[k] & PUB]
+                    if missing:
+                        blocked = (flag in READ if gate[0]=='read' else flag==PUB)
+                        if (label,j) not in probes:
+                            prefix, node = [], state
+                            while parents[node] is not None:
+                                node, step = parents[node]
+                                prefix.append(step)
+                            probes[label,j] = dict(prefix=prefix[::-1], action=[label,j],
+                                                   missing=missing, blocked=blocked)
+                        if blocked:
+                            continue
                 image, order = memory, published
                 if flag in READ:
                     r = READ.index(flag)
@@ -334,6 +360,27 @@ def explore(case, *, weaken=None, credit_at_publish=False, history=False,
         return _explore(case, weaken, credit_at_publish, history, max_states, max_transitions, seconds)
     except (AttributeError, IndexError, KeyError, TypeError, ValueError, RecursionError) as exc:
         return {'status': 'INVALID', 'reason': str(exc)}
+
+
+def gated(case, edges, boundary, *, max_states=100000, max_transitions=1000000, seconds=30):
+    """Conditional experiment on top of the unchanged, strongly drained model."""
+    try:
+        _validate(case)
+        _require(case['profile']=='P0' and boundary in ('read','publish'), 'gate scope')
+        groups = {i:g for g,seq in enumerate(case['groups']) for i in seq}
+        _require(type(edges) is list and len(edges)<=32, 'edges')
+        seen = set()
+        for e in edges:
+            _require(type(e) is list and len(e)==2 and all(type(i) is int for i in e)
+                     and e[0]!=e[1] and groups[e[0]]==groups[e[1]]
+                     and tuple(e) not in seen, 'invalid execution edge')
+            seen.add(tuple(e))
+        for value,cap in [(max_states,100000),(max_transitions,1000000),(seconds,30)]:
+            _require(type(value) is int and 0<value<=cap, 'invalid gate budget')
+        return _explore(case, None, False, False, max_states, max_transitions, seconds,
+                        gate=(boundary,[e[:] for e in edges]))
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, RecursionError) as exc:
+        return dict(status='INVALID', reason=str(exc))
 
 
 def _tile(op, addresses, shape):
