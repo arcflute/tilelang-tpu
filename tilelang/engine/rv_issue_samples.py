@@ -180,3 +180,88 @@ def check(real, spec, receipt, cfg, observed):
         return 'MATCHED' if seen == len(order) else 'INVALID'
     except (ValueError, KeyError, AttributeError, TypeError, IndexError, RecursionError):
         return 'INVALID'
+
+
+# Conditional write sets for one normally returning DMA and its successor.
+# A callback with an unknown target cannot be assumed to preserve any live field.
+STATE = ('subject', 'epoch', 'selector', 'instruction_bit', 'active', 'current',
+         'snapshot', 'history', 'command', 'accepted', 'threshold', 'published')
+WRITES = {
+    'configure': (), 'lane_mask': (), 'saturate': (), 'round': (),
+    'wide_control': ('selector', 'instruction_bit'),
+    'wide_metadata': ('active',), 'foreign_issue': ('current', 'history', 'published'),
+    'borrowed_command': ('command', 'accepted'),
+    'sync_reset': ('current', 'epoch', 'published'),
+    'command_reset': ('current', 'snapshot', 'history', 'epoch', 'published'),
+    'marker': STATE, 'callback': STATE, 'reentry': STATE,
+}
+
+
+def propagate(before, after, threshold, effects):
+    """Synthetic preservation test. Return the smallest affected field set.
+
+    Effects are listed in order, after the issue point and before the next
+    sample. Absence of an effect here is a hypothesis, never a runtime fact.
+    """
+    from .rv_counter_period import threshold_branch
+    changes = ('disable', 'refresh', 'enable_history')
+    bad = dict(status='INVALID', affected=[], real='UNKNOWN')
+    try:
+        if type(effects) is not list:
+            return bad
+        lost = set()
+        actions = []
+        for effect in effects:
+            if effect in changes:
+                actions.append(effect)
+            elif effect == 'incomplete_refresh':
+                lost.update(('snapshot', 'active'))
+            elif effect in WRITES:
+                lost.update(WRITES[effect])
+            else:
+                return bad
+        state = transition(before, after, threshold, actions)
+        # Identity and structural contradictions are not made benign by a gap.
+        if state == 'INVALID':
+            return bad
+        if not before.get('accepted'):
+            lost.update(('accepted', 'command', 'published'))
+        if before.get('pair') is None or threshold is None:
+            lost.update(WRITES['command_reset'])
+        else:
+            tiu, dma = before['pair']
+            if dma == 2**32-1 or threshold_branch(tiu, dma+1, threshold):
+                lost.update(WRITES['command_reset'])
+        required = {'subject', 'epoch', 'selector', 'current', 'command', 'accepted'}
+        if after.get('mode') == 'history':
+            required.add('history')
+        else:
+            required.add('active')
+            if after.get('mode') == 'snapshot':
+                required.add('snapshot')
+        return dict(status='UNKNOWN' if required & lost else state,
+                    affected=sorted(lost), real='UNKNOWN')
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+        return bad
+
+
+def interval_report(receipt):
+    """Attach conditional paths to already audited samples, not real permissions."""
+    windows = []
+    points = receipt['sampling']
+    rows = points['samples']
+    for i, (a, b) in enumerate(zip(rows, rows[1:])):
+        if a['group'] != b['group']:
+            continue
+        windows.append(dict(prior=rows[i-1]['marker'] if i else None,
+            events=[a['configure'], a['issue'], b['configure'], b['issue'], b['marker']],
+            sources=[a['source'], b['source']], generations=[a['registers'], b['registers']],
+            domain='synthetic_test', before=a['before'], if_accepted=b['before'],
+            current_target=b['before'][1-b['side']], stable_target=a['group_entry']['pair'][1-b['side']],
+            real_mode='UNKNOWN', real_entry='UNKNOWN'))
+    return deepcopy(dict(version='issue-intervals-v1', points=digest(points), windows=windows,
+                         required_identity=list(SUBJECT), losses={k:list(v) for k,v in WRITES.items()},
+                         checker=['disabled', 'success', 'abort'], storer=['bound_disjoint', 'unknown_target'],
+                         guards=['drained_prefix', 'same_subject', 'normal_copy', 'preserved_command',
+                                 'exclusive_writers', 'no_reset', 'same_completion_period'],
+                         execution_allowed=False))

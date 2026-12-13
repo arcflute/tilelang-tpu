@@ -244,7 +244,33 @@ def check(real,spec,receipt,cfg,observed):
         return 'INVALID'
 
 
-def check_choice(receipt, comparison, options, result):
+class _VerifiedInputs:
+    """Invocation-local commitment. Never deserialize one from a preview."""
+
+    def __init__(self, receipt, comparison, options, checked):
+        need([digest(row) for row in [receipt] + comparison['trials']] == checked,
+             'changed entity after verification')
+        self._expected = digest([receipt, comparison, options])
+
+    def matches(self, receipt, comparison, options):
+        return self._expected == digest([receipt, comparison, options])
+
+
+def check_choice(receipt, comparison, options, result, *, _verified=None):
+    """A bare receipt cannot authenticate its own history.
+
+    Offline replay must first validate the input graph, search and each entity
+    independently. Only the live compiler holds the original commitments.
+    """
+    try:
+        if type(_verified) is _VerifiedInputs and _verified.matches(receipt, comparison, options):
+            return _audit_choice(receipt, comparison, options, result)
+    except (ValueError, TypeError, RecursionError):
+        pass
+    return 'INVALID'
+
+
+def _audit_choice(receipt, comparison, options, result):
     """Audit decision after checking each entity and M38 search independently.
 
     Compute geometry from actual allocation owners. Compare edge sets rather
@@ -349,3 +375,36 @@ def check_choice(receipt, comparison, options, result):
         return 'MATCHED'
     except (KeyError, AttributeError, TypeError, IndexError, ValueError, RecursionError):
         return 'INVALID'
+
+
+def check_intervals(receipt, report):
+    """Use actual wait cuts, allocation owners and descriptor readers."""
+    from .rv_issue_samples import WRITES, SUBJECT
+    try:
+        s = receipt['shadow']
+        facts = s['allocated_facts']
+        samples = receipt['sampling']
+        prior, end, windows = None, 0, []
+        for wait, group in zip(s['C_check']['waits'], receipt['staged']['case']['groups']):
+            start, end = end, wait['after_nodes']
+            marker = wait['event_id']
+            need(end-start == len(group), 'prefix')
+            if len(group) == 2:
+                first, second = samples['samples'][start:end]
+                need(first['side'] == 1 and second['side'] == 0, 'direction')
+                a, b = first['before']
+                defs = [[d['key'] for d in receipt['physical']['generations']
+                         if d['task'] == name] for name in facts['source_tasks'][start:end]]
+                windows.append(dict(prior=prior, events=list(range(marker-4, marker+1)),
+                    sources=group, generations=defs, domain='synthetic_test', before=[a,b],
+                    if_accepted=[a,b+1], current_target=b+1, stable_target=b,
+                    real_mode='UNKNOWN', real_entry='UNKNOWN'))
+            prior = marker
+        return wire_equal(report, dict(version='issue-intervals-v1', points=digest(samples),
+            windows=windows, required_identity=list(SUBJECT),
+            losses={k:list(v) for k,v in WRITES.items()},
+            checker=['disabled','success','abort'], storer=['bound_disjoint','unknown_target'],
+            guards=['drained_prefix','same_subject','normal_copy','preserved_command',
+                    'exclusive_writers','no_reset','same_completion_period'], execution_allowed=False))
+    except (TypeError, KeyError, IndexError, AttributeError, ValueError, RecursionError):
+        return False

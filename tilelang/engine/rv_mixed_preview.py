@@ -442,6 +442,14 @@ def preview_safely(analysis, source, before, after, original, target, options, i
                    ranking=[row['plan_digest'] for row in ordered],
                    duplicate_count=sum('equivalent_to' in row for row in rows))
 
+        def roots():
+            # Include the source revision, budgets and the entire ranked pool.
+            return digest([real, index, source, cfg, out['source_IR'], identity,
+                           p, c, ctx, rows, stats, out['ranking']])
+
+        root = roots() if 'execution_study' in cfg else None
+        verified = {}
+
         def attempt(row,trial=None):
             q = row['plan']
             spec = dict(program=p, plan=q, contract=c, context=ctx,
@@ -504,6 +512,9 @@ def preview_safely(analysis, source, before, after, original, target, options, i
                                     raise ValueError('invalid V2 issue samples')
                                 receipt['sampling'] = points
                                 from . import rv_execution_edges, rv_execution_check
+                                receipt['intervals'] = samples.interval_report(receipt)
+                                if not rv_execution_check.check_intervals(receipt, receipt['intervals']):
+                                    raise ValueError('intervals disagree with observed issues')
                                 conditional = rv_execution_edges.project(receipt)
                                 receipt['conditional'] = conditional
                                 status = rv_execution_check.check(analysis, spec, receipt, cfg, conditional)
@@ -526,6 +537,9 @@ def preview_safely(analysis, source, before, after, original, target, options, i
                     receipt.update(status='PLACEMENT_REFUSED', conflict=errors,
                                    failure_domain=('hard_reservation_budget' if 'reservation_budget_exceeded' in errors
                                                    else 'bounded_separate_placement'))
+            if root is not None and receipt['status'] == 'OBSERVED':
+                key = (row['plan_digest'], None if trial is None else trial[2])
+                verified[key] = digest(receipt)
             return receipt
 
         out['control'] = attempt(control)
@@ -574,11 +588,30 @@ def preview_safely(analysis, source, before, after, original, target, options, i
                 if 'execution_study' in cfg:
                     from .rv_execution_layout import choose
                     from .rv_execution_check import check_choice
+                    from .rv_execution_check import _VerifiedInputs
                     requested = cfg['execution_study']
-                    choice = choose(receipt, comparison, requested)
-                    if check_choice(receipt, comparison, requested, choice) != 'MATCHED':
+                    if roots() != root:
+                        raise ValueError('changed execution study roots')
+                    keys = [None, *range(len(comparison['trials']))]
+                    checked = [verified[row['plan_digest'], i] for i in keys]
+                    seal = _VerifiedInputs(receipt, comparison, requested, checked)
+                    inputs = deepcopy((receipt, comparison, requested))
+                    choice = deepcopy(choose(*inputs))
+                    if (not seal.matches(*inputs) or
+                            check_choice(receipt, comparison, requested, choice,
+                                         _verified=seal) != 'MATCHED'):
                         raise ValueError('execution-aware selection disagrees')
-                    out['execution_choice'] = choice
+                    selected = choice['selected']
+                    entity = receipt if selected == 'baseline' else comparison['trials'][selected]
+                    artifact = entity['shadow']
+                    export = dict(request=digest(requested), decision=digest(choice), roots=root,
+                                  selected=selected, plan=row['plan_digest'], entity=digest(entity),
+                                  positions=artifact['actual_addresses'],
+                                  allocated_ir=artifact['schedule_after_address'],
+                                  protected_text=artifact['schedule_source'], execution_allowed=False)
+                    if roots() != root or not seal.matches(receipt, comparison, requested):
+                        raise ValueError('stale execution study at export')
+                    out.update(execution_choice=choice, execution_export=deepcopy(export))
             out['baseline_selected'] = row['pool']==0
             out.update(status='MIXED_SHADOW_OBSERVED', selected=row['plan_digest'],
                        shadow_event_order_applied=True, shadow_schedule_text_generated=True)
