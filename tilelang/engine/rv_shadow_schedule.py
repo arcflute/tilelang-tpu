@@ -67,7 +67,7 @@ def source_calls(module,facts,program):
     return [table[t['name']] for t in program['tasks']]
 
 
-def preview_safely(analysis,original_source,before,after,original_module,target,spec,source_identity=None, *, _trial=None):
+def preview_safely(analysis,original_source,before,after,original_module,target,spec,source_identity=None, *, _trial=None, _capture=None):
     """Default-off lower boundary; ordinary kernel_source is never replaced."""
     out={'kind':'RV_SHADOW_SCHEDULE_TEXT_UNBOUND_V1','status':'SHADOW_SCHEDULE_REJECTED',
          'shadow_event_order_applied':False,'shadow_schedule_text_generated':False,
@@ -222,6 +222,8 @@ def preview_safely(analysis,original_source,before,after,original_module,target,
                 if any(n[k]!=by_binding[bid][k] for k in ('address','bytes_per_lane','alignment','bank_bytes','bank_count','envelope')):
                     raise ValueError('native emission/allocator geometry disagreement')
         out['counts']['independent_C_checks']=1
+        if _capture is not None:
+            _capture(assigned)
         if digest([p,q,c,ctx,spec,reference])!=immutable:raise ValueError('input mutation')
         out.update(status='SHADOW_SCHEDULE_OBSERVED',shadow_schedule_text_generated=True,
                    abstract_waits=len(checked['waits']),text_wait_markers=len(result['waits']),wrapper_SDK_calls=1,

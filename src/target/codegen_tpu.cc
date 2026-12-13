@@ -35,6 +35,7 @@
 #include <cstdint>
 #include <limits>
 #include <functional>
+#include <exception>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -244,10 +245,69 @@ void CodeGenTileLangTPU::EnableRVShadow(
   EnableRVExplain();
 }
 
+void CodeGenTileLangTPU::EnableRVScopes(
+    const Map<String, String>& header, const Array<Map<String, String>>& actions) {
+  RV_SHADOW_REQUIRE(rv_shadow_ && rv_shadow_synthetic_tr_ && rv_shadow_mixed_ &&
+                    !rv_shadow_model_wait_ && rv_scope_entity_.empty());
+  for (auto key : {"version", "entity", "pool", "route", "count", "limit"})
+    RV_SHADOW_REQUIRE(header.count(key));
+  RV_SHADOW_REQUIRE_EQ(header.size(), 6U);
+  RV_SHADOW_REQUIRE_EQ(std::string(header.at("version")), "synthetic-scopes-v3");
+  RV_SHADOW_REQUIRE_EQ(std::string(header.at("pool")), std::string(rv_shadow_events_[0].at("pool")));
+  RV_SHADOW_REQUIRE_EQ(ShadowIndex(header.at("count"), 33), actions.size());
+  RV_SHADOW_REQUIRE_LE(actions.size(), ShadowIndex(header.at("limit"), 33));
+  RV_SHADOW_REQUIRE_EQ(actions.size() % 2, 0U);
+  rv_scope_entity_ = header.at("entity");
+  RV_SHADOW_REQUIRE_EQ(rv_scope_entity_.size(), 64U);
+  for (unsigned char c : rv_scope_entity_) RV_SHADOW_REQUIRE(std::isxdigit(c));
+  rv_scope_route_ = header.at("route");
+
+  // EnableRVShadow has validated each complete load/Add pair and the pool.
+  // A controlled pair needs an earlier drain and a separate following wait.
+  const auto& events = rv_shadow_events_;
+  std::vector<size_t> waits;
+  for (size_t i = 0; i < events.size(); ++i)
+    if (events[i].at("kind") == "wait") waits.push_back(i);
+  size_t previous = 0;
+  for (size_t j = 0; j < actions.size(); ++j) {
+    const auto& a = actions[j];
+    for (auto key : {"id", "kind", "group", "left", "right", "entity"})
+      RV_SHADOW_REQUIRE(a.count(key));
+    RV_SHADOW_REQUIRE_EQ(a.size(), 6U);
+    RV_SHADOW_REQUIRE_EQ(std::string(a.at("entity")), rv_scope_entity_);
+    RV_SHADOW_REQUIRE_EQ(ShadowIndex(a.at("id"), 32), j);
+    size_t g = ShadowIndex(a.at("group"), waits.size());
+    RV_SHADOW_REQUIRE(g > 0 && waits[g] == waits[g-1]+5);
+    bool open = j % 2 == 0;
+    RV_SHADOW_REQUIRE(open ? g > previous : g == previous);
+    RV_SHADOW_REQUIRE_EQ(std::string(a.at("kind")), open ? "open" : "close");
+    size_t right = open ? waits[g-1]+1 : waits[g];
+    RV_SHADOW_REQUIRE_EQ(ShadowIndex(a.at("left"), events.size()), right-1);
+    RV_SHADOW_REQUIRE_EQ(ShadowIndex(a.at("right"), events.size()), right);
+    rv_scope_boundaries_.push_back({right, g, open});
+    previous = g;
+  }
+}
+
+void CodeGenTileLangTPU::EmitRVScopeBoundary() {
+  if (rv_scope_cursor_ == rv_scope_boundaries_.size()) return;
+  const auto& boundary = rv_scope_boundaries_[rv_scope_cursor_];
+  if (boundary.right != rv_shadow_cursor_) return;
+  std::string kind = boundary.open ? "open" : "close";
+  PrintIndent();
+  stream << "__tilelang_shadow_scope_" << kind << "(" << rv_scope_cursor_ << ");\n";
+  RecordRVEvent({{"kind", "shadow_scope"}, {"action", kind},
+                 {"id", std::to_string(rv_scope_cursor_)}, {"entity", rv_scope_entity_},
+                 {"group", std::to_string(boundary.group)},
+                 {"right", std::to_string(rv_shadow_cursor_)}});
+  ++rv_scope_cursor_;
+}
+
 void CodeGenTileLangTPU::EmitRVShadowWaits() {
   while (rv_shadow_cursor_ < rv_shadow_events_.size() &&
          std::string(rv_shadow_events_[rv_shadow_cursor_].at("kind")) == "wait") {
     const auto& e = rv_shadow_events_[rv_shadow_cursor_];
+    EmitRVScopeBoundary();  // Last issue has returned.
     PrintIndent();
     if (rv_shadow_model_wait_) {
       // Reviewed model branch only: tag is ignored and engine 0 visits both
@@ -262,6 +322,7 @@ void CodeGenTileLangTPU::EmitRVShadowWaits() {
                      {"coverage", e.at("coverage")}, {"binding", "UNBOUND"}});
     }
     ++rv_shadow_cursor_;
+    EmitRVScopeBoundary();  // After the original marker, before the next operation.
   }
 }
 
@@ -830,7 +891,9 @@ void CodeGenTileLangTPU::VisitExpr_(const CallNode *op, std::ostream &os) {
   // many early-return paths below. No second codegen or global callback state.
   struct ObservationScope {
     std::function<void()> finish;
-    ~ObservationScope() { if (finish) finish(); }
+    ~ObservationScope() noexcept(false) {
+      if (finish && std::uncaught_exceptions() == 0) finish();
+    }
   } observation;
   if (rv_explain_ && op->op.same_as(builtin::call_extern()) &&
       !op->args.empty() && op->args[0].as<StringImmNode>()) {
@@ -1866,6 +1929,11 @@ void CodeGenTileLangTPU::AddFunction(const PrimFunc &f) {
   if (rv_shadow_) {
     // Do not accept hidden calls, loops or control flow in this finite outlet.
     size_t operations = 0, adds = 0;
+    const bool scoped = !rv_scope_entity_.empty();
+    std::ostringstream route;
+    std::set<int64_t> positions;
+    std::set<const VarNode*> group_vars;
+    size_t data_event = 0;
     std::set<const VarNode*> allocated, globals;
     std::set<const BufferNode*> declared, used;
     for (auto kv : f->buffer_map) globals.insert(kv.second->data.get());
@@ -1890,6 +1958,13 @@ void CodeGenTileLangTPU::AddFunction(const PrimFunc &f) {
             auto* b = d->buffer->shape[i].as<IntImmNode>();
             RV_SHADOW_REQUIRE(a && b && a->value == b->value && a->value > 0);
           }
+          if (scoped) {
+            auto field = f->attrs.GetAttr<PrimExpr>(tl::tpuv7::AddressAttrKey(n->buffer_var->name_hint));
+            RV_SHADOW_REQUIRE(field.defined());
+            const auto* pos = field.value().as<IntImmNode>();
+            RV_SHADOW_REQUIRE(pos && pos->value >= 0 && pos->value % 64 == 0);
+            RV_SHADOW_REQUIRE(positions.insert(pos->value).second);
+          }
           declared.insert(d->buffer.get());
           visit(d->body);
         } else {
@@ -1909,6 +1984,14 @@ void CodeGenTileLangTPU::AddFunction(const PrimFunc &f) {
         RV_SHADOW_REQUIRE_EQ(call->args.size(), add ? 4U : 3U);
         if (rv_shadow_mixed_) {
           RV_SHADOW_REQUIRE(in_sequence && call->dtype.is_handle());
+          if (scoped) {
+            RV_SHADOW_REQUIRE_LT(data_event, rv_shadow_events_.size());
+            const auto& entry = rv_shadow_events_[data_event];
+            RV_SHADOW_REQUIRE_EQ(std::string(entry.at("kind")), "configure");
+            size_t n = ShadowIndex(entry.at("source_ordinal"), rv_shadow_calls_.size());
+            RV_SHADOW_REQUIRE(rv_shadow_calls_[n].get() == call);
+            data_event += 2;
+          }
           int global_count = 0;
           int64_t tile[2] = {};
           for (size_t i = 1; i < call->args.size(); ++i) {
@@ -1928,6 +2011,14 @@ void CodeGenTileLangTPU::AddFunction(const PrimFunc &f) {
             } else {
               RV_SHADOW_REQUIRE(declared.count(b.get()));
               used.insert(b.get());
+              if (scoped) {
+                RV_SHADOW_REQUIRE(group_vars.insert(b->data.get()).second);
+                auto field = f->attrs.GetAttr<PrimExpr>(tl::tpuv7::AddressAttrKey(b->data->name_hint));
+                RV_SHADOW_REQUIRE(field.defined());
+                const auto* pos = field.value().as<IntImmNode>();
+                RV_SHADOW_REQUIRE(pos && positions.count(pos->value));
+                route << pos->value << ",";
+              }
             }
             for (int j = 0; j < 2; ++j) {
               auto* size = b->shape[j].as<IntImmNode>();
@@ -1942,12 +2033,25 @@ void CodeGenTileLangTPU::AddFunction(const PrimFunc &f) {
           }
           RV_SHADOW_REQUIRE_EQ(global_count, add ? 0 : 1);
           RV_SHADOW_REQUIRE(tile[0] * tile[1] <= 4096);
+          if (scoped) {
+            RV_SHADOW_REQUIRE(tile[0] == 4 && tile[1] == 32);
+            route << ";";
+            RV_SHADOW_REQUIRE_LT(data_event, rv_shadow_events_.size());
+            if (rv_shadow_events_[data_event].at("kind") == "wait") {
+              ++data_event;
+              group_vars.clear();
+            }
+          }
         }
         ++operations;
         if (add) ++adds;
       }
     };
     visit(f->body);
+    if (scoped) {
+      RV_SHADOW_REQUIRE_EQ(data_event, rv_shadow_events_.size());
+      RV_SHADOW_REQUIRE_EQ(route.str(), rv_scope_route_);
+    }
     RV_SHADOW_REQUIRE_EQ(operations, rv_shadow_calls_.size());
     RV_SHADOW_REQUIRE(!rv_shadow_mixed_ || (adds && adds < operations && used == declared));
   }
@@ -2127,6 +2231,7 @@ void CodeGenTileLangTPU::AddFunction(const PrimFunc &f) {
 
   if (rv_shadow_) {
     RV_SHADOW_REQUIRE_EQ(rv_shadow_cursor_, rv_shadow_events_.size());
+    RV_SHADOW_REQUIRE_EQ(rv_scope_cursor_, rv_scope_boundaries_.size());
     RV_SHADOW_REQUIRE_EQ(static_cast<size_t>(rv_task_index_), rv_shadow_calls_.size());
   }
   // Stable runtime wrapper shared by both device programming models.

@@ -53,6 +53,9 @@ public:
   void EnableRVShadow(const Array<Map<String, String>>& events,
                       const Array<PrimExpr>& source_calls, bool model_wait = false,
                       bool mixed = false, bool synthetic_tr = false);
+  // Description-only action stream, separate from the v2 event cursor.
+  void EnableRVScopes(const Map<String, String>& header,
+                      const Array<Map<String, String>>& actions);
   Array<Map<String, String>> RVEvents() const { return rv_events_; }
   void RecordRVEvent(Map<String, String> event);
 
@@ -252,6 +255,14 @@ private:
   Array<PrimExpr> rv_shadow_calls_;
   size_t rv_shadow_cursor_{0};
   void EmitRVShadowWaits();
+  struct ScopeBoundary {
+    size_t right, group;
+    bool open;
+  };
+  std::vector<ScopeBoundary> rv_scope_boundaries_;
+  std::string rv_scope_entity_, rv_scope_route_;
+  size_t rv_scope_cursor_{0};
+  void EmitRVScopeBoundary();
 };
 
 } // namespace codegen

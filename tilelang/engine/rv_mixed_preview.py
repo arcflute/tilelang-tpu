@@ -44,6 +44,11 @@ def _options(options):
                     from .rv_snapshot_check import validate
                     validate(options['snapshot_study'])
                     defaults['snapshot_study'] = None
+                    if 'scope_text' in options:
+                        from .rv_scope_text_check import VERSION
+                        if options['scope_text'] != VERSION or 'prefix_study' not in options:
+                            raise ValueError('V3 requires mixed prefix and scope requests')
+                        defaults['scope_text'] = None
     if (not isinstance(options, dict) or set(options) - set(defaults) !=
             {'scenario', 'budget', 'credits', 'reserved'}):
         raise ValueError('explicit synthetic scenario and resource bounds required')
@@ -462,13 +467,24 @@ def preview_safely(analysis, source, before, after, original, target, options, i
 
         root = roots() if 'execution_study' in cfg else None
         verified = {}
+        # Bounded local lifetime only. Never return a TVM handle or charge a
+        # second replay to recover a previously materialized assignment.
+        assigned = {}
 
         def attempt(row,trial=None):
             q = row['plan']
             spec = dict(program=p, plan=q, contract=c, context=ctx,
                         requirements=describe_storage_requirements(p,q,c,ctx,index,real),
                         placement={'budget':cfg['placement_budget']})
-            shadow = consume(analysis,source,before,after,original,target,spec,identity,_trial=trial)
+            key = (row['plan_digest'], None if trial is None else trial[2])
+            args = {}
+            if 'scope_text' in cfg:
+                def capture(module):
+                    if key in assigned:
+                        raise ValueError('duplicate assignment')
+                    assigned[key] = module
+                args['_capture'] = capture
+            shadow = consume(analysis,source,before,after,original,target,spec,identity,_trial=trial,**args)
             receipt = {'plan_digest':row['plan_digest'], 'shadow':shadow,
                        'requirements':spec['requirements'], 'status':'CHECK_FAILED'}
             if shadow['status']=='SHADOW_SCHEDULE_OBSERVED':
@@ -551,7 +567,6 @@ def preview_safely(analysis, source, before, after, original, target, options, i
                                    failure_domain=('hard_reservation_budget' if 'reservation_budget_exceeded' in errors
                                                    else 'bounded_separate_placement'))
             if root is not None and receipt['status'] == 'OBSERVED':
-                key = (row['plan_digest'], None if trial is None else trial[2])
                 verified[key] = digest(receipt)
             return receipt
 
@@ -644,6 +659,19 @@ def preview_safely(analysis, source, before, after, original, target, options, i
                         if verdict != 'MATCHED':
                             raise ValueError('snapshot control verification: '+verdict)
                         extra.update(snapshot=deepcopy(control_ir), snapshot_check=verdict)
+                        if 'scope_text' in cfg:
+                            if control_ir['status']=='CONDITIONAL':
+                                from . import rv_scope_text, rv_scope_text_check
+                                handle = assigned[row['plan_digest'], None if selected=='baseline' else selected]
+                                args = deepcopy((p,entity,export,prefix,model,control_ir))
+                                native = deepcopy(rv_scope_text.describe(handle,target,*args))
+                                status = rv_scope_text_check.check(
+                                    analysis,spec,entity,cfg,export,prefix,choice,control_ir,native)
+                                if status!='MATCHED':
+                                    raise ValueError('native scope verification: '+status)
+                                extra.update(native_scopes=native, scope_text_check=status)
+                            else:
+                                extra.update(scope_text_check='WITHHELD_'+control_ir['status'])
                     if roots() != root or not seal.matches(receipt, comparison, requested):
                         raise ValueError('stale execution study at export')
                     out.update(execution_choice=choice, execution_export=deepcopy(export), **extra)
