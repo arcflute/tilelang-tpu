@@ -116,7 +116,7 @@ def metrics(p, q, checked):
             'order':[[indices[n] for n in g['tasks']] for g in groups], 'versions':versions}
 
 
-def check_result(real, spec, result, ordinary, identity):
+def check_result(real, spec, result, ordinary, identity, *, _trial=None):
     """Cross-check actual observations by source, independently of the chooser."""
     bad = []
     def require(condition, why):
@@ -125,6 +125,9 @@ def check_result(real, spec, result, ordinary, identity):
     try:
         p,q,c,ctx,req = (spec[k] for k in ('program','plan','contract','context','requirements'))
         reject_permissions(result)
+        require(('address_trial' in result)==(_trial is not None), 'unscoped placement')
+        if _trial is not None:
+            require('placement_witness' in result and q.get('load_tr'), 'missing V2 baseline')
         source = real['lifecycle']
         resource = check_projection(source,p,c,ctx)
         from .rv_storage_requirements import check_storage_requirements
@@ -211,7 +214,14 @@ def check_result(real, spec, result, ordinary, identity):
                 initial = record['shadow_facts' if materialized else 'scheduled_facts']
                 if materialized:
                     _request_source(record,spec,index)
-                want, _ = _placements(record, initial, owners, limits, tags)
+                want, errors = _placements(record, initial, owners, limits, tags)
+                if not materialized and _trial is not None:
+                    from .rv_address_feedback_check import verify
+                    study, options, rank = _trial
+                    need(not errors and type(rank) is int and rank>=0 and
+                         wire_equal(result['address_trial'],dict(study=digest(study),rank=rank)),
+                         'invalid placement experiment')
+                    want = verify(study,options,problem,want,limits,initial,q)[rank]
                 require(wire_equal(want,offsets), 'placement selection differs from actual IR')
             require(geometry['status']==VALID, 'native geometry or reservation')
             require(wire_equal(record['address_check']['actual_addresses'],addresses) and
@@ -221,6 +231,11 @@ def check_result(real, spec, result, ordinary, identity):
             for unused in req['unused_local_entries']:
                 require(unused['binding'] not in restored['allocations'], 'phantom slot')
                 restored['allocations'][unused['binding']] = unused['allocation']
+            if rebound.get('load_tr'):
+                report = (ref['candidate_rebinding'] if materialized else record)['actual_native_by_binding']
+                names = ([t['name'] for t in p['tasks']] if materialized else af['source_tasks'])
+                decoded = record[stage+'_analysis']['lifecycle']['tasks']
+                need(set(report)=={u['binding'] for u in req['uses']}, 'native binding set')
             for u in req['uses']:
                 bid = u['binding']
                 native = plan['allocations'][bid]['native']
@@ -228,6 +243,13 @@ def check_result(real, spec, result, ordinary, identity):
                 require(native['address']==addresses[owner] and
                         native['bytes_per_lane']==problem['buffers'][owner]['size']
                         and native['envelope']=='all_lanes_conservative', 'native binding')
+                if rebound.get('load_tr'):
+                    source_arg = decoded[names.index(u['task'])]['accesses'][u['operand']]
+                    require(wire_equal(report[bid],source_arg['native']) and all(
+                        wire_equal(report[bid][k],native[k]) for k in (
+                            'address','bytes_per_lane','alignment','padding','layout','lanes',
+                            'bank_count','bank_bytes','banks_touched_per_lane_envelope','envelope')),
+                        'inconsistent V2 native binding observation')
                 width = problem['bank_size']
                 first = addresses[owner] // width
                 last = (addresses[owner]+problem['buffers'][owner]['size']-1) // width

@@ -67,7 +67,7 @@ def source_calls(module,facts,program):
     return [table[t['name']] for t in program['tasks']]
 
 
-def preview_safely(analysis,original_source,before,after,original_module,target,spec,source_identity=None):
+def preview_safely(analysis,original_source,before,after,original_module,target,spec,source_identity=None, *, _trial=None):
     """Default-off lower boundary; ordinary kernel_source is never replaced."""
     out={'kind':'RV_SHADOW_SCHEDULE_TEXT_UNBOUND_V1','status':'SHADOW_SCHEDULE_REJECTED',
          'shadow_event_order_applied':False,'shadow_schedule_text_generated':False,
@@ -151,6 +151,19 @@ def preview_safely(analysis,original_source,before,after,original_module,target,
             if out['reservation_check']['status']=='INVALID':raise ValueError('conservative reservation cannot fit')
             with tvm.transform.PassContext(config={'tl.AddressAssignEmitProblem':True,'tl.AddressAssignPolicy':'replay',
                    'tl.AddressAssignReplayAddresses':','.join(map(str,addresses))}):assigned=AssignTPUAddresses(scheduled,target)
+        if _trial is not None:
+            from .rv_address_feedback_check import verify
+            study, options, rank = _trial
+            if not mixed or not q.get('load_tr') or type(rank) is not int or rank < 0:
+                raise ValueError('address experiment requires V2')
+            addresses = verify(study,options,problem,addresses,limits,facts,q)[rank]
+            if sv.check_addresses(problem,addresses,facts,owners,limits)['status']!='VALID_UNDER_CONTRACT':
+                raise ValueError('address trial geometry')
+            out['address_trial'] = dict(study=digest(study),rank=rank)
+            with tvm.transform.PassContext(config={'tl.AddressAssignEmitProblem':True,
+                    'tl.AddressAssignPolicy':'replay',
+                    'tl.AddressAssignReplayAddresses':','.join(map(str,addresses))}):
+                assigned = AssignTPUAddresses(scheduled,target)
         actual_check=sv.check_native(assigned,owners,limits)
         out['address_check']=actual_check
         if actual_check['status']=='INVALID' or actual_check['actual_addresses']!=addresses:raise ValueError('actual native reservation rejected')

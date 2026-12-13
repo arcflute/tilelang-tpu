@@ -21,6 +21,10 @@ def _options(options):
                 'staged': False, 'adaptive': False, 'class_limits': None, 'prefer_load': False}
     if isinstance(options, dict) and 'descriptor_pool' in options:
         defaults['descriptor_pool'] = None
+        if 'address_study' in options:
+            from .rv_address_feedback import validate
+            validate(options['address_study'])
+            defaults['address_study'] = None
     if (not isinstance(options, dict) or set(options) - set(defaults) !=
             {'scenario', 'budget', 'credits', 'reserved'}):
         raise ValueError('explicit synthetic scenario and resource bounds required')
@@ -432,18 +436,18 @@ def preview_safely(analysis, source, before, after, original, target, options, i
                    ranking=[row['plan_digest'] for row in ordered],
                    duplicate_count=sum('equivalent_to' in row for row in rows))
 
-        def attempt(row):
+        def attempt(row,trial=None):
             q = row['plan']
             spec = dict(program=p, plan=q, contract=c, context=ctx,
                         requirements=describe_storage_requirements(p,q,c,ctx,index,real),
                         placement={'budget':cfg['placement_budget']})
-            shadow = consume(analysis,source,before,after,original,target,spec,identity)
+            shadow = consume(analysis,source,before,after,original,target,spec,identity,_trial=trial)
             receipt = {'plan_digest':row['plan_digest'], 'shadow':shadow,
                        'requirements':spec['requirements'], 'status':'CHECK_FAILED'}
             if shadow['status']=='SHADOW_SCHEDULE_OBSERVED':
                 if any('placement_witness' not in obj for obj in (shadow, shadow['storage_reference'])):
                     raise ValueError('missing live placement observation')
-                receipt['check'] = check_result(analysis,spec,shadow,source,identity)
+                receipt['check'] = check_result(analysis,spec,shadow,source,identity,_trial=trial)
                 if receipt['check']['status']==VALID:
                     receipt['status'] = 'OBSERVED'
                     receipt['measured'] = metrics(p,shadow['rebound_plan'],shadow['rebound_check']['plan_check'])
@@ -481,6 +485,11 @@ def preview_safely(analysis, source, before, after, original, target, options, i
                                         receipt['status'] = 'CHECK_FAILED'
                         else:
                             receipt['status'] = 'CHECK_FAILED'
+                    if 'address_study' in cfg and shadow['rebound_plan'].get('load_tr'):
+                        from .rv_address_feedback import mapping
+                        from .rv_address_feedback_check import verify_mapping
+                        receipt['actual_mapping'] = mapping(spec,shadow)
+                        verify_mapping(spec,shadow,receipt['actual_mapping'])
                     if actual['status'] == 'INVALID':
                         receipt['status'] = 'CHECK_FAILED'
             else:
@@ -516,6 +525,32 @@ def preview_safely(analysis, source, before, after, original, target, options, i
                 continue
             if receipt['status'] != 'OBSERVED':
                 raise ValueError('non-resource failure; no retry')
+            if 'address_study' in cfg:
+                from .rv_address_feedback import eligible, propose
+                from .rv_address_feedback_check import verify
+                options = cfg['address_study']
+                comparison = dict(trials=[], selected='baseline', reason='outside_v2_projection')
+                out['address_comparison'] = comparison
+                base = receipt['shadow']
+                if eligible(base):
+                    study = propose(base,row['plan'],options)
+                    comparison['study'] = study
+                    finalists = verify(study,options,base['native_problem'],base['actual_addresses'],
+                                       base['allocation_limits'],base['allocated_facts'],row['plan'])
+                    for rank,addresses in enumerate(finalists):
+                        trial = attempt(row,(study,options,rank))
+                        comparison['trials'].append(trial)
+                        if (trial['status']!='OBSERVED' or trial['shadow']['actual_addresses']!=addresses
+                                or trial['dependency_check']!='MATCHED'):
+                            raise ValueError('address experiment failed verification')
+                    comparison['reason'] = 'bounded_no_improvement'
+                    if finalists:
+                        if options['mode']=='history':
+                            comparison.update(selected=0,reason='synthetic_history_preference')
+                        else:
+                            comparison['reason']='no_address_credit_for_counter_or_unknown_mode'
+                from .rv_address_feedback_check import verify_choice
+                verify_choice(comparison,receipt,row['plan'],options)
             out['baseline_selected'] = row['pool']==0
             out.update(status='MIXED_SHADOW_OBSERVED', selected=row['plan_digest'],
                        shadow_event_order_applied=True, shadow_schedule_text_generated=True)

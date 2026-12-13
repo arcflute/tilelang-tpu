@@ -122,7 +122,10 @@ def check(real, spec, s, cfg, ledger, record):
     """Backward scan of actual IR operands. No forward table or mask helper."""
     from .rv_mixed_completion import decode
     try:
-        case = decode(real,spec,s,cfg)
+        from .rv_physical_leases import check as check_leases
+        if check_leases(real, spec, s, cfg, s['source_identity'], ledger)['status']!='MATCHED':
+            raise ValueError('unbound physical definitions')
+        case = decode(real, spec, s, cfg)
         header = _header(s,ledger)
         if not supported(s):
             if not wire_equal(record,dict(header,reason='outside_tile_projection')):
