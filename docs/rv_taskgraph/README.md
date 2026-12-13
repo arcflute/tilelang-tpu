@@ -281,3 +281,7 @@ issue samples through conditional read gates and checked layout selection.
 [M42–M44 verified decisions and local snapshots](M42_M44_LOCAL_SCOPES.md)
 covers input integrity, budget-aware shortlisting and independently checked
 synthetic control scopes on fixed Shadow plans.
+
+[M45–M47 mixed prefixes and native control observations](M45_M47_NATIVE_SCOPES.md)
+covers conditional wait obligations, capped address domains and the guarded
+native V3 observer.

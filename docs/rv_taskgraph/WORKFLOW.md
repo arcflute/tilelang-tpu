@@ -143,3 +143,11 @@ definitions, including metadata/stride dependencies, without treating a fresh
 hash as semantic admission. UNKNOWN commutation blocks the new native emitter;
 no analysis object is accepted by a model experiment API. Do not regenerate
 starting fixtures from the implementation being checked.
+
+For [M45–M47](M45_M47_NATIVE_SCOPES.md), run the writer, domain and scope
+reader unit fixtures independently of CPU integration. Verify the native
+library and its complete header dependency set before testing the isolated
+V3 observer. Preserve both protected outputs, the exact selected assignment,
+the pre-control safety check and all charged replay attempts. Check the
+ordinary kernel again after an injected failure. A diagnostic text must never
+be submitted to a build or execution path.
