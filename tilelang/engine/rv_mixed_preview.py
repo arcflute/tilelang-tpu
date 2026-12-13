@@ -462,6 +462,15 @@ def preview_safely(analysis, source, before, after, original, target, options, i
                         if receipt['staged']['status'] == VALID:
                             receipt['descriptor_use'] = lifetimes(
                                 real, shadow['rebound_plan'], receipt['staged']['case'], identity)
+                            if shadow['rebound_plan'].get('load_tr'):
+                                from . import rv_physical_leases as leases
+                                ledger = leases.describe(analysis, spec, shadow, identity,
+                                                         receipt['descriptor_use'])
+                                receipt['physical'] = ledger
+                                receipt['physical_check'] = leases.check(
+                                    analysis, spec, shadow, cfg, identity, ledger)
+                                if receipt['physical_check']['status'] != 'MATCHED':
+                                    receipt['status'] = 'CHECK_FAILED'
                         else:
                             receipt['status'] = 'CHECK_FAILED'
                     if actual['status'] == 'INVALID':
