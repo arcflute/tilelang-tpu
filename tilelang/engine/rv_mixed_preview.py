@@ -35,6 +35,10 @@ def _options(options):
                 if options['address_study']['mode'] != 'unknown':
                     raise ValueError('keep the reference placement neutral')
                 defaults['execution_study'] = None
+                if 'snapshot_study' in options:
+                    from .rv_snapshot_check import validate
+                    validate(options['snapshot_study'])
+                    defaults['snapshot_study'] = None
     if (not isinstance(options, dict) or set(options) - set(defaults) !=
             {'scenario', 'budget', 'credits', 'reserved'}):
         raise ValueError('explicit synthetic scenario and resource bounds required')
@@ -613,9 +617,19 @@ def preview_safely(analysis, source, before, after, original, target, options, i
                                   positions=artifact['actual_addresses'],
                                   allocated_ir=artifact['schedule_after_address'],
                                   protected_text=artifact['schedule_source'], execution_allowed=False)
+                    extra = {}
+                    if 'snapshot_study' in cfg:
+                        from . import rv_snapshot_scope, rv_snapshot_check
+                        model = cfg['snapshot_study']
+                        control_ir = rv_snapshot_scope.plan(deepcopy(entity), deepcopy(choice),
+                                                           deepcopy(model))
+                        verdict = rv_snapshot_check.check(entity, choice, model, control_ir)
+                        if verdict != 'MATCHED':
+                            raise ValueError('snapshot control verification: '+verdict)
+                        extra = dict(snapshot=deepcopy(control_ir), snapshot_check=verdict)
                     if roots() != root or not seal.matches(receipt, comparison, requested):
                         raise ValueError('stale execution study at export')
-                    out.update(execution_choice=choice, execution_export=deepcopy(export))
+                    out.update(execution_choice=choice, execution_export=deepcopy(export), **extra)
             out['baseline_selected'] = row['pool']==0
             out.update(status='MIXED_SHADOW_OBSERVED', selected=row['plan_digest'],
                        shadow_event_order_applied=True, shadow_schedule_text_generated=True)

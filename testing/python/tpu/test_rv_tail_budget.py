@@ -71,3 +71,9 @@ class TailBudget(unittest.TestCase):
             conditions = dict(comparable=True,delivered=True,enabled=True,normal=True,closed=True)
             conditions[k] = None
             self.assertEqual(X.relation(3,3,3,{},**conditions)[0],'UNKNOWN')
+
+    def test_limit_applies_even_outside_renamed_subset(self):
+        self.o.update(max_end=1)
+        with self.assertRaisesRegex(ValueError, 'end limit'):
+            V.verify_choice(dict(trials=[],selected='baseline',reason='outside_v2_projection'),
+                            dict(shadow=self.s), {}, self.o)

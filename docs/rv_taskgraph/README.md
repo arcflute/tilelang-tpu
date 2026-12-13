@@ -277,3 +277,7 @@ native replays on one fixed mixed plan.
 
 [M39–M41 execution dependencies](M39_M41_EXECUTION.md) follows independent
 issue samples through conditional read gates and checked layout selection.
+
+[M42–M44 verified decisions and local snapshots](M42_M44_LOCAL_SCOPES.md)
+covers input integrity, budget-aware shortlisting and independently checked
+synthetic control scopes on fixed Shadow plans.

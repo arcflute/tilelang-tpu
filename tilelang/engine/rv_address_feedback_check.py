@@ -173,6 +173,13 @@ def verify_choice(comparison, baseline, plan, options):
     from .rv_dependency_trace import supported
     reject_permissions(comparison)
     s = baseline['shadow']
+    if options.get('version') == 'synthetic-v2-address-study-v2':
+        end = options['max_end']
+        sizes = [b['size'] for b in s['native_problem']['buffers']]
+        addresses = s['actual_addresses']
+        need(len(addresses)==len(sizes) and (end is None or
+             (type(end) is int and all(a+b<=end for a,b in zip(addresses,sizes)))),
+             'reference outside synthetic end limit')
     selected = 'baseline'
     reason = 'outside_v2_projection'
     expected = {'trials','reason','selected'}
