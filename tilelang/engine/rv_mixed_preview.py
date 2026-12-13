@@ -471,6 +471,14 @@ def preview_safely(analysis, source, before, after, original, target, options, i
                                     analysis, spec, shadow, cfg, identity, ledger)
                                 if receipt['physical_check']['status'] != 'MATCHED':
                                     receipt['status'] = 'CHECK_FAILED'
+                                else:
+                                    from . import rv_dependency_trace as dep
+                                    trace = dep.analyze(shadow, ledger, receipt['staged']['case'])
+                                    receipt['dependency'] = trace
+                                    receipt['dependency_check'] = dep.check(
+                                        analysis, spec, shadow, cfg, ledger, trace)
+                                    if receipt['dependency_check']=='INVALID':
+                                        receipt['status'] = 'CHECK_FAILED'
                         else:
                             receipt['status'] = 'CHECK_FAILED'
                     if actual['status'] == 'INVALID':
