@@ -291,3 +291,7 @@ binding, per-value address equalities and read-only instance association.
 
 [M51–M53 ordered comparisons](M51_M53_ORDER.md) covers the control-free
 request, guarded source reference, serial order and one preconfigured pair.
+
+[M54–M56 serial descriptor comparison](M54_M56_DESCRIPTOR.md) separates
+the first prefetch's register assignment from its issue and wait positions.
+The new native description requires an explicit synthetic request.

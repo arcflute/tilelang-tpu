@@ -167,3 +167,11 @@ native byte ranges with the verified views, configurations and issues,
 then replay ordered values and both read gates. Preserve the unconditional
 guard on every diagnostic. Test direct native refusal, a coordinated
 receipt mutation and valid recovery in one process.
+
+For [M54–M56](M54_M56_DESCRIPTOR.md), use the compiler-only descriptor
+fixture after the ordered study regression. Retain the original role
+receipt, independent address charges and allocated IR. Compare both
+register arguments and every wait prefix. A V2 with multiple paired
+groups cannot serve as the single-boundary comparison. Keep offline
+module fingerprints, task-level fault projections and instance
+observations in separate records. Never route a description into a build.
