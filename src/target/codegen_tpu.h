@@ -269,6 +269,8 @@ private:
   void EmitRVScopeBoundary();
 
   bool rv_reference_{false}, rv_order_{false};
+  // Retaining a pool register does not imply deferred issue or a merged wait.
+  int rv_rename_rank_{-1};
   int rv_pair_rank_{-1};
   size_t rv_order_offset_{0};
   std::vector<int> rv_order_waits_;

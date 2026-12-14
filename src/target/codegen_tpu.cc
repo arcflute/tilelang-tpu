@@ -354,10 +354,11 @@ void CodeGenTileLangTPU::EnableRVOrder(const Map<String, String>& header,
   RV_SHADOW_REQUIRE(rv_shadow_synthetic_tr_ && rv_shadow_mixed_ && !rv_shadow_model_wait_);
   RV_SHADOW_REQUIRE(!rv_order_ && rv_scope_entity_.empty() && header.size() == 4);
   for (const char* k : {"version", "pool", "variant", "route"}) RV_SHADOW_REQUIRE(header.count(k));
-  RV_SHADOW_REQUIRE(header.at("version") == "rv-order-v1");
+  const bool serial_tr = header.at("variant") == "S_desc";
+  RV_SHADOW_REQUIRE(header.at("version") == (serial_tr ? "rv-order-v2" : "rv-order-v1"));
   RV_SHADOW_REQUIRE(header.at("pool") == rv_shadow_events_[0].at("pool"));
   bool grouped = header.at("variant") == "G_pre";
-  RV_SHADOW_REQUIRE(grouped || header.at("variant") == "S_order");
+  RV_SHADOW_REQUIRE(serial_tr || grouped || header.at("variant") == "S_order");
   RV_SHADOW_REQUIRE_EQ(instructions.size(), rv_shadow_calls_.size());
   size_t cursor = 0, event = 0;
   std::string prefix;
@@ -372,12 +373,15 @@ void CodeGenTileLangTPU::EnableRVOrder(const Map<String, String>& header,
     cursor += 2;
     bool old_end = rv_shadow_events_[cursor].at("kind") == "wait";
     if (old_end) ++cursor;
-    bool first = grouped && !old_end && rv_pair_rank_ < 0;
+    // EnableRVShadow has checked the original paired load, source span and pool.
+    const bool keep = (grouped || serial_tr) && !old_end && rv_rename_rank_ < 0;
+    if (keep) rv_rename_rank_ = static_cast<int>(i);
+    const bool first = grouped && keep;
     if (first) rv_pair_rank_ = static_cast<int>(i);
     const bool last = rv_pair_rank_ >= 0 && static_cast<int>(i) == rv_pair_rank_ + 1;
-    RV_SHADOW_REQUIRE(row.at("step") == (first ? "prepare" : last ? "join" : "single"));
+    RV_SHADOW_REQUIRE(row.at("step") == (first ? "prepare" : last ? "join" : keep ? "rename" : "single"));
     size_t tr = ShadowIndex(e.at("load_tr"), 32);
-    RV_SHADOW_REQUIRE_EQ(ShadowIndex(row.at("tr"), 32), first ? tr : tr ? 9U : 0U);
+    RV_SHADOW_REQUIRE_EQ(ShadowIndex(row.at("tr"), 32), keep ? tr : tr ? 9U : 0U);
     if (i) prefix += ",";
     prefix += std::string(e.at("source_ordinal"));
     event += 2;
@@ -386,6 +390,7 @@ void CodeGenTileLangTPU::EnableRVOrder(const Map<String, String>& header,
     rv_order_waits_.push_back(first ? -1 : static_cast<int>(event++));
   }
   RV_SHADOW_REQUIRE(cursor == rv_shadow_events_.size() && (!grouped || rv_pair_rank_ >= 0));
+  RV_SHADOW_REQUIRE(!serial_tr || (rv_rename_rank_ >= 0 && rv_pair_rank_ < 0));
   rv_scope_route_ = header.at("route");
   rv_order_ = true;
 }
@@ -1112,7 +1117,7 @@ void CodeGenTileLangTPU::VisitExpr_(const CallNode *op, std::ostream &os) {
       RV_SHADOW_REQUIRE_EQ(ShadowIndex(e.at("node_index"), 32), static_cast<size_t>(rv_task_index_ - 1));
       if (rv_shadow_synthetic_tr_) {
         rv_shadow_load_tr_ = static_cast<int>(ShadowIndex(e.at("load_tr"), 32));
-        if (rv_order_ && rv_task_index_ - 1 != rv_pair_rank_) rv_shadow_load_tr_ = 9;
+        if (rv_order_ && rv_task_index_ - 1 != rv_rename_rank_) rv_shadow_load_tr_ = 9;
       }
       rv_shadow_cursor_ += 2;
     }

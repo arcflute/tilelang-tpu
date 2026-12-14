@@ -12,12 +12,12 @@ import re
 from .rv_contracts import digest
 from .rv_mapping_types import wire_equal
 from .rv_native_facts import read_assignment, need
-from .rv_order_check import VERSION, CLOSED
+from .rv_order_check import VERSION, CLOSED, DESCRIPTOR_VERSION
 from .rv_shadow_schedule_check import MIXED_GUARD
 
 
 def _groups(case, variant):
-    need(variant in ('G_pre','S_order') and case['profile']=='P0', 'unsupported comparison')
+    need(variant in ('G_pre','S_order','S_desc') and case['profile']=='P0', 'unsupported comparison')
     grouped = variant=='G_pre'
     out = []
     for group in case['groups']:
@@ -62,6 +62,21 @@ def inspect(shadow, original, header, rows, native):
          and base.startswith(MIXED_GUARD) and text.isascii(), 'guarded ASCII required')
     order = [i for group in case['groups'] for i in group]
     groups = _groups(case, header['variant'])
+    retained = None
+    version = VERSION
+    if header['variant'] == 'S_desc':
+        version = DESCRIPTOR_VERSION
+        # Use the physical instructions and the old drain boundaries, not a proposed row.
+        reg = spare(case['descriptor_pool'])
+        need(type(reg) is int, 'unavailable local descriptor')
+        first = next((g for g in original['groups'] if len(g) > 1), None)
+        need(first and len(first) == 2, 'missing original pair')
+        load, add = (original['issued'][i] for i in first)
+        need(load['kind'] == 'load' and add['kind'] == 'add'
+             and _register(load, True) == str(reg)
+             and not set(load['fields']).intersection(add['fields'])
+             and load['dest'] not in add['reads'] + [add['dest']], 'wrong physical pair')
+        retained = first[0]
     conf = [e for e in shadow['native_descriptor'] if e['kind']=='configure']
     facts = shadow['allocated_facts']
     problem, pos = read_assignment(shadow['schedule_after_address'],facts,
@@ -71,7 +86,7 @@ def inspect(shadow, original, header, rows, native):
          and len(order)<=32, 'assignment shape')
     route = ''.join(''.join(str(pos[a['owner']])+',' for a in op['accesses']
                             if a['space']=='LMEM')+';' for op in facts['operations'])
-    need(wire_equal(header,dict(variant=header['variant'],version=VERSION,route=route,
+    need(wire_equal(header,dict(variant=header['variant'],version=version,route=route,
                                pool=conf[0]['pool'])), 'assignment routing')
     fn = facts['function']
     start = text.index('void '+fn+'(')
@@ -122,7 +137,7 @@ def inspect(shadow, original, header, rows, native):
             config = templates[k][1]
             actual = segment(k,'configure',len(config))
             if op['kind']=='load':
-                _check_load(op,_register(op,pair),config,actual)
+                _check_load(op,_register(op,pair or order[k] == retained),config,actual)
             else:
                 need(actual==config,'changed descriptor or numeric mode')
             for key,payload in op['fields'].items():
@@ -132,7 +147,7 @@ def inspect(shadow, original, header, rows, native):
             events.append(['configure',order[k]])
         for k,op in zip(ids,ops):
             line, = segment(k,'issue',1)
-            reg = _register(op,pair)
+            reg = _register(op,pair or order[k] == retained)
             if op['kind']=='load':
                 need(line=='  rvt_dma_ld('+reg+', 32);\n','load issue')
             else:
@@ -144,7 +159,7 @@ def inspect(shadow, original, header, rows, native):
                 held[key].append(len(events)-1)
             last = k==ids[-1]
             expected_rows.append(dict(rank=str(k),source=str(i),span=conf[k]['span'],
-                tr=reg,step=('single' if not pair else 'join' if last else 'prepare'),
+                tr=reg,step=('rename' if i == retained else 'single' if not pair else 'join' if last else 'prepare'),
                 wait=str(len(events)) if last else '-',
                 prefix=','.join(map(str,seq)) if last else ''))
         marker = len(events)
@@ -157,7 +172,7 @@ def inspect(shadow, original, header, rows, native):
          and len(events)<=128 and text.count('rvt_sync_i(')==1, 'instruction, drain or wrapper')
     _observations(native['events'],emitted,observations,case,order,fn)
     case.update(groups=groups,prefixes=prefixes)
-    if header['variant']=='S_order':
+    if header['variant'] in ('S_order', 'S_desc'):
         case['credits'] = 1
     from .rv_order_values import values
     flow = values(shadow,case)
@@ -188,7 +203,7 @@ def _observations(log, v2, spans, case, order, fn):
 
 
 def verify(real,spec,cfg,anchor,label,root,v):
-    from .rv_mixed_completion import decode, gated
+    from .rv_mixed_completion import decode, gated, serial_descriptor
     from .rv_execution_check import reference
     r = anchor['trial']
     shadow = r['shadow']
@@ -203,7 +218,8 @@ def verify(real,spec,cfg,anchor,label,root,v):
         checks.extend([('before_reads',pairs,'read'),('publish_only',pairs,'publish')])
     results = {}
     for name,edges,gate in checks:
-        stage = gated(case,edges,gate,prepare=prepared)
+        stage = (serial_descriptor(case, old) if label == 'S_desc' else
+                 gated(case,edges,gate,prepare=prepared))
         need(stage['status']=='VALID_UNDER_CONTRACT' and stage['exhaustive'] and stage['terminals']
              and stage['distinct_outputs']==1 and stage['atomic']['status']=='ATOMIC_FULL_DRAIN_ONLY',
              'incomplete safety proof')

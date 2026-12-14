@@ -9,6 +9,7 @@ from .rv_mapping_types import wire_equal
 from .rv_native_facts import need
 
 VERSION = 'rv-order-v1'
+DESCRIPTOR_VERSION = 'rv-order-v2'
 REF_GUARD = '#error TILELANG_RV_SERIAL_REFERENCE_DO_NOT_COMPILE\n'
 CLOSED = dict(execution_allowed=False, SDK_wait_binding='UNBOUND', H=0,
               real_kernel='UNKNOWN', host='UNPROVEN', domain='synthetic_test')
@@ -17,6 +18,10 @@ CLOSED = dict(execution_allowed=False, SDK_wait_binding='UNBOUND', H=0,
 GUARDS = ('prior_drain', 'numeric_state_disjoint', 'issue_preserves_prepared',
           'exclusive_descriptors', 'stable_views', 'normal_acceptance_and_progress',
           'complete_visible_released', 'credit_return')
+
+
+SERIAL_GUARDS = ('prior_drain', 'exclusive_descriptors', 'stable_views',
+                 'normal_acceptance_and_progress', 'complete_visible_released', 'credit_return')
 
 
 def validate(cfg):
@@ -30,6 +35,16 @@ def validate(cfg):
          'ordered studies require separate P0 and no control request')
     validate_roles(cfg.get('role_study'))
     req = cfg['order_study']
+    if type(req) is dict and req.get('version') == DESCRIPTOR_VERSION:
+        from .rv_descriptor_check import spare
+        route = req.get('route')
+        need(route in ('descriptor', 'compare') and spare(cfg.get('descriptor_pool')) is not None,
+             'serial descriptor scope')
+        guards = SERIAL_GUARDS if route == 'descriptor' else GUARDS
+        need(wire_equal(req, dict(version=DESCRIPTOR_VERSION, domain='synthetic_test',
+                                  route=route, assumptions=dict.fromkeys(guards, True))),
+             'serial descriptor assumptions')
+        return
     need(type(req) is dict and req.get('route') in ('reference','serial','first'),
          'ordered study route')
     expected = dict(version=VERSION, domain='synthetic_test', route=req['route'])
@@ -64,7 +79,7 @@ def reference(ordinary, observed, program):
     return len(ops)*repeats
 
 
-def audit(real, spec, cfg, images, ordinary, identity, anchor, observed):
+def audit(real, spec, cfg, images, ordinary, identity, anchor, observed, *, role_inputs=None):
     try:
         validate(cfg)
         from .rv_mixed_check import check_projection
@@ -77,6 +92,17 @@ def audit(real, spec, cfg, images, ordinary, identity, anchor, observed):
         need('snapshot' not in anchor and 'native' not in anchor, 'borrowed control')
         if 'trial' in anchor:
             need(anchor['control']=='NOT_REQUESTED', 'control state')
+        if cfg['order_study']['version'] == DESCRIPTOR_VERSION:
+            # Root inputs belong to the caller. A re-signed descriptor receipt
+            # cannot supply its own budget or original assignment.
+            from .rv_role_layout_check import audit as check_role
+            from .rv_execution_check import check as check_stage
+            need(type(role_inputs) is tuple and len(role_inputs) == 4, 'missing role inputs')
+            need(check_role(real, spec, cfg, *role_inputs, anchor) == 'MATCHED',
+                 'serial descriptor allocation')
+            trial = anchor['trial']
+            need(check_stage(real, spec, trial, cfg, trial['conditional']) == 'MATCHED',
+                 'serial descriptor source stages')
         ref = observed['reference']
         reference(ordinary,ref,spec['program'])
         baseline = deepcopy(real['emission_events'])
@@ -86,19 +112,25 @@ def audit(real, spec, cfg, images, ordinary, identity, anchor, observed):
                 event['emitted_c'] += line[:len(line)-len(line.lstrip())]+'rvt_sync_i(0xdeadbeef, 0);\n'
         need(set(ref)=={'source','events'} and wire_equal(ref['events'],baseline),
              'reference event drift')
-        want = dict(CLOSED, version=VERSION, control='NOT_REQUESTED', reference=ref,
+        want = dict(CLOSED, version=cfg['order_study']['version'], control='NOT_REQUESTED', reference=ref,
                     root=digest([cfg,anchor,ordinary,identity,images[2]]))
         if cfg['order_study']['route']!='reference':
             need('trial' in anchor, 'role assignment required')
             from .rv_order_text_check import verify
             trial = anchor['trial']
             need(wire_equal(trial['shadow']['source_identity'],identity), 'compiler identity')
-            for label in ('S_order','G_pre'):
-                if label=='G_pre' and cfg['order_study']['route']!='first':
-                    break
+            labels = ['S_order']
+            if want['version'] == DESCRIPTOR_VERSION:
+                labels.append('S_desc')
+            if cfg['order_study']['route'] in ('first', 'compare'):
+                labels.append('G_pre')
+            for label in labels:
                 v = observed[label]
                 verify(real,spec,cfg,anchor,label,want['root'],v)
                 want[label] = v
+            if 'S_desc' in labels:
+                from .rv_order_delta import contrast
+                want['contrast'] = contrast(anchor, want)
         return 'MATCHED' if wire_equal(observed,want) else 'INVALID'
     except (ValueError, StopIteration, IndexError, TypeError, KeyError, AttributeError, RecursionError):
         return 'INVALID'

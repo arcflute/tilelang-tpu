@@ -110,9 +110,24 @@ TVM_REGISTER_GLOBAL("target.describe.tilelang_rv_order_v1")
     .set_body_typed([](IRModule mod, Target target, String image,
                        Array<Map<String, String>> original, Array<PrimExpr> calls,
                        Map<String, String> header, Array<Map<String, String>> instructions) {
-      if (mod->functions.size() != 1U || !(*mod->functions.begin()).second.as<PrimFuncNode>() ||
+      if (!header.count("version") || header.at("version") != "rv-order-v1" ||
+          mod->functions.size() != 1U || !(*mod->functions.begin()).second.as<PrimFuncNode>() ||
           SaveJSON(mod) != std::string(image))
         throw std::invalid_argument("invalid RV shadow input: assigned module");
+      return BuildTileLangTPUObserved(mod, target, true, NullOpt, original, calls,
+                                     false, true, true, NullOpt, instructions, false, header);
+    });
+
+// Keep the first independent prefetch's synthetic TR with one wait per task.
+TVM_REGISTER_GLOBAL("target.describe.tilelang_rv_serial_descriptor_v1")
+    .set_body_typed([](IRModule mod, Target target, String image,
+                       Array<Map<String, String>> original, Array<PrimExpr> calls,
+                       Map<String, String> header, Array<Map<String, String>> instructions) {
+      if (!header.count("version") || header.at("version") != "rv-order-v2" ||
+          !header.count("variant") || header.at("variant") != "S_desc" ||
+          mod->functions.size() != 1U || !(*mod->functions.begin()).second.as<PrimFuncNode>() ||
+          SaveJSON(mod) != std::string(image))
+        throw std::invalid_argument("invalid RV serial descriptor request");
       return BuildTileLangTPUObserved(mod, target, true, NullOpt, original, calls,
                                      false, true, true, NullOpt, instructions, false, header);
     });

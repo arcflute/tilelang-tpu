@@ -52,7 +52,7 @@ def _reference(case):
     return nodes, uses, outputs
 
 
-def _validate(c):
+def _validate(c, *, retained=None):
     n = len(c['source'])
     ops = c['issued']
     _require(0 < n <= 32 and len(ops) == n, 'task count')
@@ -79,7 +79,7 @@ def _validate(c):
             reg = spare(c['descriptor_pool'])
             _require(c['profile'] == 'P0', 'nonconservative descriptor model')
             paired = any(len(g)==2 and g[0]==i and ops[g[1]]['kind']=='add' for g in c['groups'])
-            if paired and kind == 'load' and reg:
+            if (paired or i == retained) and kind == 'load' and reg:
                 expected = {'GR32', 'TR'+str(reg)}
                 _require(op['fields']['TR'+str(reg)][0] == str(reg), 'load register value')
         _require(set(op['fields']) == expected, 'partial configuration')
@@ -366,6 +366,48 @@ def explore(case, *, weaken=None, credit_at_publish=False, history=False,
         return _explore(case, weaken, credit_at_publish, history, max_states, max_transitions, seconds)
     except (AttributeError, IndexError, KeyError, TypeError, ValueError, RecursionError) as exc:
         return {'status': 'INVALID', 'reason': str(exc)}
+
+
+def serial_descriptor(case, original):
+    """One outstanding task. Keep only the first original pair's load descriptor."""
+    try:
+        _validate(original)
+        groups = original['groups']
+        pair = next((g for g in groups if len(g) == 2), None)
+        _require(pair and original['profile'] == 'P0' and original['credits'] == 2
+                 and 'descriptor_pool' in original, 'original descriptor group')
+        a, b = (original['issued'][i] for i in pair)
+        _require(a['kind'] == 'load' and b['kind'] == 'add'
+                 and a['dest'] not in b['reads'] + [b['dest']]
+                 and not set(a['fields']).intersection(b['fields']), 'dependent descriptor')
+        order = [[i] for group in groups for i in group]
+        # Only later prefetch destinations change back to the serial ABI.
+        # The event explorer does not itself consume shape, binding or byte metadata.
+        from copy import deepcopy
+        from .rv_descriptor_check import spare
+        reg = spare(original['descriptor_pool'])
+        _require(reg and wire_equal(original['shape'], [4, 32]), 'descriptor pool or shape')
+        expected = deepcopy(original)
+        issued = [g[0] for g in order]
+        expected.update(groups=order, prefixes=[issued[:k+1] for k in range(len(issued))],
+                        credits=1)
+        for group in groups:
+            if len(group) == 1 or group == pair:
+                continue
+            op = expected['issued'][group[0]]
+            _require(op['kind'] == 'load' and original['issued'][group[1]]['kind'] == 'add',
+                     'unsupported original pair')
+            args = op['fields'].pop('TR'+str(reg))
+            desc = op['descriptors'][1]
+            _require(desc['register'] == 'TR'+str(reg) and wire_equal(desc['descriptor_args'], args),
+                     'original load arguments')
+            op['fields']['TR9'] = ['9', *args[1:]]
+            desc.update(register='TR9', descriptor_args=op['fields']['TR9'][:])
+        _require(wire_equal(case, expected), 'changed serial assignment or payload')
+        _validate(case, retained=pair[0])
+        return _explore(case, None, False, False, 100000, 1000000, 30, gate=('read', []))
+    except (AttributeError, KeyError, TypeError, ValueError, IndexError, RecursionError) as exc:
+        return dict(status='INVALID', reason=str(exc))
 
 
 def gated(case, edges, boundary, *, max_states=100000, max_transitions=1000000, seconds=30,

@@ -747,7 +747,8 @@ def preview_safely(analysis, source, before, after, original, target, options, i
                                 if (digest([anchor, view, extra, choice, export, charges]) != frozen
                                         or rv_order_check.audit(
                                             analysis, spec, cfg, out['source_IR'], source,
-                                            identity, anchor, variants) != 'MATCHED'):
+                                            identity, anchor, variants,
+                                            role_inputs=(view, receipt, choice, comparison)) != 'MATCHED'):
                                     raise ValueError('invalid ordered comparison')
                                 extra['ordered'] = deepcopy(variants)
                     if roots() != root or not seal.matches(receipt, comparison, requested):
