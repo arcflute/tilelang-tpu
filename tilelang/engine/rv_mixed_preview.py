@@ -44,6 +44,13 @@ def _options(options):
                     from .rv_order_check import validate
                     validate(options)
                     defaults.update(order_study=None, load_reference=None, role_study=None)
+                    if 'layout_study' in options:
+                        from .rv_order_layout_check import VERSION as layout_version
+                        from .rv_order_check import DESCRIPTOR_VERSION
+                        if (options['layout_study'] != layout_version
+                                or options['order_study']['version'] != DESCRIPTOR_VERSION):
+                            raise ValueError('invalid serial layout request')
+                        defaults['layout_study'] = None
                 if 'snapshot_study' in options:
                     from .rv_snapshot_check import validate
                     validate(options['snapshot_study'])
@@ -657,6 +664,9 @@ def preview_safely(analysis, source, before, after, original, target, options, i
                     if 'prefix_study' in cfg:
                         from . import rv_mixed_prefix, rv_mixed_prefix_check
                         if 'sampling' not in entity:
+                            if 'layout_study' in cfg:
+                                out['serial_layout'] = dict(status='UNSUPPORTED',
+                                    reason='no checked V2 pair', execution_allowed=False)
                             raise ValueError('mixed prefix requires checked V2')
                         spec = dict(program=p, plan=row['plan'], contract=c, context=ctx,
                                     requirements=entity['requirements'],
@@ -737,7 +747,11 @@ def preview_safely(analysis, source, before, after, original, target, options, i
                                                          comparison,anchor) != 'MATCHED':
                                 raise ValueError('role comparison failed independent verification')
                             extra['role_comparison'] = deepcopy(anchor)
-                            if 'order_study' in cfg:
+                            if 'layout_study' in cfg and 'trial' not in anchor:
+                                extra['serial_layout'] = dict(
+                                    status='BOUNDED' if anchor['status']=='BOUNDED' else 'UNSUPPORTED',
+                                    reason='no role assignment', execution_allowed=False)
+                            elif 'order_study' in cfg:
                                 from . import rv_order, rv_order_check
                                 key = (row['plan_digest'], 'role')
                                 frozen = digest([anchor, view, extra, choice, export, charges])
@@ -751,9 +765,15 @@ def preview_safely(analysis, source, before, after, original, target, options, i
                                             role_inputs=(view, receipt, choice, comparison)) != 'MATCHED'):
                                     raise ValueError('invalid ordered comparison')
                                 extra['ordered'] = deepcopy(variants)
+                                if 'layout_study' in cfg:
+                                    extra['serial_layout'] = _layout(
+                                        target, spec, anchor, variants, cfg)
                     if roots() != root or not seal.matches(receipt, comparison, requested):
                         raise ValueError('stale execution study at export')
                     out.update(execution_choice=choice, execution_export=deepcopy(export), **extra)
+            if 'layout_study' in cfg and 'serial_layout' not in out:
+                out['serial_layout'] = dict(status='UNSUPPORTED', execution_allowed=False,
+                                            reason='no checked role pair')
             out['baseline_selected'] = row['pool']==0
             out.update(status='MIXED_SHADOW_OBSERVED', selected=row['plan_digest'],
                        shadow_event_order_applied=True, shadow_schedule_text_generated=True)
@@ -763,3 +783,29 @@ def preview_safely(analysis, source, before, after, original, target, options, i
     except Exception as exc:
         out['diagnostics'].append(type(exc).__name__+': '+str(exc))
     return deepcopy(out)
+
+
+def _layout(target, spec, anchor, ordered, cfg):
+    # A failed contrast cannot displace a verified role assignment.
+    from . import rv_order_layout, rv_order_layout_check
+    from .rv_order_check import CLOSED
+    charge = dict(restored=0, replays=0, native=0)
+    inputs = spec, anchor, ordered, cfg
+    budget = anchor['replays']
+    out = dict(CLOSED, version=rv_order_layout_check.VERSION, charges=charge)
+    if budget >= 4 or anchor['study']['limited']:
+        return dict(out, status='BOUNDED', reason='placement budget')
+    try:
+        local = deepcopy(inputs)
+        native = []
+        result = rv_order_layout.describe(target, *local, charge, native.append)
+        if native != [digest(result['material'])]:
+            raise ValueError('changed serial native evidence')
+        if digest(local) != digest(inputs) or charge != dict(restored=1, replays=1, native=1):
+            raise ValueError('serial layout inputs changed')
+        rv_order_layout_check.audit(*inputs, result)
+        return dict(out, status='OBSERVED', result=deepcopy(result))
+    except TimeoutError as exc:
+        return dict(out, status='BOUNDED', reason=str(exc))
+    except Exception as exc:
+        return dict(out, status='INVALID', reason=type(exc).__name__+': '+str(exc))

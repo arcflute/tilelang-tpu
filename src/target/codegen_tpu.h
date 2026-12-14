@@ -52,7 +52,8 @@ public:
   // Non-executable, bounded event text. No SDK wait binding or runtime export.
   void EnableRVShadow(const Array<Map<String, String>>& events,
                       const Array<PrimExpr>& source_calls, bool model_wait = false,
-                      bool mixed = false, bool synthetic_tr = false);
+                      bool mixed = false, bool synthetic_tr = false,
+                      bool serial_layout = false);
   // Description-only action stream, separate from the v2 event cursor.
   void EnableRVScopes(const Map<String, String>& header,
                       const Array<Map<String, String>>& actions);

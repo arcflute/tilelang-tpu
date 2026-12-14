@@ -33,7 +33,7 @@ Map<String, ObjectRef> BuildTileLangTPUObserved(IRModule mod, Target target, boo
     Array<PrimExpr> source_calls = {}, bool model_wait = false, bool mixed = false,
     bool synthetic_tr = false, Optional<Map<String, String>> scope = NullOpt,
     Array<Map<String, String>> actions = {}, bool reference = false,
-    Optional<Map<String, String>> order = NullOpt) {
+    Optional<Map<String, String>> order = NullOpt, bool serial_layout = false) {
   bool output_ssa = false;
   tl::tpu::TargetSelection selection =
       tl::tpu::ResolveTarget(target, "TileLang TPU codegen");
@@ -44,7 +44,8 @@ Map<String, ObjectRef> BuildTileLangTPUObserved(IRModule mod, Target target, boo
     cg.EnableRVExplain();
   }
   if (draft.defined()) cg.EnableRVDraft(draft.value());
-  if (shadow.defined()) cg.EnableRVShadow(shadow.value(), source_calls, model_wait, mixed, synthetic_tr);
+  if (shadow.defined()) cg.EnableRVShadow(shadow.value(), source_calls, model_wait, mixed,
+                                           synthetic_tr, serial_layout);
   if (scope.defined()) cg.EnableRVScopes(scope.value(), actions);
   if (order.defined()) cg.EnableRVOrder(order.value(), actions);
 
@@ -116,6 +117,20 @@ TVM_REGISTER_GLOBAL("target.describe.tilelang_rv_order_v1")
         throw std::invalid_argument("invalid RV shadow input: assigned module");
       return BuildTileLangTPUObserved(mod, target, true, NullOpt, original, calls,
                                      false, true, true, NullOpt, instructions, false, header);
+    });
+
+// Source order on a separately replayed assignment. No launch counterpart.
+TVM_REGISTER_GLOBAL("target.describe.tilelang_rv_serial_layout_v1")
+    .set_body_typed([](IRModule mod, Target target, String image,
+                       Array<Map<String, String>> original, Array<PrimExpr> calls,
+                       Map<String, String> header, Array<Map<String, String>> instructions) {
+      if (!header.count("version") || header.at("version") != "rv-serial-layout-v1" ||
+          !header.count("variant") || header.at("variant") != "S_layout" ||
+          mod->functions.size() != 1U || !(*mod->functions.begin()).second.as<PrimFuncNode>() ||
+          SaveJSON(mod) != std::string(image))
+        throw std::invalid_argument("invalid RV serial layout input");
+      return BuildTileLangTPUObserved(mod, target, true, NullOpt, original, calls,
+                                     false, true, true, NullOpt, instructions, false, header, true);
     });
 
 // Keep the first independent prefetch's synthetic TR with one wait per task.

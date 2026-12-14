@@ -175,7 +175,8 @@ void CodeGenTileLangTPU::EnableRVReference(const PrimFunc& f) {
 
 void CodeGenTileLangTPU::EnableRVShadow(
     const Array<Map<String, String>>& events, const Array<PrimExpr>& source_calls,
-    bool model_wait, bool mixed, bool synthetic_tr) {
+    bool model_wait, bool mixed, bool synthetic_tr, bool serial_layout) {
+  RV_SHADOW_REQUIRE(!serial_layout || synthetic_tr);
   RV_SHADOW_REQUIRE(!mixed || !model_wait);
   RV_SHADOW_REQUIRE(!synthetic_tr || mixed);
   rv_shadow_synthetic_tr_ = synthetic_tr;
@@ -206,6 +207,7 @@ void CodeGenTileLangTPU::EnableRVShadow(
         RV_SHADOW_REQUIRE_EQ(std::string(e.at(k)), std::string(next.at(k)));
       }
       size_t n = ShadowIndex(e.at("source_ordinal"), source_calls.size());
+      RV_SHADOW_REQUIRE(!serial_layout || n == nodes);
       RV_SHADOW_REQUIRE(issued.insert(n).second);
       RV_SHADOW_REQUIRE(tasks.insert(std::string(e.at("task"))).second);
       RV_SHADOW_REQUIRE(!std::string(e.at("task")).empty() && !std::string(e.at("origin")).empty());
@@ -281,7 +283,8 @@ void CodeGenTileLangTPU::EnableRVShadow(
       ++i;
     }
   }
-  RV_SHADOW_REQUIRE(!synthetic_tr || changed);
+  // The dedicated source-order outlet takes singleton groups only.
+  RV_SHADOW_REQUIRE(!synthetic_tr || (serial_layout ? !changed : changed));
   RV_SHADOW_REQUIRE_EQ(issued.size(), source_calls.size());
   RV_SHADOW_REQUIRE_EQ(std::string(events.back().at("kind")), "wait");
   rv_shadow_ = true; rv_shadow_events_ = events; rv_shadow_calls_ = source_calls;
@@ -355,10 +358,12 @@ void CodeGenTileLangTPU::EnableRVOrder(const Map<String, String>& header,
   RV_SHADOW_REQUIRE(!rv_order_ && rv_scope_entity_.empty() && header.size() == 4);
   for (const char* k : {"version", "pool", "variant", "route"}) RV_SHADOW_REQUIRE(header.count(k));
   const bool serial_tr = header.at("variant") == "S_desc";
-  RV_SHADOW_REQUIRE(header.at("version") == (serial_tr ? "rv-order-v2" : "rv-order-v1"));
+  const bool layout = header.at("variant") == "S_layout";
+  RV_SHADOW_REQUIRE(header.at("version") ==
+                    (layout ? "rv-serial-layout-v1" : serial_tr ? "rv-order-v2" : "rv-order-v1"));
   RV_SHADOW_REQUIRE(header.at("pool") == rv_shadow_events_[0].at("pool"));
   bool grouped = header.at("variant") == "G_pre";
-  RV_SHADOW_REQUIRE(serial_tr || grouped || header.at("variant") == "S_order");
+  RV_SHADOW_REQUIRE(layout || serial_tr || grouped || header.at("variant") == "S_order");
   RV_SHADOW_REQUIRE_EQ(instructions.size(), rv_shadow_calls_.size());
   size_t cursor = 0, event = 0;
   std::string prefix;
@@ -372,6 +377,7 @@ void CodeGenTileLangTPU::EnableRVOrder(const Map<String, String>& header,
     RV_SHADOW_REQUIRE(row.at("span") == e.at("span") && row.at("source") == e.at("source_ordinal"));
     cursor += 2;
     bool old_end = rv_shadow_events_[cursor].at("kind") == "wait";
+    RV_SHADOW_REQUIRE(!layout || (old_end && ShadowIndex(row.at("source"), 32) == i));
     if (old_end) ++cursor;
     // EnableRVShadow has checked the original paired load, source span and pool.
     const bool keep = (grouped || serial_tr) && !old_end && rv_rename_rank_ < 0;
