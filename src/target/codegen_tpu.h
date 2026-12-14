@@ -56,6 +56,10 @@ public:
   // Description-only action stream, separate from the v2 event cursor.
   void EnableRVScopes(const Map<String, String>& header,
                       const Array<Map<String, String>>& actions);
+  // Description only. Neither outlet participates in kernel_source.
+  void EnableRVReference(const PrimFunc& f);
+  void EnableRVOrder(const Map<String, String>& header,
+                     const Array<Map<String, String>>& instructions);
   Array<Map<String, String>> RVEvents() const { return rv_events_; }
   void RecordRVEvent(Map<String, String> event);
 
@@ -263,6 +267,17 @@ private:
   std::string rv_scope_entity_, rv_scope_route_;
   size_t rv_scope_cursor_{0};
   void EmitRVScopeBoundary();
+
+  bool rv_reference_{false}, rv_order_{false};
+  int rv_pair_rank_{-1};
+  size_t rv_order_offset_{0};
+  std::vector<int> rv_order_waits_;
+  struct PendingLoad {
+    std::string src, dst, type;
+    int tr{0};
+  } pending_load_;
+  void OrderSegment(int rank, const char* part);
+  void FinishOrderedTask();
 };
 
 } // namespace codegen

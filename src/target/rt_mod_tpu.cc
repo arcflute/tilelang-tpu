@@ -20,6 +20,7 @@
 #include "codegen_tpu.h"
 #include "tpu_target_info.h"
 #include <stdexcept>
+#include <tvm/node/serialization.h>
 
 namespace tvm {
 namespace codegen {
@@ -31,7 +32,8 @@ Map<String, ObjectRef> BuildTileLangTPUObserved(IRModule mod, Target target, boo
     Optional<Array<Map<String, String>>> shadow = NullOpt,
     Array<PrimExpr> source_calls = {}, bool model_wait = false, bool mixed = false,
     bool synthetic_tr = false, Optional<Map<String, String>> scope = NullOpt,
-    Array<Map<String, String>> actions = {}) {
+    Array<Map<String, String>> actions = {}, bool reference = false,
+    Optional<Map<String, String>> order = NullOpt) {
   bool output_ssa = false;
   tl::tpu::TargetSelection selection =
       tl::tpu::ResolveTarget(target, "TileLang TPU codegen");
@@ -44,6 +46,7 @@ Map<String, ObjectRef> BuildTileLangTPUObserved(IRModule mod, Target target, boo
   if (draft.defined()) cg.EnableRVDraft(draft.value());
   if (shadow.defined()) cg.EnableRVShadow(shadow.value(), source_calls, model_wait, mixed, synthetic_tr);
   if (scope.defined()) cg.EnableRVScopes(scope.value(), actions);
+  if (order.defined()) cg.EnableRVOrder(order.value(), actions);
 
   ICHECK_EQ(mod->functions.size(), 1U)
       << "TileLang TPU runtime codegen currently accepts exactly one PrimFunc "
@@ -61,10 +64,13 @@ Map<String, ObjectRef> BuildTileLangTPUObserved(IRModule mod, Target target, boo
       tl::tpu::CheckSameSelection(function_selection, selection,
                                   "TileLang TPU codegen");
     }
+    if (reference) cg.EnableRVReference(f);
     cg.AddFunction(f);
   }
 
   String source = cg.Finish();
+  if (reference)
+    source = String("#error TILELANG_RV_SERIAL_REFERENCE_DO_NOT_COMPILE\n") + source;
   if (draft.defined()) {
     // Unconditional, first directive: even defining the placeholder parameters
     // cannot turn this artifact into a compilable kernel.
@@ -90,6 +96,27 @@ std::string BuildTileLangTPU(IRModule mod, Target target) {
 }
 
 // No permit, build or launch counterpart. Always emits an unconditional #error.
+// Only describe guarded text. No corresponding build or launch registration.
+TVM_REGISTER_GLOBAL("target.describe.tilelang_rv_serial_reference_v1")
+    .set_body_typed([](IRModule mod, Target target, String image) {
+      if (mod->functions.size() != 1U || !(*mod->functions.begin()).second.as<PrimFuncNode>() ||
+          SaveJSON(mod) != std::string(image))
+        throw std::invalid_argument("invalid serial reference module");
+      return BuildTileLangTPUObserved(mod, target, true, NullOpt, NullOpt, {},
+                                     false, false, false, NullOpt, {}, true);
+    });
+
+TVM_REGISTER_GLOBAL("target.describe.tilelang_rv_order_v1")
+    .set_body_typed([](IRModule mod, Target target, String image,
+                       Array<Map<String, String>> original, Array<PrimExpr> calls,
+                       Map<String, String> header, Array<Map<String, String>> instructions) {
+      if (mod->functions.size() != 1U || !(*mod->functions.begin()).second.as<PrimFuncNode>() ||
+          SaveJSON(mod) != std::string(image))
+        throw std::invalid_argument("invalid RV shadow input: assigned module");
+      return BuildTileLangTPUObserved(mod, target, true, NullOpt, original, calls,
+                                     false, true, true, NullOpt, instructions, false, header);
+    });
+
 TVM_REGISTER_GLOBAL("target.describe.tilelang_rv_shadow_schedule")
     .set_body_typed([](IRModule mod, Target target, Array<Map<String, String>> events,
                       Array<PrimExpr> source_calls) {

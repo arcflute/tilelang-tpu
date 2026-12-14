@@ -250,8 +250,18 @@ void CodeGenTileLangTPU::EmitRVCopy(const std::string &src, bool src_is_global,
   // when both endpoints are global and GR32 is already occupied by src.
   const int dst_register = dst_is_global ? (src_is_global ? 33 : 32)
                                          : (rv_shadow_synthetic_tr_ ? rv_shadow_load_tr_ : 9);
+  if (rv_order_) {
+    OrderSegment(rv_task_index_ - 1, "views");
+    if (rv_task_index_ - 1 == rv_pair_rank_) {
+      // Retain typed operands only. The arithmetic node will complete view
+      // initialization before either descriptor is written.
+      pending_load_ = {src, dst, src_dtype, dst_register};
+      return;
+    }
+  }
   EmitRVDescriptor(src, src_register, src_is_global, src_dtype, false);
   EmitRVDescriptor(dst, dst_register, dst_is_global, dst_dtype, false);
+  if (rv_order_) OrderSegment(rv_task_index_ - 1, "configure");
 
   if (src_dtype != dst_dtype) {
     ICHECK(!src_is_global && !dst_is_global)
@@ -283,6 +293,7 @@ void CodeGenTileLangTPU::EmitRVCopy(const std::string &src, bool src_is_global,
   } else {
     stream << "rvt_dma_cp(" << dst_register << ", " << src_register << ");\n";
   }
+  if (rv_order_) OrderSegment(rv_task_index_ - 1, "issue");
 }
 
 void CodeGenTileLangTPU::EmitRVMatrixCopy(const std::string &src,
@@ -446,6 +457,20 @@ void CodeGenTileLangTPU::EmitRVElementwise(
          "current 2-D TileLang mapping";
   const bool rhs_w_broadcast = src1_shape != dst_shape;
 
+  if (rv_order_) {
+    OrderSegment(rv_task_index_ - 1, "views");
+    if (pending_load_.tr) {
+      // The visitor now owns the arithmetic node. Attribute the delayed
+      // descriptor writes to the original load, including the event stream.
+      const auto owner = rv_task_id_;
+      rv_task_id_ = rv_function_ + "/t" + std::to_string(rv_pair_rank_);
+      const auto& v = pending_load_;
+      EmitRVDescriptor(v.src, 32, true, v.type, false);
+      EmitRVDescriptor(v.dst, v.tr, false, v.type, false);
+      OrderSegment(rv_pair_rank_, "configure");
+      rv_task_id_ = owner;
+    }
+  }
   EmitRVDescriptor(src0, 8, false, RVDTypeName(src0_dtype), true);
   if (rhs_w_broadcast) {
     // The BM1690E CModel does not expand a shape-(M,1) TR merely because the
@@ -472,8 +497,21 @@ void CodeGenTileLangTPU::EmitRVElementwise(
     PrintIndent();
     stream << "rvt_cfg_rsqrt_iter(3);\n";
   }
+  if (rv_order_) {
+    OrderSegment(rv_task_index_ - 1, "configure");
+    if (pending_load_.tr) {
+      PrintIndent();
+      stream << "rvt_dma_ld(" << pending_load_.tr << ", 32);\n";
+      const auto owner = rv_task_id_;
+      rv_task_id_ = rv_function_ + "/t" + std::to_string(rv_pair_rank_);
+      OrderSegment(rv_pair_rank_, "issue");
+      rv_task_id_ = owner;
+      pending_load_ = {};
+    }
+  }
   PrintIndent();
   stream << "rvt_f" << operation << "(10, 8, 9);\n";
+  if (rv_order_) OrderSegment(rv_task_index_ - 1, "issue");
 }
 
 // Extended operations own their fixed registers until the completion fence.
