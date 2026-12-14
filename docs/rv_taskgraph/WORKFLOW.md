@@ -175,3 +175,11 @@ register arguments and every wait prefix. A V2 with multiple paired
 groups cannot serve as the single-boundary comparison. Keep offline
 module fingerprints, task-level fault projections and instance
 observations in separate records. Never route a description into a build.
+
+For [M57–M59](M57_M59_LAYOUT.md), retain the role trial before adding
+the explicit serial layout option. Check both raw identities, then the
+task permutation, generations, address replay and stage witnesses. Use
+the serial layout integration fixture in a compiler-only process. Keep
+row routing tests and single-use stub claims independent of that process.
+A stale input, exhausted replay budget or missing observation must never
+authorize a runtime call.

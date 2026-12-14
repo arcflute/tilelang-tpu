@@ -295,3 +295,6 @@ request, guarded source reference, serial order and one preconfigured pair.
 [M54–M56 serial descriptor comparison](M54_M56_DESCRIPTOR.md) separates
 the first prefetch's register assignment from its issue and wait positions.
 The new native description requires an explicit synthetic request.
+
+[M57–M59 source order on a fixed layout](M57_M59_LAYOUT.md) covers
+serial address replay, complete task comparisons and offline checks.
