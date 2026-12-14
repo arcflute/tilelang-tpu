@@ -159,3 +159,11 @@ Replay the role and instance unit fixtures with the standard library.
 Keep host records outside the compiler and supply only a pinned projection.
 Check identity, producer order and each right separately. Never transfer a
 serial observation to a mixed marker or a production provider.
+
+For [M51–M53](M51_M53_ORDER.md), freeze the original material and validate
+the role assignment before consuming its module. Check the control-free
+sentinels and keep the V3 controls in a separate regression. Compare
+native byte ranges with the verified views, configurations and issues,
+then replay ordered values and both read gates. Preserve the unconditional
+guard on every diagnostic. Test direct native refusal, a coordinated
+receipt mutation and valid recovery in one process.

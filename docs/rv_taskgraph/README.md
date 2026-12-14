@@ -288,3 +288,6 @@ native V3 observer.
 
 [M48–M50 serial load comparison](M48_M50_LOAD_REFERENCE.md) covers request
 binding, per-value address equalities and read-only instance association.
+
+[M51–M53 ordered comparisons](M51_M53_ORDER.md) covers the control-free
+request, guarded source reference, serial order and one preconfigured pair.
