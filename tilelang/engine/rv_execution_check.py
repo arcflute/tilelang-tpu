@@ -10,13 +10,15 @@ from .rv_mapping_types import wire_equal
 from .rv_native_facts import need
 
 
-def _dag(group, members, issued, edges, boundary):
+def _dag(group, members, issued, edges, boundary, prepare=False):
     """Local predecessors as event names. No mask or transition oracle imports."""
     pred = {}
     host = []
     for i in members:
         for name in ('configure','submit','return'):
             host.append((name,i))
+    if prepare:
+        host.sort(key=lambda step: step[0]!='configure')
     enter, leave = ('enter_wait',group), ('leave_wait',group)
     host.extend([enter,leave])
     for j,node in enumerate(host):
@@ -97,7 +99,7 @@ def _path(graph, witness, edges, boundary):
     return key
 
 
-def reference(case, edges, boundary, witnesses=()):
+def reference(case, edges, boundary, witnesses=(), *, prepare=False):
     """Independent P0 projection. Applicable only after unrestricted safety checks.
 
     Disjoint group footprints, singleton full-drain cuts and fixed definitions
@@ -115,7 +117,7 @@ def reference(case, edges, boundary, witnesses=()):
             need(not set(a['fields']).intersection(b['fields'])
                  and a['dest'] not in b['reads']+[b['dest']] and b['dest'] not in a['reads']
                  and (a['kind']=='add') != (b['kind']=='add'), 'nonseparable group')
-        local = _dag(g,members,case['issued'],edges,boundary)
+        local = _dag(g,members,case['issued'],edges,boundary,prepare)
         ds,dt,pubs = _ideals(local,100001-states,1000000-transitions,deadline)
         states += ds
         transitions += dt

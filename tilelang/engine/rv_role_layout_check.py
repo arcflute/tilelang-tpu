@@ -142,18 +142,25 @@ def audit(real,spec,cfg,view,base,original,comparison,result):
                       selected='baseline',plan=digest(plan),entity=digest(r),positions=trials[0],
                       allocated_ir=sh['schedule_after_address'],protected_text=sh['schedule_source'],
                       execution_allowed=False)
-        overlay = result['snapshot']
         prefix = result['prefix']
-        need(rv_mixed_prefix_check.check(real,spec,r,cfg,export,prefix)=='MATCHED' and
-             rv_snapshot_check.check(r,decision,cfg['snapshot_study'],overlay)=='MATCHED',
-             'role control or prefix')
+        need(rv_mixed_prefix_check.check(real,spec,r,cfg,export,prefix)=='MATCHED',
+             'role prefix')
+        if 'order_study' in cfg:
+            from .rv_order_check import validate as validate_order
+            validate_order(cfg)
+            head['control'] = 'NOT_REQUESTED'
+        else:
+            overlay = result['snapshot']
+            need(rv_snapshot_check.check(r,decision,cfg['snapshot_study'],overlay)=='MATCHED',
+                 'role control')
+            head['snapshot'] = overlay
         before = original['chosen']['edges']
         after = decision['chosen']['edges']
         comparable = ('UNKNOWN' if before is None or after is None else
                       'equal_edges' if sorted(before)==sorted(after) else 'different_edges')
-        head.update(trial=r,choice=decision,export=export,prefix=prefix,snapshot=overlay,
+        head.update(trial=r,choice=decision,export=export,prefix=prefix,
                     comparison=comparable)
-        if overlay['status']=='CONDITIONAL' and comparable=='equal_edges':
+        if 'snapshot' in head and overlay['status']=='CONDITIONAL' and comparable=='equal_edges':
             text = result['native']
             need(rv_scope_text_check.check(real,spec,r,cfg,export,prefix,decision,overlay,text)
                  =='MATCHED','role V3')

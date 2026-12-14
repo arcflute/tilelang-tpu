@@ -1,0 +1,216 @@
+# Copyright (c) Tile-AI Corporation.
+# Licensed under the MIT License.
+"""Reconstruct each native segment using the audited V2 and assigned IR.
+
+The grammar is deliberately narrow. No normalization, editing of a protected
+text, or replay through a code generator is involved.
+"""
+from collections import Counter
+from copy import deepcopy
+import re
+
+from .rv_contracts import digest
+from .rv_mapping_types import wire_equal
+from .rv_native_facts import read_assignment, need
+from .rv_order_check import VERSION, CLOSED
+from .rv_shadow_schedule_check import MIXED_GUARD
+
+
+def _groups(case, variant):
+    need(variant in ('G_pre','S_order') and case['profile']=='P0', 'unsupported comparison')
+    grouped = variant=='G_pre'
+    out = []
+    for group in case['groups']:
+        if grouped and len(group)==2:
+            out.append(group)
+            grouped = False
+        else:
+            out.extend([i] for i in group)
+    need(not grouped, 'no independent original pair')
+    return out
+
+
+def _register(op, paired):
+    if op['kind']!='load':
+        return '0'
+    return op['descriptors'][1]['descriptor_args'][0] if paired else '9'
+
+
+def _check_load(op, reg, old, new):
+    # All fields except the local descriptor number have to be identical.
+    need(len(old)==len(new)==2 and old[0]==new[0], 'load configuration')
+    pattern = r'  rvt_tr\((\d+), (.*)\);\n'
+    a, b = (re.fullmatch(pattern,v[1]) for v in (old,new))
+    dest = op['descriptors'][1]
+    need(a and b and a[1]==dest['descriptor_args'][0] and b[1]==reg and a[2]==b[2],
+         'wrong load descriptor')
+    payload = op['fields'].pop(dest['register'])
+    payload[0] = reg
+    dest.update(register='TR'+reg,descriptor_args=payload[:])
+    op['fields'][dest['register']] = payload
+
+
+def inspect(shadow, original, header, rows, native):
+    """Read every line against the verified, same-entity configuration payload."""
+    from .rv_descriptor_check import spare
+    case = deepcopy(original)
+    emitted = shadow['schedule_analysis']['emission_events']
+    blocks = [r['emitted_c'] for r in emitted if r['kind']=='operation']
+    base = shadow['schedule_source']
+    text = native['source']
+    need(set(native)=={'source','events'} and text.startswith(MIXED_GUARD)
+         and base.startswith(MIXED_GUARD) and text.isascii(), 'guarded ASCII required')
+    order = [i for group in case['groups'] for i in group]
+    groups = _groups(case, header['variant'])
+    conf = [e for e in shadow['native_descriptor'] if e['kind']=='configure']
+    facts = shadow['allocated_facts']
+    problem, pos = read_assignment(shadow['schedule_after_address'],facts,
+                                   [e['span'] for e in conf])
+    need(wire_equal(problem,shadow['native_problem']) and wire_equal(pos,shadow['actual_addresses'])
+         and case['shape']==[4,32] and len(order)==len(rows)==len(conf)==len(blocks)
+         and len(order)<=32, 'assignment shape')
+    route = ''.join(''.join(str(pos[a['owner']])+',' for a in op['accesses']
+                            if a['space']=='LMEM')+';' for op in facts['operations'])
+    need(wire_equal(header,dict(variant=header['variant'],version=VERSION,route=route,
+                               pool=conf[0]['pool'])), 'assignment routing')
+    fn = facts['function']
+    start = text.index('void '+fn+'(')
+    first = base.index(blocks[0])
+    need(text[:first]==base[:first], 'ABI or stride initialization')
+    oldpos = first
+    templates = []
+    for block in blocks:
+        need(base.startswith(block,oldpos), 'V2 operation boundary')
+        oldpos += len(block)
+        marker = re.match(r'  __tilelang_shadow_wait\(\d+\);\n',base[oldpos:])
+        if marker:
+            oldpos += marker.end()
+        lines = block.splitlines(True)
+        j = next(k for k,line in enumerate(lines) if line.startswith('  rvt_'))
+        templates.append((lines[:j],lines[j:-1],lines[-1]))
+    offset = first
+    observations, events, prefixes, leases = [], [], [], []
+    seq, generations = [], Counter()
+    expected_rows = []
+
+    def segment(k,part,count):
+        nonlocal offset
+        lines = []
+        lo = offset
+        for _ in range(count):
+            end = text.index('\n',offset)+1
+            lines.append(text[offset:end])
+            offset = end
+        observations.append((k,part,lo-start,offset-start))
+        return lines
+
+    for group in groups:
+        ids = [len(seq)+n for n in range(len(group))]
+        pair = len(ids)==2
+        ops = [case['issued'][i] for i in group]
+        if pair:
+            a,b = ops
+            need(a['kind']=='load' and b['kind']=='add' and
+                 a['dest'] not in b['reads']+[b['dest']] and b['dest'] not in a['reads']
+                 and not set(a['fields']).intersection(b['fields'])
+                 and _register(a,True)==str(spare(case['descriptor_pool'])), 'alias or TR conflict')
+        for k in ids:
+            views = templates[k][0]
+            need(segment(k,'views',len(views))==views, 'tensor view order')
+        held = {}
+        for k,op in zip(ids,ops):
+            config = templates[k][1]
+            actual = segment(k,'configure',len(config))
+            if op['kind']=='load':
+                _check_load(op,_register(op,pair),config,actual)
+            else:
+                need(actual==config,'changed descriptor or numeric mode')
+            for key,payload in op['fields'].items():
+                need(key not in held,'unreleased configuration')
+                generations[key] += 1
+                held[key] = [order[k],generations[key],len(events),payload]
+            events.append(['configure',order[k]])
+        for k,op in zip(ids,ops):
+            line, = segment(k,'issue',1)
+            reg = _register(op,pair)
+            if op['kind']=='load':
+                need(line=='  rvt_dma_ld('+reg+', 32);\n','load issue')
+            else:
+                need(line==templates[k][2], 'instruction mismatch')
+            i = order[k]
+            seq.append(i)
+            events.append(['issue',i])
+            for key in op['fields']:
+                held[key].append(len(events)-1)
+            last = k==ids[-1]
+            expected_rows.append(dict(rank=str(k),source=str(i),span=conf[k]['span'],
+                tr=reg,step=('single' if not pair else 'join' if last else 'prepare'),
+                wait=str(len(events)) if last else '-',
+                prefix=','.join(map(str,seq)) if last else ''))
+        marker = len(events)
+        need(segment(ids[-1],'wait',1)==['  __tilelang_shadow_wait('+str(marker)+
+             ', 0xdeadbeef, 0);\n'], 'unbound completion request')
+        leases.append(dict(until=marker,fields=held))
+        prefixes.append(seq[:])
+        events.append(['wait',marker,seq[:]])
+    need(wire_equal(rows,expected_rows) and text[offset:]==base[oldpos:]
+         and len(events)<=128 and text.count('rvt_sync_i(')==1, 'instruction, drain or wrapper')
+    _observations(native['events'],emitted,observations,case,order,fn)
+    case.update(groups=groups,prefixes=prefixes)
+    if header['variant']=='S_order':
+        case['credits'] = 1
+    from .rv_order_values import values
+    flow = values(shadow,case)
+    return case,dict(events=events,leases=leases,flow=flow,groups=groups,
+                     waits=len(groups),wrapper=1,peak=max(map(len,groups)),
+                     physical=digest([shadow['schedule_after_address'],rows,events,text]))
+
+
+def _observations(log, v2, spans, case, order, fn):
+    first = next(i for i,v in enumerate(v2) if v['kind']=='descriptor')
+    last = max(i for i,v in enumerate(v2) if v['kind']=='shadow_wait')
+    expected = v2[:first]
+    for k,part,begin,end in spans:
+        task = fn+'/t'+str(k)
+        if part=='configure':
+            op = case['issued'][order[k]]
+            operands = op['descriptors']
+            for j in ([1,2,0] if op['kind']=='add' else [0,1]):
+                d = operands[j]
+                expected.append(dict(function=fn, task_id=task, kind='descriptor',
+                    register=d['register'], tensor=d['tensor'], layout=d['layout'],
+                    capture='UNKNOWN', access='configure_and_use'))
+        entry = dict(function=fn,task_id=task,kind='order_segment',rank=str(k),part=part,
+                     begin=str(begin),end=str(end))
+        expected.append(entry)
+    need(wire_equal(expected + v2[last+1:], log),
+         'native segment attribution')
+
+
+def verify(real,spec,cfg,anchor,label,root,v):
+    from .rv_mixed_completion import decode, gated
+    from .rv_execution_check import reference
+    r = anchor['trial']
+    shadow = r['shadow']
+    need(v['header']['variant']==label and anchor['control']=='NOT_REQUESTED'
+         and r['staged']['status']=='VALID_UNDER_CONTRACT', 'variant scope')
+    old = decode(real,spec,shadow,cfg)
+    case,ledger = inspect(shadow,old,v['header'],v['instructions'],v['native'])
+    prepared = label=='G_pre'
+    pairs = [g for g in case['groups'] if len(g)==2]
+    checks = [('free',[],'read')]
+    if prepared:
+        checks.extend([('before_reads',pairs,'read'),('publish_only',pairs,'publish')])
+    results = {}
+    for name,edges,gate in checks:
+        stage = gated(case,edges,gate,prepare=prepared)
+        need(stage['status']=='VALID_UNDER_CONTRACT' and stage['exhaustive'] and stage['terminals']
+             and stage['distinct_outputs']==1 and stage['atomic']['status']=='ATOMIC_FULL_DRAIN_ONLY',
+             'incomplete safety proof')
+        other = reference(case,edges,gate,stage['witnesses'],prepare=prepared)
+        need(wire_equal(other,{k:stage[k] for k in other}), 'phase enumeration')
+        results[name] = stage
+    want = dict(CLOSED,header=v['header'],instructions=v['instructions'],native=v['native'],
+                ledger=ledger,runs=results,
+                binding=digest([root,v['header'],v['instructions'],v['native'],ledger,results]))
+    need(wire_equal(want,v),'stale ordered receipt')

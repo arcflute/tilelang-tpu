@@ -40,6 +40,10 @@ def _options(options):
                     if options['prefix_study'] != VERSION:
                         raise ValueError('unknown mixed prefix request')
                     defaults['prefix_study'] = None
+                if 'order_study' in options:
+                    from .rv_order_check import validate
+                    validate(options)
+                    defaults.update(order_study=None, load_reference=None, role_study=None)
                 if 'snapshot_study' in options:
                     from .rv_snapshot_check import validate
                     validate(options['snapshot_study'])
@@ -490,7 +494,7 @@ def preview_safely(analysis, source, before, after, original, target, options, i
                         placement={'budget':cfg['placement_budget']})
             key = (row['plan_digest'], 'role' if anchored else None if trial is None else trial[2])
             args = {}
-            if 'scope_text' in cfg:
+            if 'scope_text' in cfg or 'order_study' in cfg:
                 def capture(module):
                     if key in assigned:
                         raise ValueError('duplicate assignment')
@@ -733,6 +737,19 @@ def preview_safely(analysis, source, before, after, original, target, options, i
                                                          comparison,anchor) != 'MATCHED':
                                 raise ValueError('role comparison failed independent verification')
                             extra['role_comparison'] = deepcopy(anchor)
+                            if 'order_study' in cfg:
+                                from . import rv_order, rv_order_check
+                                key = (row['plan_digest'], 'role')
+                                frozen = digest([anchor, view, extra, choice, export, charges])
+                                variants = rv_order.describe(
+                                    after, assigned.get(key), target, deepcopy(cfg),
+                                    deepcopy(anchor), source, deepcopy(identity), deepcopy(p))
+                                if (digest([anchor, view, extra, choice, export, charges]) != frozen
+                                        or rv_order_check.audit(
+                                            analysis, spec, cfg, out['source_IR'], source,
+                                            identity, anchor, variants) != 'MATCHED'):
+                                    raise ValueError('invalid ordered comparison')
+                                extra['ordered'] = deepcopy(variants)
                     if roots() != root or not seal.matches(receipt, comparison, requested):
                         raise ValueError('stale execution study at export')
                     out.update(execution_choice=choice, execution_export=deepcopy(export), **extra)

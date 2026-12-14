@@ -69,7 +69,6 @@ def compare(view, base, original, cfg, comparison, attempt, emit):
     from . import rv_role_layout_check as audit
     from .rv_execution_layout import choose
     from .rv_mixed_prefix import describe
-    from .rv_snapshot_scope import plan
     req = cfg['role_study']
     charged = comparison['study']['attempts']
     replayed = len(comparison['trials'])
@@ -97,8 +96,13 @@ def compare(view, base, original, cfg, comparison, attempt, emit):
                   allocated_ir=s['schedule_after_address'],protected_text=s['schedule_source'],
                   execution_allowed=False)
     prefix = describe(deepcopy(trial),deepcopy(export))
-    overlay = plan(deepcopy(trial),deepcopy(choice),deepcopy(cfg['snapshot_study']),_paired=True)
-    out.update(trial=trial,choice=choice,export=export,prefix=prefix,snapshot=overlay)
+    out.update(trial=trial,choice=choice,export=export,prefix=prefix)
+    if 'order_study' in cfg:
+        out['control'] = 'NOT_REQUESTED'
+    else:
+        from .rv_snapshot_scope import plan
+        overlay = plan(deepcopy(trial),deepcopy(choice),deepcopy(cfg['snapshot_study']),_paired=True)
+        out['snapshot'] = overlay
     edges = choice['chosen']['edges']
     if edges is None or original['chosen']['edges'] is None:
         out['comparison'] = 'UNKNOWN'
@@ -106,6 +110,6 @@ def compare(view, base, original, cfg, comparison, attempt, emit):
         out['comparison'] = 'equal_edges'
     else:
         out['comparison'] = 'different_edges'
-    if overlay['status']=='CONDITIONAL' and out['comparison']=='equal_edges':
+    if 'snapshot' in out and overlay['status']=='CONDITIONAL' and out['comparison']=='equal_edges':
         out['native'] = emit(*deepcopy((trial,export,prefix,overlay)))
     return deepcopy(out)

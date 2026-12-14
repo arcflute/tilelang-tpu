@@ -148,7 +148,7 @@ TR_READ, TR_FREE = 1 << 14, 1 << 15
 
 
 def _explore(c, weak, coupled, history, max_states, max_edges, seconds, *,
-             postpone=None, tr_only=(), gate=None):
+             postpone=None, tr_only=(), gate=None, prepare=False):
     # Directed tests use the same enabled edges as exhaustive exploration.
     steps = []
     start = monotonic()
@@ -174,7 +174,13 @@ def _explore(c, weak, coupled, history, max_states, max_edges, seconds, *,
             overwrites[i] = [(field, last[field]) for field in ops[i]['fields'] if field in last]
             for field in ops[i]['fields']:
                 last[field] = i
-            host.extend([('configure', i), ('submit', i), ('return', i)])
+            if prepare:
+                host.append(('configure', i))
+            else:
+                host.extend([('configure', i), ('submit', i), ('return', i)])
+        if prepare:
+            for i in group:
+                host.extend([('submit', i), ('return', i)])
         for i in group:
             entered[i] = len(host)
         host.extend([('enter_wait', g), ('leave_wait', g)])
@@ -362,11 +368,20 @@ def explore(case, *, weaken=None, credit_at_publish=False, history=False,
         return {'status': 'INVALID', 'reason': str(exc)}
 
 
-def gated(case, edges, boundary, *, max_states=100000, max_transitions=1000000, seconds=30):
+def gated(case, edges, boundary, *, max_states=100000, max_transitions=1000000, seconds=30,
+          prepare=False):
     """Conditional experiment on top of the unchanged, strongly drained model."""
     try:
         _validate(case)
         _require(case['profile']=='P0' and boundary in ('read','publish'), 'gate scope')
+        _require(type(prepare) is bool, 'configuration order')
+        if prepare:
+            pairs = [g for g in case['groups'] if len(g)==2]
+            _require(len(pairs)==1, 'single prepared pair')
+            a,b = (case['issued'][i] for i in pairs[0])
+            _require(a['kind']=='load' and b['kind']=='add' and
+                     not set(a['fields']).intersection(b['fields']) and
+                     a['dest'] not in b['reads']+[b['dest']], 'prepared group conflict')
         groups = {i:g for g,seq in enumerate(case['groups']) for i in seq}
         _require(type(edges) is list and len(edges)<=32, 'edges')
         seen = set()
@@ -378,7 +393,7 @@ def gated(case, edges, boundary, *, max_states=100000, max_transitions=1000000, 
         for value,cap in [(max_states,100000),(max_transitions,1000000),(seconds,30)]:
             _require(type(value) is int and 0<value<=cap, 'invalid gate budget')
         return _explore(case, None, False, False, max_states, max_transitions, seconds,
-                        gate=(boundary,[e[:] for e in edges]))
+                        gate=(boundary,[e[:] for e in edges]), prepare=prepare)
     except (AttributeError, IndexError, KeyError, TypeError, ValueError, RecursionError) as exc:
         return dict(status='INVALID', reason=str(exc))
 
