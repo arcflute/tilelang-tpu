@@ -37,6 +37,7 @@ class ResidentPair(unittest.TestCase):
         self.check('UNKNOWN', threshold=40)
         self.check('INVALID', lifetime=3)
         self.check('UNKNOWN', worker=None)
+        self.check('UNKNOWN', worker=None, sample=dict(self.sample,generation=3))
 
     def test_resample_then_disable(self):
         events = ['refresh','disable']

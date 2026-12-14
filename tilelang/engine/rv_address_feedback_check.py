@@ -39,6 +39,9 @@ def verify(study,options,problem,base,limits,facts,plan):
     Only replay slots from this exact experiment may differ from the default.
     The ordinary placement checker remains mandatory for the reference.
     """
+    if options.get('version') == 'synthetic-role-placement-v1':
+        from .rv_role_layout_check import verify as verify_roles
+        return verify_roles(study, options, problem, base, limits, facts, plan)
     bounded = options.get('version') == 'synthetic-v2-address-study-v3'
     v2 = bounded or options.get('version') == 'synthetic-v2-address-study-v2'
     keys = {'version','mode','attempts','replays'}

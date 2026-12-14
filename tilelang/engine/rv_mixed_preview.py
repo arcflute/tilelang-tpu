@@ -54,6 +54,13 @@ def _options(options):
                             if options['load_reference'] != VERSION:
                                 raise ValueError('invalid load reference')
                             defaults['load_reference'] = None
+                            if 'role_study' in options:
+                                from .rv_role_layout_check import validate as validate_roles
+                                validate_roles(options['role_study'])
+                                model = options['snapshot_study']
+                                if model['plans']>128 or model['actions']>16:
+                                    raise ValueError('reserve half the control budget per layout')
+                                defaults['role_study'] = None
     if (not isinstance(options, dict) or set(options) - set(defaults) !=
             {'scenario', 'budget', 'credits', 'reserved'}):
         raise ValueError('explicit synthetic scenario and resource bounds required')
@@ -476,12 +483,12 @@ def preview_safely(analysis, source, before, after, original, target, options, i
         # second replay to recover a previously materialized assignment.
         assigned = {}
 
-        def attempt(row,trial=None):
+        def attempt(row,trial=None, *, anchored=False):
             q = row['plan']
             spec = dict(program=p, plan=q, contract=c, context=ctx,
                         requirements=describe_storage_requirements(p,q,c,ctx,index,real),
                         placement={'budget':cfg['placement_budget']})
-            key = (row['plan_digest'], None if trial is None else trial[2])
+            key = (row['plan_digest'], 'role' if anchored else None if trial is None else trial[2])
             args = {}
             if 'scope_text' in cfg:
                 def capture(module):
@@ -659,7 +666,8 @@ def preview_safely(analysis, source, before, after, original, target, options, i
                         from . import rv_snapshot_scope, rv_snapshot_check
                         model = cfg['snapshot_study']
                         control_ir = rv_snapshot_scope.plan(deepcopy(entity), deepcopy(choice),
-                                                           deepcopy(model))
+                                                           deepcopy(model),
+                                                           **({'_paired':True} if 'role_study' in cfg else {}))
                         verdict = rv_snapshot_check.check(entity, choice, model, control_ir)
                         if verdict != 'MATCHED':
                             raise ValueError('snapshot control verification: '+verdict)
@@ -692,6 +700,39 @@ def preview_safely(analysis, source, before, after, original, target, options, i
                                        export,prefix,text,view) != 'MATCHED':
                             raise ValueError('load reference mismatch')
                         extra['load_reference'] = deepcopy(view)
+                        if 'role_study' in cfg:
+                            from . import rv_role_layout, rv_role_layout_check
+                            charges = dict(primary=comparison['study']['attempts'],
+                                           replays=len(comparison['trials']), extra=0)
+                            out['role_charges'] = charges
+
+                            def replay(t):
+                                study, opts, rank = t
+                                if (charges['extra'] or charges['replays']>=4 or
+                                        charges['primary']+study['attempts']>4096):
+                                    raise ValueError('role study budget')
+                                charges['extra'] = 1
+                                charges['proposed'] = study['attempts']
+                                charges['attempted'] = digest(t)
+                                trial = attempt(row,t,anchored=True)
+                                charges['outcome'] = trial['status']
+                                return trial
+
+                            def emit(t,x,cuts,overlay):
+                                return rv_scope_text.describe(assigned[row['plan_digest'],'role'],
+                                                              target,p,t,x,cuts,model,overlay)
+
+                            anchor = rv_role_layout.compare(
+                                *deepcopy((view,receipt,choice,cfg,comparison)), replay, emit)
+                            if (charges['extra']!=int('trial' in anchor)
+                                    or ('trial' in anchor and (
+                                        charges['attempted']!=digest((anchor['study'],anchor['options'],0))
+                                        or verified.get((row['plan_digest'],'role'))!=digest(anchor['trial'])))):
+                                raise ValueError('role assignment changed after verification')
+                            if rv_role_layout_check.audit(analysis,spec,cfg,view,receipt,choice,
+                                                         comparison,anchor) != 'MATCHED':
+                                raise ValueError('role comparison failed independent verification')
+                            extra['role_comparison'] = deepcopy(anchor)
                     if roots() != root or not seal.matches(receipt, comparison, requested):
                         raise ValueError('stale execution study at export')
                     out.update(execution_choice=choice, execution_export=deepcopy(export), **extra)

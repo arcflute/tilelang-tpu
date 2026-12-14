@@ -112,10 +112,10 @@ def _continuity(receipt):
                 raise ValueError('unproved local counter transition')
 
 
-def _search(points, available, artifact, request, prior):
+def _search(points, available, artifact, request, prior, paired=False):
     rows = []
     limited = False
-    end = monotonic()+5
+    end = monotonic()+(2.5 if paired else 5)
     for count in range(min(len(available),request['actions']//2)+1):
         for combo in combinations(available,count):
             if len(rows) == request['plans']:
@@ -140,7 +140,7 @@ def _search(points, available, artifact, request, prior):
     return rows,frontier,winner,limited
 
 
-def plan(receipt, choice, request):
+def plan(receipt, choice, request, *, _paired=False):
     """Run only on the exact winning entity. Never lower controls into C."""
     validate(request)
     mode = choice['request']['mode']
@@ -155,7 +155,7 @@ def plan(receipt, choice, request):
     _continuity(receipt)
     points = receipt['sampling']['samples']
     prior = choice['chosen']['edges']
-    rows,frontier,winner,limited = _search(points,available,artifact,request,prior)
+    rows,frontier,winner,limited = _search(points,available,artifact,request,prior,_paired)
     controls = _materialize(points,rows[winner]['groups'],artifact)
     actions,reads,edges,residue = _consume(points,controls)
     if edges != rows[winner]['edges']:

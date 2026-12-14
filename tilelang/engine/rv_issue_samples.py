@@ -245,7 +245,7 @@ def propagate(before, after, threshold, effects, *, _resident=False):
                         dict(point, mode='snapshot'), point, threshold, ['unknown_writer']) == 'INVALID':
                     return result('INVALID', 'malformed_resident_sample')
         if any(x.get(k) is None for k in SUBJECT for x in (before, after)):
-            kill(['subject'], -1, 'missing_identity')
+            kill(STATE if _resident else ['subject'], -1, 'missing_identity')
         if not before.get('accepted') or after.get('accepted') is False:
             kill(['accepted', 'command', 'published'], -1, 'unconfirmed_accept')
         pair = before.get('pair')
