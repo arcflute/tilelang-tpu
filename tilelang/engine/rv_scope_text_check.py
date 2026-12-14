@@ -57,6 +57,7 @@ def check(real,spec,receipt,cfg,export,prefix,choice,overlay,result):
     from . import rv_mixed_prefix_check, rv_snapshot_check
     try:
         need(cfg['scope_text']==VERSION and cfg['prefix_study']==rv_mixed_prefix_check.VERSION
+             and wire_equal(choice['request'], cfg['execution_study'])
              and overlay['status']=='CONDITIONAL' and export['decision']==digest(choice)
              and wire_equal(choice['selected'],export['selected']), 'not eligible for V3')
         status = rv_mixed_prefix_check.check(real,spec,receipt,cfg,export,prefix)

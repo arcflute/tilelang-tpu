@@ -197,7 +197,18 @@ WRITES = {
 }
 
 
-def propagate(before, after, threshold, effects):
+def residue(before, after, threshold, effects):
+    """Conditional single-writer observation of the resident pair, even when idle.
+
+    A complete effect list for one live subject is a synthetic premise. This
+    proves neither unobservability of stale bytes nor any transfer of rights.
+    """
+    result = propagate(before, after, threshold, effects, _resident=True)
+    return dict(result, version='rv-resident-pair-v1', unobservable='UNKNOWN',
+                execution_allowed=False)
+
+
+def propagate(before, after, threshold, effects, *, _resident=False):
     """Check one conditional DMA increment, then ordered possible writes.
 
     A known subject mismatch contradicts this same-subject claim. A possible
@@ -227,6 +238,12 @@ def propagate(before, after, threshold, effects):
         if transition(before, after, threshold, ['unknown_writer'] +
                       [x for x in effects if x in changes]) == 'INVALID':
             return result('INVALID', 'shape_or_subject')
+        if _resident:
+            for point in (before, after):
+                sample = point.get('sample')
+                if sample is not None and transition(
+                        dict(point, mode='snapshot'), point, threshold, ['unknown_writer']) == 'INVALID':
+                    return result('INVALID', 'malformed_resident_sample')
         if any(x.get(k) is None for k in SUBJECT for x in (before, after)):
             kill(['subject'], -1, 'missing_identity')
         if not before.get('accepted') or after.get('accepted') is False:
@@ -303,20 +320,20 @@ def propagate(before, after, threshold, effects):
                 kill(['active'], len(effects), 'unknown_activity')
             if 'active' not in lost and active != (mode == 'snapshot'):
                 return result('INVALID', 'activity_without_writer')
-            if mode == 'snapshot':
-                required.add('snapshot')
-                observed = after.get('sample')
-                if uncommitted is not None and observed is not None and not wire_equal(
-                        uncommitted, observed):
-                    return result('INVALID', 'generation_without_commit')
-                if refreshed and observed is not None and (
-                        observed['origin']!='after_issue' or
-                        (fresh_pair is not None and not wire_equal(observed['pair'],fresh_pair))):
-                    return result('INVALID', 'inconsistent_refresh')
-                if sample is None or observed is None:
-                    kill(['snapshot'], len(effects), 'missing_sample')
-                elif 'snapshot' not in lost and not wire_equal(sample, after['sample']):
-                    return result('INVALID', 'snapshot_without_writer')
+        if mode == 'snapshot' or _resident:
+            required.add('snapshot')
+            observed = after.get('sample')
+            if uncommitted is not None and observed is not None and not wire_equal(
+                    uncommitted, observed):
+                return result('INVALID', 'generation_without_commit')
+            if refreshed and observed is not None and (
+                    observed['origin']!='after_issue' or
+                    (fresh_pair is not None and not wire_equal(observed['pair'],fresh_pair))):
+                return result('INVALID', 'inconsistent_refresh')
+            if sample is None or observed is None:
+                kill(['snapshot'], len(effects), 'missing_sample')
+            elif 'snapshot' not in lost and not wire_equal(sample, after['sample']):
+                return result('INVALID', 'snapshot_without_writer')
         if required & lost:
             return result('UNKNOWN', 'missing_or_clobbered')
         return result('CONDITIONAL', 'preserved_under_hypotheses')

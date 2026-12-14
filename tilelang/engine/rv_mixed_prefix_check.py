@@ -54,6 +54,7 @@ def check(real,spec,entity,cfg,export,observed):
     try:
         reject_permissions([entity,export,observed])
         s = entity['shadow']
+        need(export['request']==digest(cfg['execution_study']), 'prefix request mismatch')
         need(entity['status']=='OBSERVED' and s['kind']=='RV_MIXED_SHADOW_TEXT_UNBOUND_V2'
              and export['execution_allowed'] is False and export['entity']==digest(entity)
              and export['protected_text']==s['schedule_source']

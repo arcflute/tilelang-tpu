@@ -49,6 +49,11 @@ def _options(options):
                         if options['scope_text'] != VERSION or 'prefix_study' not in options:
                             raise ValueError('V3 requires mixed prefix and scope requests')
                         defaults['scope_text'] = None
+                        if 'load_reference' in options:
+                            from .rv_load_reference_check import VERSION
+                            if options['load_reference'] != VERSION:
+                                raise ValueError('invalid load reference')
+                            defaults['load_reference'] = None
     if (not isinstance(options, dict) or set(options) - set(defaults) !=
             {'scenario', 'budget', 'credits', 'reserved'}):
         raise ValueError('explicit synthetic scenario and resource bounds required')
@@ -672,6 +677,21 @@ def preview_safely(analysis, source, before, after, original, target, options, i
                                 extra.update(native_scopes=native, scope_text_check=status)
                             else:
                                 extra.update(scope_text_check='WITHHELD_'+control_ir['status'])
+                    if 'load_reference' in cfg:
+                        from . import rv_load_reference as loads, rv_load_reference_check as audit
+                        serial = out['control']
+                        serial_spec = dict(spec, plan=control['plan'], requirements=serial['requirements'])
+                        if (verified[control['plan_digest'], None] != digest(serial)
+                                or root != roots() or not seal.matches(receipt, comparison, requested)
+                                or check_choice(receipt, comparison, requested, choice,
+                                                _verified=seal) != 'MATCHED'):
+                            raise ValueError('stale load reference inputs')
+                        text = extra.get('native_scopes')
+                        view = loads.describe(*deepcopy((p,serial,entity,source,export,prefix,text)))
+                        if audit.audit(analysis,spec,serial_spec,serial,entity,cfg,source,
+                                       export,prefix,text,view) != 'MATCHED':
+                            raise ValueError('load reference mismatch')
+                        extra['load_reference'] = deepcopy(view)
                     if roots() != root or not seal.matches(receipt, comparison, requested):
                         raise ValueError('stale execution study at export')
                     out.update(execution_choice=choice, execution_export=deepcopy(export), **extra)
