@@ -285,3 +285,6 @@ synthetic control scopes on fixed Shadow plans.
 [M45–M47 mixed prefixes and native control observations](M45_M47_NATIVE_SCOPES.md)
 covers conditional wait obligations, capped address domains and the guarded
 native V3 observer.
+
+[M48–M50 serial load comparison](M48_M50_LOAD_REFERENCE.md) covers request
+binding, per-value address equalities and read-only instance association.

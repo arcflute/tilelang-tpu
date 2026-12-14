@@ -151,3 +151,11 @@ V3 observer. Preserve both protected outputs, the exact selected assignment,
 the pre-control safety check and all charged replay attempts. Check the
 ordinary kernel again after an injected failure. A diagnostic text must never
 be submitted to a build or execution path.
+
+For [M48–M50](M48_M50_LOAD_REFERENCE.md), verify the original serial control,
+the full selection and both raw C identities before requesting matched
+addresses. Charge all original trials and the additional trial together.
+Replay the role and instance unit fixtures with the standard library.
+Keep host records outside the compiler and supply only a pinned projection.
+Check identity, producer order and each right separately. Never transfer a
+serial observation to a mixed marker or a production provider.
