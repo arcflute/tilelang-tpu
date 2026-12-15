@@ -190,3 +190,12 @@ and the two independent allocation images. Compare the new observations
 per issue and at the wrapper. Check object relocations and argument
 provenance separately. Keep this material outside runtime and cache
 paths. Run host evidence tests without a vendor runtime.
+
+### Paired serial model sources
+
+Use the explicit [serial model test request](M63_M65_SERIAL_MODEL.md)
+only with the checked two-tile role comparison. Preserve both assigned
+images and raw texts. Verify object calls and linked relocations before
+interpreting an external observation. Assess the complete diagnostic
+stream, process exit, cleanup and returned frames before crediting each
+case. A failure blocks the next case even when all output bits match.

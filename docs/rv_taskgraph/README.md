@@ -302,3 +302,7 @@ serial address replay, complete task comparisons and offline checks.
 [M60–M62 serial object inspection](M60_M62_SERIAL_OBJECTS.md) covers
 two native serial descriptions, static call verification and offline
 checks for typed host observations.
+
+[M63–M65 serial model test sources](M63_M65_SERIAL_MODEL.md) describes
+the dedicated paired output, a live-slot counterexample and separate
+numerical and diagnostic checks.
