@@ -298,3 +298,7 @@ The new native description requires an explicit synthetic request.
 
 [M57–M59 source order on a fixed layout](M57_M59_LAYOUT.md) covers
 serial address replay, complete task comparisons and offline checks.
+
+[M60–M62 serial object inspection](M60_M62_SERIAL_OBJECTS.md) covers
+two native serial descriptions, static call verification and offline
+checks for typed host observations.
