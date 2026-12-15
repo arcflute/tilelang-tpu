@@ -207,3 +207,11 @@ register generations and typed source segments before static object
 inspection. Keep the grouped cases outside loading and execution.
 Validate each host observation against a prior diagnostic profile and
 require the complete terminal record before accepting a successor.
+
+For [pair subsets](M69_M71_PAIR_SUBSETS.md), begin with the checked
+serial role comparison. Supply per-site evidence in original pair order.
+Compare the automatic winner against exhaustive enumeration, then
+decode each protected text against the allocated views. Record the
+per-group leases and both read witnesses separately. Preserve any
+upstream search limits and keep the generated sources out of build
+and execution paths.

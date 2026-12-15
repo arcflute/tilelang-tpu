@@ -310,3 +310,7 @@ numerical and diagnostic checks.
 [M66–M68 first-pair checks](M66_M68_FIRST_PAIR.md) describes the strict
 diagnostic boundary, the serial descriptor control and two object-only
 comparisons on the same assigned role layout.
+
+[M69–M71 pair subsets](M69_M71_PAIR_SUBSETS.md) describes the opt-in
+late configuration policy, post-allocation checks and synthetic limits
+for keeping or splitting independent pairs.
