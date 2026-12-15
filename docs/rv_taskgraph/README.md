@@ -306,3 +306,7 @@ checks for typed host observations.
 [M63–M65 serial model test sources](M63_M65_SERIAL_MODEL.md) describes
 the dedicated paired output, a live-slot counterexample and separate
 numerical and diagnostic checks.
+
+[M66–M68 first-pair checks](M66_M68_FIRST_PAIR.md) describes the strict
+diagnostic boundary, the serial descriptor control and two object-only
+comparisons on the same assigned role layout.

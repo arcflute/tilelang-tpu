@@ -199,3 +199,11 @@ images and raw texts. Verify object calls and linked relocations before
 interpreting an external observation. Assess the complete diagnostic
 stream, process exit, cleanup and returned frames before crediting each
 case. A failure blocks the next case even when all output bits match.
+
+For [one independent pair](M66_M68_FIRST_PAIR.md), preserve the original
+role assignment and the protected descriptions. Request the three new
+test units only in the compiler fixture. Check full instruction prefixes,
+register generations and typed source segments before static object
+inspection. Keep the grouped cases outside loading and execution.
+Validate each host observation against a prior diagnostic profile and
+require the complete terminal record before accepting a successor.
