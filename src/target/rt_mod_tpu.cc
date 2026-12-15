@@ -33,7 +33,8 @@ Map<String, ObjectRef> BuildTileLangTPUObserved(IRModule mod, Target target, boo
     Array<PrimExpr> source_calls = {}, bool model_wait = false, bool mixed = false,
     bool synthetic_tr = false, Optional<Map<String, String>> scope = NullOpt,
     Array<Map<String, String>> actions = {}, bool reference = false,
-    Optional<Map<String, String>> order = NullOpt, bool serial_layout = false) {
+    Optional<Map<String, String>> order = NullOpt, bool serial_layout = false,
+    bool subset = false) {
   bool output_ssa = false;
   tl::tpu::TargetSelection selection =
       tl::tpu::ResolveTarget(target, "TileLang TPU codegen");
@@ -47,7 +48,7 @@ Map<String, ObjectRef> BuildTileLangTPUObserved(IRModule mod, Target target, boo
   if (shadow.defined()) cg.EnableRVShadow(shadow.value(), source_calls, model_wait, mixed,
                                            synthetic_tr, serial_layout);
   if (scope.defined()) cg.EnableRVScopes(scope.value(), actions);
-  if (order.defined()) cg.EnableRVOrder(order.value(), actions);
+  if (order.defined()) cg.EnableRVOrder(order.value(), actions, subset);
 
   ICHECK_EQ(mod->functions.size(), 1U)
       << "TileLang TPU runtime codegen currently accepts exactly one PrimFunc "
@@ -117,6 +118,23 @@ TVM_REGISTER_GLOBAL("target.describe.tilelang_rv_order_v1")
         throw std::invalid_argument("invalid RV shadow input: assigned module");
       return BuildTileLangTPUObserved(mod, target, true, NullOpt, original, calls,
                                      false, true, true, NullOpt, instructions, false, header);
+    });
+
+// Consume only subsets of existing load/Add boundaries. The normal mixed
+// shadow guard is unconditional, including when all pairs are split.
+TVM_REGISTER_GLOBAL("target.describe.tilelang_rv_pair_subset_v1")
+    .set_body_typed([](IRModule mod, Target target, String image,
+                       Array<Map<String, String>> original, Array<PrimExpr> calls,
+                       Map<String, String> header, Array<Map<String, String>> instructions) {
+      if (mod->functions.size() != 1U || SaveJSON(mod) != std::string(image))
+        throw std::invalid_argument("invalid RV subset assignment");
+      auto* f = (*mod->functions.begin()).second.as<PrimFuncNode>();
+      if (!f || f->params.size() != 3 || f->buffer_map.size() != 3 ||
+          !f->GetAttr<Target>(tvm::attr::kTarget).defined())
+        throw std::invalid_argument("invalid RV subset function");
+      return BuildTileLangTPUObserved(mod, target, true, NullOpt, original, calls,
+                                     false, true, true, NullOpt, instructions, false,
+                                     header, false, true);
     });
 
 // Both describe-only leaves require live, checked serial TIR. Neither can load a module.

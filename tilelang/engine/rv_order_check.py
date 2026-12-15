@@ -108,7 +108,8 @@ def audit(real, spec, cfg, images, ordinary, identity, anchor, observed, *, role
         need('snapshot' not in anchor and 'native' not in anchor, 'borrowed control')
         if 'trial' in anchor:
             need(anchor['control']=='NOT_REQUESTED', 'control state')
-        if cfg['order_study']['version'] in (DESCRIPTOR_VERSION, ET_REL_VERSION, MODEL_UNIT_VERSION):
+        if ('subset_study' in cfg or cfg['order_study']['version'] in
+                (DESCRIPTOR_VERSION, ET_REL_VERSION, MODEL_UNIT_VERSION)):
             # Root inputs belong to the caller. A re-signed descriptor receipt
             # cannot supply its own budget or original assignment.
             from .rv_role_layout_check import audit as check_role

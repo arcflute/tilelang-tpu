@@ -403,16 +403,31 @@ void CodeGenTileLangTPU::EnableRVStaticSerial(
 }
 
 void CodeGenTileLangTPU::EnableRVOrder(const Map<String, String>& header,
-                                        const Array<Map<String, String>>& instructions) {
+                                        const Array<Map<String, String>>& instructions,
+                                        bool subset) {
   RV_SHADOW_REQUIRE(rv_shadow_synthetic_tr_ && rv_shadow_mixed_ && !rv_shadow_model_wait_);
-  RV_SHADOW_REQUIRE(!rv_order_ && rv_scope_entity_.empty() && header.size() == 4);
+  RV_SHADOW_REQUIRE(!rv_order_ && rv_scope_entity_.empty());
+  RV_SHADOW_REQUIRE_EQ(header.size(), subset ? 8U : 4U);
   for (const char* k : {"version", "pool", "variant", "route"}) RV_SHADOW_REQUIRE(header.count(k));
+  rv_subset_ = subset;
+  std::string mask;
+  size_t pairs = 0, uses = 0, budget = 0;
+  bool joining = false;
+  if (subset) {
+    RV_SHADOW_REQUIRE(!rv_static_serial_ && header.at("variant") == "late_subset");
+    for (const char* k : {"mask", "uses", "lifetime", "credits"})
+      RV_SHADOW_REQUIRE(header.count(k));
+    mask = header.at("mask");
+    RV_SHADOW_REQUIRE(!mask.empty() && mask.size() <= 4 &&
+                      mask.find_first_not_of("01") == std::string::npos);
+    budget = ShadowIndex(header.at("uses"), 5);
+  }
   const bool serial_tr = header.at("variant") == "S_desc";
   const bool layout = header.at("variant") == "S_layout";
   RV_SHADOW_REQUIRE(header.at("version") ==
-                    (layout ? "rv-serial-layout-v1" : serial_tr ? "rv-order-v2" : "rv-order-v1"));
+                    (subset ? "rv-pair-subset-v1" : layout ? "rv-serial-layout-v1" : serial_tr ? "rv-order-v2" : "rv-order-v1"));
   RV_SHADOW_REQUIRE(header.at("pool") == rv_shadow_events_[0].at("pool"));
-  const bool late = rv_static_serial_ && header.at("variant") == "G_late";
+  const bool late = subset || (rv_static_serial_ && header.at("variant") == "G_late");
   const bool grouped = header.at("variant") == "G_pre" || late;
   RV_SHADOW_REQUIRE(layout || serial_tr || grouped || header.at("variant") == "S_order");
   RV_SHADOW_REQUIRE_EQ(instructions.size(), rv_shadow_calls_.size());
@@ -421,7 +436,7 @@ void CodeGenTileLangTPU::EnableRVOrder(const Map<String, String>& header,
   for (size_t i = 0; i < instructions.size(); ++i) {
     const auto& row = instructions[i];
     const auto& e = rv_shadow_events_[cursor];
-    RV_SHADOW_REQUIRE_EQ(row.size(), 7U);
+    RV_SHADOW_REQUIRE_EQ(row.size(), subset ? 8U : 7U);
     for (const char* k : {"rank", "source", "span", "step", "tr", "wait", "prefix"})
       RV_SHADOW_REQUIRE(row.count(k));
     RV_SHADOW_REQUIRE_EQ(ShadowIndex(row.at("rank"), 32), i);
@@ -431,13 +446,27 @@ void CodeGenTileLangTPU::EnableRVOrder(const Map<String, String>& header,
     RV_SHADOW_REQUIRE(!layout || (old_end && ShadowIndex(row.at("source"), 32) == i));
     if (old_end) ++cursor;
     // EnableRVShadow has checked the original paired load, source span and pool.
-    const bool keep = (grouped || serial_tr) && !old_end && rv_rename_rank_ < 0;
-    if (keep) rv_rename_rank_ = static_cast<int>(i);
+    bool keep = (grouped || serial_tr) && !old_end && rv_rename_rank_ < 0;
+    if (subset) {
+      RV_SHADOW_REQUIRE(old_end || (!joining && pairs < mask.size()));
+      keep = !old_end && mask[pairs++] == '1';
+      if (keep) {
+        ++uses;
+        RV_SHADOW_REQUIRE(uses <= budget);
+      }
+      // The spare configuration is held through this group's wait.
+      RV_SHADOW_REQUIRE(row.count("generation"));
+      RV_SHADOW_REQUIRE_EQ(ShadowIndex(row.at("generation"), 5), keep || joining ? uses : 0U);
+    } else if (keep) {
+      rv_rename_rank_ = static_cast<int>(i);
+    }
     const bool first = grouped && keep;
     // Only preconfiguration defers the load. Late configuration keeps
     // the load's issue in place and shares the following Add's wait.
     if (first && !late) rv_pair_rank_ = static_cast<int>(i);
-    const bool last = grouped && rv_rename_rank_ >= 0 && static_cast<int>(i) == rv_rename_rank_ + 1;
+    const bool last = subset ? joining :
+        grouped && rv_rename_rank_ >= 0 && static_cast<int>(i) == rv_rename_rank_ + 1;
+    joining = subset && keep;
     const char* step = first ? (late ? "late" : "prepare") : last ? "join" : keep ? "rename" : "single";
     RV_SHADOW_REQUIRE(row.at("step") == step);
     size_t tr = ShadowIndex(e.at("load_tr"), 32);
@@ -449,7 +478,16 @@ void CodeGenTileLangTPU::EnableRVOrder(const Map<String, String>& header,
     RV_SHADOW_REQUIRE(row.at("wait") == (first ? "-" : std::to_string(event)));
     rv_order_waits_.push_back(first ? -1 : static_cast<int>(event++));
   }
-  RV_SHADOW_REQUIRE(cursor == rv_shadow_events_.size() && (!grouped || rv_rename_rank_ >= 0));
+  RV_SHADOW_REQUIRE(cursor == rv_shadow_events_.size());
+  if (subset) {
+    RV_SHADOW_REQUIRE(!joining && pairs == mask.size() && budget == uses);
+    // This record describes the actual leases, not the policy's upper bound.
+    const char* lifetime = !uses ? "none" : uses == 1 ? "once" : "per_group";
+    RV_SHADOW_REQUIRE(header.at("lifetime") == lifetime);
+    RV_SHADOW_REQUIRE_EQ(ShadowIndex(header.at("credits"), 3), uses ? 2U : 1U);
+  } else {
+    RV_SHADOW_REQUIRE(!grouped || rv_rename_rank_ >= 0);
+  }
   RV_SHADOW_REQUIRE(!serial_tr || (rv_rename_rank_ >= 0 && rv_pair_rank_ < 0));
   rv_scope_route_ = header.at("route");
   rv_order_ = true;
@@ -1181,7 +1219,9 @@ void CodeGenTileLangTPU::VisitExpr_(const CallNode *op, std::ostream &os) {
       RV_SHADOW_REQUIRE_EQ(ShadowIndex(e.at("node_index"), 32), static_cast<size_t>(rv_task_index_ - 1));
       if (rv_shadow_synthetic_tr_) {
         rv_shadow_load_tr_ = static_cast<int>(ShadowIndex(e.at("load_tr"), 32));
-        if (rv_order_ && rv_task_index_ - 1 != rv_rename_rank_) rv_shadow_load_tr_ = 9;
+        if (rv_order_ && rv_task_index_ - 1 != rv_rename_rank_ &&
+            (!rv_subset_ || rv_order_waits_.at(rv_task_index_ - 1) >= 0))
+          rv_shadow_load_tr_ = 9;
       }
       rv_shadow_cursor_ += 2;
     }
@@ -2212,7 +2252,7 @@ void CodeGenTileLangTPU::AddFunction(const PrimFunc &f) {
               RV_SHADOW_REQUIRE(size && offset && extent && extent->value > 0 && extent->value <= 4096);
               RV_SHADOW_REQUIRE(offset->value >= 0 && offset->value <= size->value - extent->value);
               RV_SHADOW_REQUIRE(global || extent->value == size->value);
-              if (rv_static_serial_) {
+              if (rv_static_serial_ || rv_subset_) {
                 RV_SHADOW_REQUIRE_EQ(extent->value, j ? 32 : 4);
                 RV_SHADOW_REQUIRE_EQ(offset->value % extent->value, 0);
               }
@@ -2237,6 +2277,16 @@ void CodeGenTileLangTPU::AddFunction(const PrimFunc &f) {
       }
     };
     visit(f->body);
+    if (rv_subset_) {
+      auto disjoint = f->GetAttr<Bool>("tir.noalias");
+      auto cap = f->GetAttr<PrimExpr>("tilelang.tpu.lmem.problem.capacity");
+      RV_SHADOW_REQUIRE(disjoint.defined() && disjoint.value()->value);
+      RV_SHADOW_REQUIRE(globals.size() == 3 && positions.size() == declared.size());
+      RV_SHADOW_REQUIRE(!positions.empty() && cap.defined());
+      const auto* bytes = cap.value().as<IntImmNode>();
+      RV_SHADOW_REQUIRE(bytes && bytes->value >= 64 && *positions.rbegin() <= bytes->value - 64);
+      RV_SHADOW_REQUIRE(operations == adds * 4 && adds >= 2);
+    }
     if (rv_static_serial_) {
       RV_SHADOW_REQUIRE(positions.size() == 4 && declared.size() == 4 && adds == 2);
     }

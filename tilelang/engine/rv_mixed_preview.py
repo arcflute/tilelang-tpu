@@ -44,6 +44,10 @@ def _options(options):
                     from .rv_order_check import validate
                     validate(options)
                     defaults.update(order_study=None, load_reference=None, role_study=None)
+                    if 'subset_study' in options:
+                        from .rv_pair_subset_check import validate as validate_subset
+                        validate_subset(options)
+                        defaults['subset_study'] = None
                     if 'first_pair_study' in options:
                         from .rv_first_pair_check import validate_request
                         validate_request(options)
@@ -442,6 +446,7 @@ def preview_safely(analysis, source, before, after, original, target, options, i
     from .rv_mixed_check import check_projection, check_result, placement_conflict, metrics, VALID
     from .rv_c_observation import inspect_c
     import tvm
+    subset_requested = isinstance(options, dict) and 'subset_study' in options
     out = {'status':'MIXED_PREVIEW_REJECTED','diagnostics':[], 'attempts':[],
            'production_schedule_applied':False, 'board_allowed':False,
            'execution_allowed':False, 'automatic_application_allowed':False, 'H':0,
@@ -770,6 +775,11 @@ def preview_safely(analysis, source, before, after, original, target, options, i
                                             role_inputs=(view, receipt, choice, comparison)) != 'MATCHED'):
                                     raise ValueError('invalid ordered comparison')
                                 extra['ordered'] = deepcopy(variants)
+                                if 'subset_study' in cfg:
+                                    from .rv_pair_subset_check import checked
+                                    extra['pair_subset'] = checked(
+                                        target, assigned[key], analysis, spec, cfg, anchor, variants,
+                                        identity, out['source_IR'])
                                 if 'first_pair_study' in cfg:
                                     from .rv_first_pair import describe
                                     extra['first_pair_units'] = describe(
@@ -804,6 +814,9 @@ def preview_safely(analysis, source, before, after, original, target, options, i
             raise ValueError('no checked placement in bounded pool')
     except Exception as exc:
         out['diagnostics'].append(type(exc).__name__+': '+str(exc))
+    if subset_requested and 'pair_subset' not in out:
+        out['pair_subset'] = dict(status='UNSUPPORTED', execution_allowed=False,
+                                  reason='no verified role plan or unsupported request')
     return deepcopy(out)
 
 

@@ -65,7 +65,7 @@ public:
                             const Array<Map<String, String>>& instructions,
                             bool first_pair_test = false);
   void EnableRVOrder(const Map<String, String>& header,
-                     const Array<Map<String, String>>& instructions);
+                     const Array<Map<String, String>>& instructions, bool subset = false);
   Array<Map<String, String>> RVEvents() const { return rv_events_; }
   void RecordRVEvent(Map<String, String> event);
 
@@ -277,6 +277,7 @@ private:
   bool rv_static_serial_{false};
   bool rv_reference_{false}, rv_order_{false};
   // Retaining a pool register does not imply deferred issue or a merged wait.
+  bool rv_subset_{false};
   int rv_rename_rank_{-1};
   int rv_pair_rank_{-1};
   size_t rv_order_offset_{0};

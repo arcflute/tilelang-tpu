@@ -55,10 +55,10 @@ def inspect(shadow, original, header, rows, native):
     return _inspect(shadow, original, header, rows, native)
 
 
-def _inspect(shadow, original, header, rows, native, *, test_guard=None):
+def _inspect(shadow, original, header, rows, native, *, test_guard=None, subset=None):
     """The test consumer also checks a concrete call at every required boundary."""
     guard = MIXED_GUARD if test_guard is None else test_guard
-    late = test_guard is not None and header['variant'] == 'G_late'
+    late = subset is not None or (test_guard is not None and header['variant'] == 'G_late')
 
     from .rv_descriptor_check import spare
     case = deepcopy(original)
@@ -69,7 +69,17 @@ def _inspect(shadow, original, header, rows, native, *, test_guard=None):
     need(set(native)=={'source','events'} and text.startswith(guard)
          and base.startswith(MIXED_GUARD) and text.isascii(), 'guarded ASCII required')
     order = [i for group in case['groups'] for i in group]
-    groups = _groups(case, 'G_pre' if late else header['variant'])
+    if subset is None:
+        groups = _groups(case, 'G_pre' if late else header['variant'])
+    else:
+        # Split only along a validated original two-command boundary.
+        need(case['profile'] == 'P0' and test_guard is None and
+             re.fullmatch('[01]{1,4}', subset), 'protected P0 subset')
+        pairs = [g for g in original['groups'] if len(g) == 2]
+        need(len(pairs) == len(subset), 'pair count')
+        joined = [g for bit,g in zip(subset,pairs) if bit == '1']
+        groups = [part for g in original['groups']
+                  for part in ([g] if g in joined else [[v] for v in g])]
     retained = None
     version = VERSION
     if header['variant'] == 'S_desc':
@@ -94,8 +104,14 @@ def _inspect(shadow, original, header, rows, native, *, test_guard=None):
          and len(order)<=32, 'assignment shape')
     route = ''.join(''.join(str(pos[a['owner']])+',' for a in op['accesses']
                             if a['space']=='LMEM')+';' for op in facts['operations'])
-    need(wire_equal(header,dict(variant=header['variant'],version=version,route=route,
-                               pool=conf[0]['pool'])), 'assignment routing')
+    expected = dict(variant=header['variant'], version=version, route=route, pool=conf[0]['pool'])
+    if subset is not None:
+        count = len(joined)
+        expected.update(version='rv-pair-subset-v1', variant='late_subset', mask=subset,
+                        uses=str(count), lifetime=('per_group' if count > 1 else
+                                                   'once' if count else 'none'),
+                        credits='2' if count else '1')
+    need(wire_equal(header,expected), 'assignment routing')
     fn = facts['function']
     start = text.index('void '+fn+'(')
     first = base.index(blocks[0])
@@ -174,6 +190,9 @@ def _inspect(shadow, original, header, rows, native, *, test_guard=None):
                     tr=reg,step=('rename' if i == retained else 'single' if not pair else 'join' if last else 'late' if late else 'prepare'),
                     wait=str(len(events)) if last else '-',
                     prefix=','.join(map(str,seq)) if last else ''))
+                if subset is not None:
+                    gen = generations['TR'+str(spare(case['descriptor_pool']))] if pair else 0
+                    expected_rows[-1]['generation'] = str(gen)
         marker = len(events)
         wait = ('  __tilelang_shadow_wait('+str(marker)+', 0xdeadbeef, 0);\n'
                 if test_guard is None else '  rvt_sync_i(0xdeadbeef, 0);\n')
@@ -185,7 +204,7 @@ def _inspect(shadow, original, header, rows, native, *, test_guard=None):
          and len(events)<=128 and text.count('rvt_sync_i(') == (1 if test_guard is None else len(groups)+1), 'instruction, drain or wrapper')
     _observations(native['events'],emitted,observations,case,order,fn)
     case.update(groups=groups,prefixes=prefixes)
-    if header['variant'] in ('S_order', 'S_desc'):
+    if header['variant'] in ('S_order', 'S_desc') or (subset is not None and not joined):
         case['credits'] = 1
     from .rv_order_values import values
     flow = values(shadow,case)
