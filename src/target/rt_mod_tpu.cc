@@ -119,33 +119,44 @@ TVM_REGISTER_GLOBAL("target.describe.tilelang_rv_order_v1")
                                      false, true, true, NullOpt, instructions, false, header);
     });
 
-// A different leaf from every guarded description. It accepts live TIR, never C.
+// Both describe-only leaves require live, checked serial TIR. Neither can load a module.
+// Bind the purpose at registration, never from a caller-supplied permission bit.
+template <bool ModelTest>
+static Map<String, ObjectRef> DescribeSerialUnit(
+    IRModule mod, Target target, String image, Array<Map<String, String>> events,
+    Array<PrimExpr> calls, Map<String, String> header,
+    Array<Map<String, String>> instructions) {
+  if (mod->functions.size() != 1U || !(*mod->functions.begin()).second.as<PrimFuncNode>() ||
+      SaveJSON(mod) != std::string(image))
+    throw std::invalid_argument("invalid RV static serial module");
+  auto f = Downcast<PrimFunc>((*mod->functions.begin()).second);
+  auto selection = tl::tpu::ResolveTarget(target, "RV serial object");
+  auto bound = f->GetAttr<Target>(tvm::attr::kTarget);
+  if (!bound.defined()) throw std::invalid_argument("missing RV target");
+  tl::tpu::CheckSameSelection(tl::tpu::ResolveTarget(bound.value(), "RV serial function"),
+                              selection, "RV serial object");
+  CodeGenTileLangTPU cg(selection.chip, selection.programming_model);
+  cg.Init(false);
+  cg.EnableRVExplain();
+  cg.EnableRVStaticSerial(f, events, calls, header, instructions);
+  cg.AddFunction(f);
+  const char* guard = ModelTest
+      ? "#if !defined(USING_CMODEL) || !defined(__tpub_7_1_e__) || "
+        "!defined(__bm1690e__) || !defined(__sg2260e__) || "
+        "!defined(TILELANG_TPU_RV) || !defined(kernel_EXPORTS) || "
+        "defined(USING_PCIE)\n#error TILELANG_RV_SERIAL_MODEL_TEST_ONLY\n#endif\n"
+      : "#if !defined(USING_CMODEL) || !defined(__tpub_7_1_e__) || "
+        "!defined(__bm1690e__) || !defined(__sg2260e__) || "
+        "!defined(TILELANG_TPU_RV) || !defined(kernel_EXPORTS) || "
+        "defined(USING_PCIE)\n#error TILELANG_RV_STATIC_MODEL_ONLY\n#endif\n";
+  return {{"source", String(guard) + cg.Finish()}, {"events", cg.RVEvents()}};
+}
+
 TVM_REGISTER_GLOBAL("target.describe.tilelang_rv_serial_et_rel_v1")
-    .set_body_typed([](IRModule mod, Target target, String image,
-                       Array<Map<String, String>> events, Array<PrimExpr> calls,
-                       Map<String, String> header, Array<Map<String, String>> instructions)
-                       -> Map<String, ObjectRef> {
-      if (mod->functions.size() != 1U || !(*mod->functions.begin()).second.as<PrimFuncNode>() ||
-          SaveJSON(mod) != std::string(image))
-        throw std::invalid_argument("invalid RV static serial module");
-      auto f = Downcast<PrimFunc>((*mod->functions.begin()).second);
-      auto selection = tl::tpu::ResolveTarget(target, "RV serial object");
-      auto bound = f->GetAttr<Target>(tvm::attr::kTarget);
-      if (!bound.defined()) throw std::invalid_argument("missing RV target");
-      tl::tpu::CheckSameSelection(tl::tpu::ResolveTarget(bound.value(), "RV serial function"),
-                                  selection, "RV serial object");
-      CodeGenTileLangTPU cg(selection.chip, selection.programming_model);
-      cg.Init(false);
-      cg.EnableRVExplain();
-      cg.EnableRVStaticSerial(f, events, calls, header, instructions);
-      cg.AddFunction(f);
-      String source = String("#if !defined(USING_CMODEL) || !defined(__tpub_7_1_e__) || "
-                             "!defined(__bm1690e__) || !defined(__sg2260e__) || "
-                             "!defined(TILELANG_TPU_RV) || !defined(kernel_EXPORTS) || "
-                             "defined(USING_PCIE)\n#error TILELANG_RV_STATIC_MODEL_ONLY\n#endif\n")
-                      + cg.Finish();
-      return {{"source", source}, {"events", cg.RVEvents()}};
-    });
+    .set_body_typed(DescribeSerialUnit<false>);
+
+TVM_REGISTER_GLOBAL("target.describe.tilelang_rv_serial_model_test_v1")
+    .set_body_typed(DescribeSerialUnit<true>);
 
 // Source order on a separately replayed assignment. No launch counterpart.
 TVM_REGISTER_GLOBAL("target.describe.tilelang_rv_serial_layout_v1")

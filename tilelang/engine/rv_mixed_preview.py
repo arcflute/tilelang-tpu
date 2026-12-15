@@ -46,10 +46,10 @@ def _options(options):
                     defaults.update(order_study=None, load_reference=None, role_study=None)
                     if 'layout_study' in options:
                         from .rv_order_layout_check import VERSION as layout_version
-                        from .rv_order_check import DESCRIPTOR_VERSION, ET_REL_VERSION
+                        from .rv_order_check import DESCRIPTOR_VERSION, ET_REL_VERSION, MODEL_UNIT_VERSION
                         if (options['layout_study'] != layout_version
                                 or options['order_study']['version'] not in (
-                                    DESCRIPTOR_VERSION, ET_REL_VERSION)):
+                                    DESCRIPTOR_VERSION, ET_REL_VERSION, MODEL_UNIT_VERSION)):
                             raise ValueError('invalid serial layout request')
                         defaults['layout_study'] = None
                 if 'snapshot_study' in options:
@@ -767,11 +767,17 @@ def preview_safely(analysis, source, before, after, original, target, options, i
                                     raise ValueError('invalid ordered comparison')
                                 extra['ordered'] = deepcopy(variants)
                                 if 'layout_study' in cfg:
-                                    static = cfg['order_study']['version'] == rv_order_check.ET_REL_VERSION
-                                    kept = [] if static else None
+                                    version = cfg['order_study']['version']
+                                    static = version == rv_order_check.ET_REL_VERSION
+                                    test_unit = version == rv_order_check.MODEL_UNIT_VERSION
+                                    kept = [] if static or test_unit else None
                                     layout = _layout(target, spec, anchor, variants, cfg, kept)
                                     extra['serial_layout'] = layout
-                                    if static:
+                                    if test_unit:
+                                        extra['model_test_units'] = _model_pair(
+                                            target, assigned[key], kept,
+                                            (spec, cfg, anchor, variants, layout, identity))
+                                    elif static:
                                         extra['static_objects'] = _static_pair(
                                             target, assigned[key], kept,
                                             (spec, cfg, anchor, variants, layout, identity))
@@ -820,9 +826,22 @@ def _layout(target, spec, anchor, ordered, cfg, kept=None):
 
 
 def _static_pair(target, assigned, kept, roots):
-    from .rv_order_check import CLOSED, ET_REL_VERSION
+    from .rv_order_check import ET_REL_VERSION
     from .rv_serial_objects import describe_pair
     from .rv_serial_objects_check import audit_pair
+    return _checked_pair(target, assigned, kept, roots, describe_pair, audit_pair, ET_REL_VERSION)
+
+
+def _model_pair(target, assigned, kept, roots):
+    from .rv_order_check import MODEL_UNIT_VERSION
+    from .rv_serial_objects import describe_model_pair
+    from .rv_serial_objects_check import audit_model_pair
+    return _checked_pair(target, assigned, kept, roots, describe_model_pair, audit_model_pair,
+                         MODEL_UNIT_VERSION)
+
+
+def _checked_pair(target, assigned, kept, roots, describe_pair, audit_pair, version):
+    from .rv_order_check import CLOSED
     try:
         observed = describe_pair(target, assigned, kept, *deepcopy(roots))
         if observed['status'] == 'OBSERVED':
@@ -834,4 +853,4 @@ def _static_pair(target, assigned, kept, roots):
         reason = str(observed['reason'])
     except Exception as exc:
         status, reason = 'INVALID', str(exc)[:300]
-    return dict(CLOSED, version=ET_REL_VERSION, SAFE_TO_RUN=False, status=status, reason=reason)
+    return dict(CLOSED, version=version, SAFE_TO_RUN=False, status=status, reason=reason)
