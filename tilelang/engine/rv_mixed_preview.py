@@ -44,6 +44,10 @@ def _options(options):
                     from .rv_order_check import validate
                     validate(options)
                     defaults.update(order_study=None, load_reference=None, role_study=None)
+                    if 'first_pair_study' in options:
+                        from .rv_first_pair_check import validate_request
+                        validate_request(options)
+                        defaults['first_pair_study'] = None
                     if 'layout_study' in options:
                         from .rv_order_layout_check import VERSION as layout_version
                         from .rv_order_check import DESCRIPTOR_VERSION, ET_REL_VERSION, MODEL_UNIT_VERSION
@@ -766,6 +770,11 @@ def preview_safely(analysis, source, before, after, original, target, options, i
                                             role_inputs=(view, receipt, choice, comparison)) != 'MATCHED'):
                                     raise ValueError('invalid ordered comparison')
                                 extra['ordered'] = deepcopy(variants)
+                                if 'first_pair_study' in cfg:
+                                    from .rv_first_pair import describe
+                                    extra['first_pair_units'] = describe(
+                                        target, assigned[key], analysis, spec, cfg,
+                                        anchor, variants, identity)
                                 if 'layout_study' in cfg:
                                     version = cfg['order_study']['version']
                                     static = version == rv_order_check.ET_REL_VERSION

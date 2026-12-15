@@ -62,7 +62,8 @@ public:
   // Static host object inspection only. Never part of BuildTileLangTPUObserved.
   void EnableRVStaticSerial(const PrimFunc& f, const Array<Map<String, String>>& events,
                             const Array<PrimExpr>& calls, const Map<String, String>& header,
-                            const Array<Map<String, String>>& instructions);
+                            const Array<Map<String, String>>& instructions,
+                            bool first_pair_test = false);
   void EnableRVOrder(const Map<String, String>& header,
                      const Array<Map<String, String>>& instructions);
   Array<Map<String, String>> RVEvents() const { return rv_events_; }

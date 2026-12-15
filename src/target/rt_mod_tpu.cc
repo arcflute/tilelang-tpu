@@ -121,7 +121,7 @@ TVM_REGISTER_GLOBAL("target.describe.tilelang_rv_order_v1")
 
 // Both describe-only leaves require live, checked serial TIR. Neither can load a module.
 // Bind the purpose at registration, never from a caller-supplied permission bit.
-template <bool ModelTest>
+template <bool ModelTest, bool FirstPair = false>
 static Map<String, ObjectRef> DescribeSerialUnit(
     IRModule mod, Target target, String image, Array<Map<String, String>> events,
     Array<PrimExpr> calls, Map<String, String> header,
@@ -138,8 +138,21 @@ static Map<String, ObjectRef> DescribeSerialUnit(
   CodeGenTileLangTPU cg(selection.chip, selection.programming_model);
   cg.Init(false);
   cg.EnableRVExplain();
-  cg.EnableRVStaticSerial(f, events, calls, header, instructions);
+  cg.EnableRVStaticSerial(f, events, calls, header, instructions, FirstPair);
   cg.AddFunction(f);
+  if (FirstPair) {
+    std::string guard =
+        "#if !defined(USING_CMODEL) || !defined(__tpub_7_1_e__) || "
+        "!defined(__bm1690e__) || !defined(__sg2260e__) || "
+        "!defined(TILELANG_TPU_RV) || !defined(kernel_EXPORTS) || defined(USING_PCIE)\n"
+        "#error TILELANG_RV_FIRST_PAIR_TEST_ONLY\n#endif\n";
+    guard += header.at("variant") == "S_desc"
+        ? "#if !defined(TILELANG_RV_DESCRIPTOR_TEST) || defined(TILELANG_RV_OBJECT_ONLY)\n"
+          "#error TILELANG_RV_DESCRIPTOR_TEST_ONLY\n#endif\n"
+        : "#if !defined(TILELANG_RV_OBJECT_ONLY) || defined(TILELANG_RV_DESCRIPTOR_TEST)\n"
+          "#error TILELANG_RV_RELOCATABLE_ONLY\n#endif\n";
+    return {{"source", String(guard) + cg.Finish()}, {"events", cg.RVEvents()}};
+  }
   const char* guard = ModelTest
       ? "#if !defined(USING_CMODEL) || !defined(__tpub_7_1_e__) || "
         "!defined(__bm1690e__) || !defined(__sg2260e__) || "
@@ -157,6 +170,9 @@ TVM_REGISTER_GLOBAL("target.describe.tilelang_rv_serial_et_rel_v1")
 
 TVM_REGISTER_GLOBAL("target.describe.tilelang_rv_serial_model_test_v1")
     .set_body_typed(DescribeSerialUnit<true>);
+
+TVM_REGISTER_GLOBAL("target.describe.tilelang_rv_first_pair_test_v1")
+    .set_body_typed(DescribeSerialUnit<true, true>);
 
 // Source order on a separately replayed assignment. No launch counterpart.
 TVM_REGISTER_GLOBAL("target.describe.tilelang_rv_serial_layout_v1")

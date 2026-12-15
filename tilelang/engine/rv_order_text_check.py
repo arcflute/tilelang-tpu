@@ -52,16 +52,24 @@ def _check_load(op, reg, old, new):
 
 def inspect(shadow, original, header, rows, native):
     """Read every line against the verified, same-entity configuration payload."""
+    return _inspect(shadow, original, header, rows, native)
+
+
+def _inspect(shadow, original, header, rows, native, *, test_guard=None):
+    """The test consumer also checks a concrete call at every required boundary."""
+    guard = MIXED_GUARD if test_guard is None else test_guard
+    late = test_guard is not None and header['variant'] == 'G_late'
+
     from .rv_descriptor_check import spare
     case = deepcopy(original)
     emitted = shadow['schedule_analysis']['emission_events']
     blocks = [r['emitted_c'] for r in emitted if r['kind']=='operation']
     base = shadow['schedule_source']
     text = native['source']
-    need(set(native)=={'source','events'} and text.startswith(MIXED_GUARD)
+    need(set(native)=={'source','events'} and text.startswith(guard)
          and base.startswith(MIXED_GUARD) and text.isascii(), 'guarded ASCII required')
     order = [i for group in case['groups'] for i in group]
-    groups = _groups(case, header['variant'])
+    groups = _groups(case, 'G_pre' if late else header['variant'])
     retained = None
     version = VERSION
     if header['variant'] == 'S_desc':
@@ -91,7 +99,8 @@ def inspect(shadow, original, header, rows, native):
     fn = facts['function']
     start = text.index('void '+fn+'(')
     first = base.index(blocks[0])
-    need(text[:first]==base[:first], 'ABI or stride initialization')
+    offset = len(guard) + first - len(MIXED_GUARD)
+    need(text[len(guard):offset] == base[len(MIXED_GUARD):first], 'ABI or stride initialization')
     oldpos = first
     templates = []
     for block in blocks:
@@ -103,7 +112,6 @@ def inspect(shadow, original, header, rows, native):
         lines = block.splitlines(True)
         j = next(k for k,line in enumerate(lines) if line.startswith('  rvt_'))
         templates.append((lines[:j],lines[j:-1],lines[-1]))
-    offset = first
     observations, events, prefixes, leases = [], [], [], []
     seq, generations = [], Counter()
     expected_rows = []
@@ -129,47 +137,52 @@ def inspect(shadow, original, header, rows, native):
                  a['dest'] not in b['reads']+[b['dest']] and b['dest'] not in a['reads']
                  and not set(a['fields']).intersection(b['fields'])
                  and _register(a,True)==str(spare(case['descriptor_pool'])), 'alias or TR conflict')
-        for k in ids:
-            views = templates[k][0]
-            need(segment(k,'views',len(views))==views, 'tensor view order')
         held = {}
-        for k,op in zip(ids,ops):
-            config = templates[k][1]
-            actual = segment(k,'configure',len(config))
-            if op['kind']=='load':
-                _check_load(op,_register(op,pair or order[k] == retained),config,actual)
-            else:
-                need(actual==config,'changed descriptor or numeric mode')
-            for key,payload in op['fields'].items():
-                need(key not in held,'unreleased configuration')
-                generations[key] += 1
-                held[key] = [order[k],generations[key],len(events),payload]
-            events.append(['configure',order[k]])
-        for k,op in zip(ids,ops):
-            line, = segment(k,'issue',1)
-            reg = _register(op,pair or order[k] == retained)
-            if op['kind']=='load':
-                need(line=='  rvt_dma_ld('+reg+', 32);\n','load issue')
-            else:
-                need(line==templates[k][2], 'instruction mismatch')
-            i = order[k]
-            seq.append(i)
-            events.append(['issue',i])
-            for key in op['fields']:
-                held[key].append(len(events)-1)
-            last = k==ids[-1]
-            expected_rows.append(dict(rank=str(k),source=str(i),span=conf[k]['span'],
-                tr=reg,step=('rename' if i == retained else 'single' if not pair else 'join' if last else 'prepare'),
-                wait=str(len(events)) if last else '-',
-                prefix=','.join(map(str,seq)) if last else ''))
+        # Shared drain and leases. Late setup consumes each operation
+        # immediately. Preconfiguration prepares both before either issue.
+        batches = [([k], [op]) for k, op in zip(ids, ops)] if late else [(ids, ops)]
+        for batch, actions in batches:
+            for k in batch:
+                views = templates[k][0]
+                need(segment(k,'views',len(views))==views, 'tensor view order')
+            for k,op in zip(batch, actions):
+                config = templates[k][1]
+                actual = segment(k,'configure',len(config))
+                if op['kind']=='load':
+                    _check_load(op,_register(op,pair or order[k] == retained),config,actual)
+                else:
+                    need(actual==config,'changed descriptor or numeric mode')
+                for key,payload in op['fields'].items():
+                    need(key not in held,'unreleased configuration')
+                    generations[key] += 1
+                    held[key] = [order[k],generations[key],len(events),payload]
+                events.append(['configure',order[k]])
+            for k,op in zip(batch, actions):
+                line, = segment(k,'issue',1)
+                reg = _register(op,pair or order[k] == retained)
+                if op['kind']=='load':
+                    need(line=='  rvt_dma_ld('+reg+', 32);\n','load issue')
+                else:
+                    need(line==templates[k][2], 'instruction mismatch')
+                i = order[k]
+                seq.append(i)
+                events.append(['issue',i])
+                for key in op['fields']:
+                    held[key].append(len(events)-1)
+                last = k==ids[-1]
+                expected_rows.append(dict(rank=str(k),source=str(i),span=conf[k]['span'],
+                    tr=reg,step=('rename' if i == retained else 'single' if not pair else 'join' if last else 'late' if late else 'prepare'),
+                    wait=str(len(events)) if last else '-',
+                    prefix=','.join(map(str,seq)) if last else ''))
         marker = len(events)
-        need(segment(ids[-1],'wait',1)==['  __tilelang_shadow_wait('+str(marker)+
-             ', 0xdeadbeef, 0);\n'], 'unbound completion request')
+        wait = ('  __tilelang_shadow_wait('+str(marker)+', 0xdeadbeef, 0);\n'
+                if test_guard is None else '  rvt_sync_i(0xdeadbeef, 0);\n')
+        need(segment(ids[-1], 'wait', 1) == [wait], 'completion request')
         leases.append(dict(until=marker,fields=held))
         prefixes.append(seq[:])
         events.append(['wait',marker,seq[:]])
     need(wire_equal(rows,expected_rows) and text[offset:]==base[oldpos:]
-         and len(events)<=128 and text.count('rvt_sync_i(')==1, 'instruction, drain or wrapper')
+         and len(events)<=128 and text.count('rvt_sync_i(') == (1 if test_guard is None else len(groups)+1), 'instruction, drain or wrapper')
     _observations(native['events'],emitted,observations,case,order,fn)
     case.update(groups=groups,prefixes=prefixes)
     if header['variant'] in ('S_order', 'S_desc'):

@@ -355,7 +355,7 @@ void CodeGenTileLangTPU::EmitRVScopeBoundary() {
 void CodeGenTileLangTPU::EnableRVStaticSerial(
     const PrimFunc& f, const Array<Map<String, String>>& events,
     const Array<PrimExpr>& calls, const Map<String, String>& header,
-    const Array<Map<String, String>>& instructions) {
+    const Array<Map<String, String>>& instructions, bool first_pair_test) {
   RV_SHADOW_REQUIRE(!rv_reference_ && !rv_order_ && !rv_static_serial_);
   RV_SHADOW_REQUIRE_EQ(f->params.size(), 3U);
   RV_SHADOW_REQUIRE_EQ(f->buffer_map.size(), 3U);
@@ -375,14 +375,31 @@ void CodeGenTileLangTPU::EnableRVStaticSerial(
   }
   RV_SHADOW_REQUIRE(header.count("variant"));
   const bool layout = header.at("variant") == "S_layout";
-  RV_SHADOW_REQUIRE(layout || header.at("variant") == "S_order");
-  RV_SHADOW_REQUIRE(calls.size() == 8 && events.size() == 3 * calls.size());
-  rv_static_serial_ = true;
-  EnableRVShadow(events, calls, false, true, true, layout);
+  RV_SHADOW_REQUIRE(calls.size() == 8);
+  if (first_pair_test) {
+    const auto& variant = header.at("variant");
+    RV_SHADOW_REQUIRE(variant == "S_desc" || variant == "G_late" || variant == "G_pre");
+    // A single original load/Add pair. Validate its complete V2 event table
+    // before switching to concrete test waits. No model-wait provider.
+    RV_SHADOW_REQUIRE(events.size() + 1 == 3 * calls.size());
+    EnableRVShadow(events, calls, false, true, true, false);
+    rv_static_serial_ = true;
+  } else {
+    RV_SHADOW_REQUIRE(layout || header.at("variant") == "S_order");
+    RV_SHADOW_REQUIRE(events.size() == 3 * calls.size());
+    rv_static_serial_ = true;
+    EnableRVShadow(events, calls, false, true, true, layout);
+  }
   EnableRVOrder(header, instructions);
   bool permuted = false;
   for (auto row : instructions) permuted |= row.at("rank") != row.at("source");
-  RV_SHADOW_REQUIRE(permuted != layout && rv_pair_rank_ < 0 && rv_rename_rank_ < 0);
+  RV_SHADOW_REQUIRE(permuted != layout);
+  if (first_pair_test) {
+    RV_SHADOW_REQUIRE(rv_rename_rank_ >= 0);
+    RV_SHADOW_REQUIRE((rv_pair_rank_ >= 0) == (header.at("variant") == "G_pre"));
+  } else {
+    RV_SHADOW_REQUIRE(rv_pair_rank_ < 0 && rv_rename_rank_ < 0);
+  }
 }
 
 void CodeGenTileLangTPU::EnableRVOrder(const Map<String, String>& header,
@@ -395,7 +412,8 @@ void CodeGenTileLangTPU::EnableRVOrder(const Map<String, String>& header,
   RV_SHADOW_REQUIRE(header.at("version") ==
                     (layout ? "rv-serial-layout-v1" : serial_tr ? "rv-order-v2" : "rv-order-v1"));
   RV_SHADOW_REQUIRE(header.at("pool") == rv_shadow_events_[0].at("pool"));
-  bool grouped = header.at("variant") == "G_pre";
+  const bool late = rv_static_serial_ && header.at("variant") == "G_late";
+  const bool grouped = header.at("variant") == "G_pre" || late;
   RV_SHADOW_REQUIRE(layout || serial_tr || grouped || header.at("variant") == "S_order");
   RV_SHADOW_REQUIRE_EQ(instructions.size(), rv_shadow_calls_.size());
   size_t cursor = 0, event = 0;
@@ -416,9 +434,12 @@ void CodeGenTileLangTPU::EnableRVOrder(const Map<String, String>& header,
     const bool keep = (grouped || serial_tr) && !old_end && rv_rename_rank_ < 0;
     if (keep) rv_rename_rank_ = static_cast<int>(i);
     const bool first = grouped && keep;
-    if (first) rv_pair_rank_ = static_cast<int>(i);
-    const bool last = rv_pair_rank_ >= 0 && static_cast<int>(i) == rv_pair_rank_ + 1;
-    RV_SHADOW_REQUIRE(row.at("step") == (first ? "prepare" : last ? "join" : keep ? "rename" : "single"));
+    // Only preconfiguration defers the load. Late configuration keeps
+    // the load's issue in place and shares the following Add's wait.
+    if (first && !late) rv_pair_rank_ = static_cast<int>(i);
+    const bool last = grouped && rv_rename_rank_ >= 0 && static_cast<int>(i) == rv_rename_rank_ + 1;
+    const char* step = first ? (late ? "late" : "prepare") : last ? "join" : keep ? "rename" : "single";
+    RV_SHADOW_REQUIRE(row.at("step") == step);
     size_t tr = ShadowIndex(e.at("load_tr"), 32);
     RV_SHADOW_REQUIRE_EQ(ShadowIndex(row.at("tr"), 32), keep ? tr : tr ? 9U : 0U);
     if (i) prefix += ",";
@@ -428,7 +449,7 @@ void CodeGenTileLangTPU::EnableRVOrder(const Map<String, String>& header,
     RV_SHADOW_REQUIRE(row.at("wait") == (first ? "-" : std::to_string(event)));
     rv_order_waits_.push_back(first ? -1 : static_cast<int>(event++));
   }
-  RV_SHADOW_REQUIRE(cursor == rv_shadow_events_.size() && (!grouped || rv_pair_rank_ >= 0));
+  RV_SHADOW_REQUIRE(cursor == rv_shadow_events_.size() && (!grouped || rv_rename_rank_ >= 0));
   RV_SHADOW_REQUIRE(!serial_tr || (rv_rename_rank_ >= 0 && rv_pair_rank_ < 0));
   rv_scope_route_ = header.at("route");
   rv_order_ = true;
