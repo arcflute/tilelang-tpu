@@ -284,7 +284,7 @@ void CodeGenTileLangTPU::EnableRVShadow(
     }
   }
   // The dedicated source-order outlet takes singleton groups only.
-  RV_SHADOW_REQUIRE(!synthetic_tr || (serial_layout ? !changed : changed));
+  RV_SHADOW_REQUIRE(!synthetic_tr || ((serial_layout || rv_static_serial_) ? !changed : changed));
   RV_SHADOW_REQUIRE_EQ(issued.size(), source_calls.size());
   RV_SHADOW_REQUIRE_EQ(std::string(events.back().at("kind")), "wait");
   rv_shadow_ = true; rv_shadow_events_ = events; rv_shadow_calls_ = source_calls;
@@ -352,6 +352,39 @@ void CodeGenTileLangTPU::EmitRVScopeBoundary() {
 
 // Validate the V2 source schedule first. The second table may split any
 // original pair, but can retain only its first independent load/Add pair.
+void CodeGenTileLangTPU::EnableRVStaticSerial(
+    const PrimFunc& f, const Array<Map<String, String>>& events,
+    const Array<PrimExpr>& calls, const Map<String, String>& header,
+    const Array<Map<String, String>>& instructions) {
+  RV_SHADOW_REQUIRE(!rv_reference_ && !rv_order_ && !rv_static_serial_);
+  RV_SHADOW_REQUIRE_EQ(f->params.size(), 3U);
+  RV_SHADOW_REQUIRE_EQ(f->buffer_map.size(), 3U);
+  auto disjoint = f->GetAttr<Bool>("tir.noalias");
+  RV_SHADOW_REQUIRE(disjoint.defined() && disjoint.value()->value);
+  std::set<const VarNode*> buffers;
+  for (const auto& arg : f->params) {
+    RV_SHADOW_REQUIRE(f->buffer_map.count(arg));
+    Buffer b = f->buffer_map.at(arg);
+    RV_SHADOW_REQUIRE(buffers.insert(b->data.get()).second && b.scope() == "global");
+    RV_SHADOW_REQUIRE(b->dtype == DataType::Float(16) && b->shape.size() == 2U);
+    RV_SHADOW_REQUIRE(b->strides.empty() && is_zero(b->elem_offset));
+    for (int j = 0; j < 2; ++j) {
+      auto* dim = b->shape[j].as<IntImmNode>();
+      RV_SHADOW_REQUIRE(dim && dim->value == (j ? 64 : 4));
+    }
+  }
+  RV_SHADOW_REQUIRE(header.count("variant"));
+  const bool layout = header.at("variant") == "S_layout";
+  RV_SHADOW_REQUIRE(layout || header.at("variant") == "S_order");
+  RV_SHADOW_REQUIRE(calls.size() == 8 && events.size() == 3 * calls.size());
+  rv_static_serial_ = true;
+  EnableRVShadow(events, calls, false, true, true, layout);
+  EnableRVOrder(header, instructions);
+  bool permuted = false;
+  for (auto row : instructions) permuted |= row.at("rank") != row.at("source");
+  RV_SHADOW_REQUIRE(permuted != layout && rv_pair_rank_ < 0 && rv_rename_rank_ < 0);
+}
+
 void CodeGenTileLangTPU::EnableRVOrder(const Map<String, String>& header,
                                         const Array<Map<String, String>>& instructions) {
   RV_SHADOW_REQUIRE(rv_shadow_synthetic_tr_ && rv_shadow_mixed_ && !rv_shadow_model_wait_);
@@ -415,7 +448,11 @@ void CodeGenTileLangTPU::FinishOrderedTask() {
   int id = rv_order_waits_[rank];
   if (id < 0) return;
   PrintIndent();
-  stream << "__tilelang_shadow_wait(" << id << ", 0xdeadbeef, 0);\n";
+  if (rv_static_serial_) {
+    stream << "rvt_sync_i(0xdeadbeef, 0);\n";
+  } else {
+    stream << "__tilelang_shadow_wait(" << id << ", 0xdeadbeef, 0);\n";
+  }
   OrderSegment(rank, "wait");
 }
 
@@ -2154,6 +2191,10 @@ void CodeGenTileLangTPU::AddFunction(const PrimFunc &f) {
               RV_SHADOW_REQUIRE(size && offset && extent && extent->value > 0 && extent->value <= 4096);
               RV_SHADOW_REQUIRE(offset->value >= 0 && offset->value <= size->value - extent->value);
               RV_SHADOW_REQUIRE(global || extent->value == size->value);
+              if (rv_static_serial_) {
+                RV_SHADOW_REQUIRE_EQ(extent->value, j ? 32 : 4);
+                RV_SHADOW_REQUIRE_EQ(offset->value % extent->value, 0);
+              }
               if (i == 1) tile[j] = extent->value;
               RV_SHADOW_REQUIRE_EQ(tile[j], extent->value);
             }
@@ -2175,6 +2216,9 @@ void CodeGenTileLangTPU::AddFunction(const PrimFunc &f) {
       }
     };
     visit(f->body);
+    if (rv_static_serial_) {
+      RV_SHADOW_REQUIRE(positions.size() == 4 && declared.size() == 4 && adds == 2);
+    }
     if (scoped) {
       RV_SHADOW_REQUIRE_EQ(data_event, rv_shadow_events_.size());
       RV_SHADOW_REQUIRE_EQ(route.str(), rv_scope_route_);

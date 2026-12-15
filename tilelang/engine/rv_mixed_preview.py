@@ -46,9 +46,10 @@ def _options(options):
                     defaults.update(order_study=None, load_reference=None, role_study=None)
                     if 'layout_study' in options:
                         from .rv_order_layout_check import VERSION as layout_version
-                        from .rv_order_check import DESCRIPTOR_VERSION
+                        from .rv_order_check import DESCRIPTOR_VERSION, ET_REL_VERSION
                         if (options['layout_study'] != layout_version
-                                or options['order_study']['version'] != DESCRIPTOR_VERSION):
+                                or options['order_study']['version'] not in (
+                                    DESCRIPTOR_VERSION, ET_REL_VERSION)):
                             raise ValueError('invalid serial layout request')
                         defaults['layout_study'] = None
                 if 'snapshot_study' in options:
@@ -766,8 +767,14 @@ def preview_safely(analysis, source, before, after, original, target, options, i
                                     raise ValueError('invalid ordered comparison')
                                 extra['ordered'] = deepcopy(variants)
                                 if 'layout_study' in cfg:
-                                    extra['serial_layout'] = _layout(
-                                        target, spec, anchor, variants, cfg)
+                                    static = cfg['order_study']['version'] == rv_order_check.ET_REL_VERSION
+                                    kept = [] if static else None
+                                    layout = _layout(target, spec, anchor, variants, cfg, kept)
+                                    extra['serial_layout'] = layout
+                                    if static:
+                                        extra['static_objects'] = _static_pair(
+                                            target, assigned[key], kept,
+                                            (spec, cfg, anchor, variants, layout, identity))
                     if roots() != root or not seal.matches(receipt, comparison, requested):
                         raise ValueError('stale execution study at export')
                     out.update(execution_choice=choice, execution_export=deepcopy(export), **extra)
@@ -785,7 +792,7 @@ def preview_safely(analysis, source, before, after, original, target, options, i
     return deepcopy(out)
 
 
-def _layout(target, spec, anchor, ordered, cfg):
+def _layout(target, spec, anchor, ordered, cfg, kept=None):
     # A failed contrast cannot displace a verified role assignment.
     from . import rv_order_layout, rv_order_layout_check
     from .rv_order_check import CLOSED
@@ -798,7 +805,8 @@ def _layout(target, spec, anchor, ordered, cfg):
     try:
         local = deepcopy(inputs)
         native = []
-        result = rv_order_layout.describe(target, *local, charge, native.append)
+        result = rv_order_layout.describe(target, *local, charge, native.append,
+                                          **({} if kept is None else {'keep': kept.append}))
         if native != [digest(result['material'])]:
             raise ValueError('changed serial native evidence')
         if digest(local) != digest(inputs) or charge != dict(restored=1, replays=1, native=1):
@@ -809,3 +817,21 @@ def _layout(target, spec, anchor, ordered, cfg):
         return dict(out, status='BOUNDED', reason=str(exc))
     except Exception as exc:
         return dict(out, status='INVALID', reason=type(exc).__name__+': '+str(exc))
+
+
+def _static_pair(target, assigned, kept, roots):
+    from .rv_order_check import CLOSED, ET_REL_VERSION
+    from .rv_serial_objects import describe_pair
+    from .rv_serial_objects_check import audit_pair
+    try:
+        observed = describe_pair(target, assigned, kept, *deepcopy(roots))
+        if observed['status'] == 'OBSERVED':
+            audit_pair(roots, observed)
+            return deepcopy(observed)
+        status = observed['status']
+        if status not in ('UNSUPPORTED', 'BOUNDED', 'INVALID'):
+            raise ValueError('unknown static status')
+        reason = str(observed['reason'])
+    except Exception as exc:
+        status, reason = 'INVALID', str(exc)[:300]
+    return dict(CLOSED, version=ET_REL_VERSION, SAFE_TO_RUN=False, status=status, reason=reason)

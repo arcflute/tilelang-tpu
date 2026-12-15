@@ -119,6 +119,34 @@ TVM_REGISTER_GLOBAL("target.describe.tilelang_rv_order_v1")
                                      false, true, true, NullOpt, instructions, false, header);
     });
 
+// A different leaf from every guarded description. It accepts live TIR, never C.
+TVM_REGISTER_GLOBAL("target.describe.tilelang_rv_serial_et_rel_v1")
+    .set_body_typed([](IRModule mod, Target target, String image,
+                       Array<Map<String, String>> events, Array<PrimExpr> calls,
+                       Map<String, String> header, Array<Map<String, String>> instructions)
+                       -> Map<String, ObjectRef> {
+      if (mod->functions.size() != 1U || !(*mod->functions.begin()).second.as<PrimFuncNode>() ||
+          SaveJSON(mod) != std::string(image))
+        throw std::invalid_argument("invalid RV static serial module");
+      auto f = Downcast<PrimFunc>((*mod->functions.begin()).second);
+      auto selection = tl::tpu::ResolveTarget(target, "RV serial object");
+      auto bound = f->GetAttr<Target>(tvm::attr::kTarget);
+      if (!bound.defined()) throw std::invalid_argument("missing RV target");
+      tl::tpu::CheckSameSelection(tl::tpu::ResolveTarget(bound.value(), "RV serial function"),
+                                  selection, "RV serial object");
+      CodeGenTileLangTPU cg(selection.chip, selection.programming_model);
+      cg.Init(false);
+      cg.EnableRVExplain();
+      cg.EnableRVStaticSerial(f, events, calls, header, instructions);
+      cg.AddFunction(f);
+      String source = String("#if !defined(USING_CMODEL) || !defined(__tpub_7_1_e__) || "
+                             "!defined(__bm1690e__) || !defined(__sg2260e__) || "
+                             "!defined(TILELANG_TPU_RV) || !defined(kernel_EXPORTS) || "
+                             "defined(USING_PCIE)\n#error TILELANG_RV_STATIC_MODEL_ONLY\n#endif\n")
+                      + cg.Finish();
+      return {{"source", source}, {"events", cg.RVEvents()}};
+    });
+
 // Source order on a separately replayed assignment. No launch counterpart.
 TVM_REGISTER_GLOBAL("target.describe.tilelang_rv_serial_layout_v1")
     .set_body_typed([](IRModule mod, Target target, String image,

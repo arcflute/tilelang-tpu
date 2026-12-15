@@ -53,7 +53,7 @@ def _plan(shadow, program):
     return q, events
 
 
-def describe(target, spec, anchor, ordered, cfg, charge, capture):
+def describe(target, spec, anchor, ordered, cfg, charge, capture, *, keep=None):
     import tvm
     from .phase import AssignTPUAddresses
     from .rv_shadow_schedule import source_calls
@@ -90,5 +90,7 @@ def describe(target, spec, anchor, ordered, cfg, charge, capture):
                     before=before, after=after, native=observed)
     capture(digest(material))
     facts = evidence(spec, anchor, ordered, cfg, material)
+    if keep is not None:
+        keep(assigned)
     return dict(CLOSED, version=VERSION, status='OBSERVED', material=material, evidence=facts,
                 binding=digest([spec, anchor, ordered, cfg, material, facts]))

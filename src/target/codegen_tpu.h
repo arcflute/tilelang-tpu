@@ -59,6 +59,10 @@ public:
                       const Array<Map<String, String>>& actions);
   // Description only. Neither outlet participates in kernel_source.
   void EnableRVReference(const PrimFunc& f);
+  // Static host object inspection only. Never part of BuildTileLangTPUObserved.
+  void EnableRVStaticSerial(const PrimFunc& f, const Array<Map<String, String>>& events,
+                            const Array<PrimExpr>& calls, const Map<String, String>& header,
+                            const Array<Map<String, String>>& instructions);
   void EnableRVOrder(const Map<String, String>& header,
                      const Array<Map<String, String>>& instructions);
   Array<Map<String, String>> RVEvents() const { return rv_events_; }
@@ -269,6 +273,7 @@ private:
   size_t rv_scope_cursor_{0};
   void EmitRVScopeBoundary();
 
+  bool rv_static_serial_{false};
   bool rv_reference_{false}, rv_order_{false};
   // Retaining a pool register does not imply deferred issue or a merged wait.
   int rv_rename_rank_{-1};

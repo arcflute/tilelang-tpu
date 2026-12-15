@@ -9,6 +9,7 @@ from .rv_mapping_types import wire_equal
 from .rv_native_facts import need
 
 VERSION = 'rv-order-v1'
+ET_REL_VERSION = 'rv-serial-object-v1'
 DESCRIPTOR_VERSION = 'rv-order-v2'
 REF_GUARD = '#error TILELANG_RV_SERIAL_REFERENCE_DO_NOT_COMPILE\n'
 CLOSED = dict(execution_allowed=False, SDK_wait_binding='UNBOUND', H=0,
@@ -35,6 +36,13 @@ def validate(cfg):
          'ordered studies require separate P0 and no control request')
     validate_roles(cfg.get('role_study'))
     req = cfg['order_study']
+    if type(req) is dict and req.get('version') == ET_REL_VERSION:
+        from .rv_order_layout_check import VERSION as layout
+        need(cfg.get('layout_study') == layout and cfg['role_study']['roles'] == 'inputs_and_output'
+             and wire_equal(req, dict(version=ET_REL_VERSION, route='serial',
+                                      domain='synthetic_test', target='cmodel', format='ET_REL')),
+             'invalid static serial request')
+        return
     if type(req) is dict and req.get('version') == DESCRIPTOR_VERSION:
         from .rv_descriptor_check import spare
         route = req.get('route')
@@ -92,7 +100,7 @@ def audit(real, spec, cfg, images, ordinary, identity, anchor, observed, *, role
         need('snapshot' not in anchor and 'native' not in anchor, 'borrowed control')
         if 'trial' in anchor:
             need(anchor['control']=='NOT_REQUESTED', 'control state')
-        if cfg['order_study']['version'] == DESCRIPTOR_VERSION:
+        if cfg['order_study']['version'] in (DESCRIPTOR_VERSION, ET_REL_VERSION):
             # Root inputs belong to the caller. A re-signed descriptor receipt
             # cannot supply its own budget or original assignment.
             from .rv_role_layout_check import audit as check_role
