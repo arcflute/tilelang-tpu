@@ -49,7 +49,16 @@ def emit_regions(record, put, parallel, fence):
     """Use distinct descriptors for live subviews and the original global row pitch."""
     p, width, cols = record['plan'], record['width'], record['cols']
     parts = record['regions']
-    require(parts == partition(p, width, parts['pattern'], parts['pieces']), 'region drift')
+    if parts.get('version') == 'rv-fragments-v1':
+        from .rv_stream_fragments import replay
+        require(not parallel and not fence and parts['pieces']==2
+                and parts['pattern'] not in ('U5','fringe'), 'fixed descriptor study')
+        require(parts == replay(p,width,parts['pattern'],parts['pieces'],parts['events']),
+                'fragment drift')
+        require(record['source']==record['layout']['native_input']['source'],
+                'fragment input identity')
+    else:
+        require(parts == partition(p, width, parts['pattern'], parts['pieces']), 'region drift')
     addr = record['addresses']
     registers, configs, gr, generations = {}, {}, {}, {}
     counts = []

@@ -6,7 +6,7 @@ from .rv_binary_comparison import _image
 from .rv_contracts import digest
 
 
-def assign(full, target, rows, cols, width, op, plan, colour=0, *, layout=None, subdivision=None, pieces=2):
+def assign(full, target, rows, cols, width, op, plan, colour=0, *, layout=None, subdivision=None, pieces=2, fragment=None):
     import tvm
     from tvm import tir, ir, arith
     from .phase import AssignTPUAddresses
@@ -67,12 +67,28 @@ def assign(full, target, rows, cols, width, op, plan, colour=0, *, layout=None, 
     # Materialize the full linear schedule once, outside the bounded search.
     slots, body = {}, []
     regions = None
-    if subdivision is not None:
+    if fragment is not None:
+        from .rv_stream_fragments import propose
+        require(layout is None and subdivision is None and width == cols
+                and fragment.get('version') == 1 and type(fragment['version']) is int,
+                'standalone fragment experiment')
+        # First replay on real allocations, including a provisional fragmented
+        # order when making the second order search layout-sensitive.
+        prior = dict(fragment, order='search') if fragment['order']=='refine' else None
+        base, _ = assign(full, target, rows, cols, width, op, plan, colour,
+                         layout=None if prior else 'best', fragment=prior)
+        initial = base['layout']['baseline'] if prior else base['addresses']
+        regions, chosen, decision = propose(plan, width, base['problem'], initial, fragment)
+        if prior:
+            require(chosen == base['addresses'], 'provisional replay drift')
+        decision['native_input'] = dict(addresses=base['addresses'], assigned=base['assigned'],
+                                        source=base['source'], tail=base['tail'])
+    elif subdivision is not None:
         from .rv_stream_regions import partition
         regions = partition(plan, width, subdivision, pieces)
     waves = regions['waves'] if regions else [[[t, 0, width] for t in g] for g in plan['groups']]
     for wave in waves:
-        for task, column, fragment in wave:
+        for task, column, extent_part in wave:
             i,k = divmod(task,4)
             node = seq[k]
             local = dict(zip(('x','y','xyz','z')[k],
@@ -90,8 +106,8 @@ def assign(full, target, rows, cols, width, op, plan, colour=0, *, layout=None, 
                     indices = list(divmod(starts[i]//2,cols))
                     indices[1] += column
                 extents = list(reg.args[1:])
-                if fragment != width:
-                    extents[-1] = tir.IntImm(extents[-1].dtype, fragment)
+                if extent_part != width:
+                    extents[-1] = tir.IntImm(extents[-1].dtype, extent_part)
                 args.append(tir.Call(reg.dtype,reg.op,[tir.BufferLoad(b,indices),*extents]))
             span = ir.Span(ir.SourceName('rv-stream-'+str(task)),1,1,1,1)
             body.append(tir.Evaluate(tir.Call(node.dtype,node.op,args,span)))
@@ -109,7 +125,11 @@ def assign(full, target, rows, cols, width, op, plan, colour=0, *, layout=None, 
             problem['bank_count'] == 16 and problem['bank_size'] == 16384 and
             all(x['size'] == 2*width for x in problem['buffers']), 'lane geometry')
     addresses = place(problem,plan['groups'],plan['versions'],plan['window'],colour)
-    if layout is not None:
+    if fragment is not None:
+        from .rv_stream_layout import valid
+        require(valid(problem, chosen), 'physical validation')
+        addresses = chosen
+    elif layout is not None:
         from .rv_stream_layout import select
         addresses, decision = select(problem, plan, addresses, layout)
     replay = [addresses[x['name']] for x in problem['buffers']]
@@ -127,7 +147,10 @@ def assign(full, target, rows, cols, width, op, plan, colour=0, *, layout=None, 
                   live_after_wave=peak*2*width,reserved=len(slots)*2*width,
                   tail=max(addresses.values())+2*width,source=digest(_image(full)),
                   assigned=digest(_image(assigned)),execution_allowed=False)
-    if layout is not None:
+    if fragment is not None:
+        record['peak'] = regions['peak']
+        record['live_after_wave'] = 0
+    if layout is not None or fragment is not None:
         record["layout"] = decision
     if regions is not None:
         record["regions"] = regions
@@ -156,3 +179,18 @@ def generate(module, target, operation, shape, width, entry, *, expanded=True,
                               reuse=reuse, unroll=unroll, compact=compact)
         results[domain] = dict(source=text, commands=commands)
     return record, assigned, results
+
+
+def generate_fragments_v1(module, target, operation, shape, width, entry, options):
+    """Explicit test-only fragment lowering, requiring native problem extraction."""
+    from .rv_stream_plan import schedule
+    from .rv_stream_emit import emit
+    rows, cols = shape
+    count = len(offsets(rows, cols, width))
+    plan = schedule(count, count, True, 'WCAB', [2,2,2], 2)
+    record, mod = assign(module, target, rows, cols, width, operation, plan, fragment=options)
+    products = {}
+    for domain in ('model','board'):
+        text, commands = emit(record, entry, domain, sync='exit', reuse='fixed')
+        products[domain] = dict(source=text, commands=commands)
+    return record, mod, products
