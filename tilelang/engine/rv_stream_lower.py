@@ -6,7 +6,7 @@ from .rv_binary_comparison import _image
 from .rv_contracts import digest
 
 
-def assign(full, target, rows, cols, width, op, plan, colour=0, *, layout=None):
+def assign(full, target, rows, cols, width, op, plan, colour=0, *, layout=None, subdivision=None, pieces=2):
     import tvm
     from tvm import tir, ir, arith
     from .phase import AssignTPUAddresses
@@ -66,8 +66,13 @@ def assign(full, target, rows, cols, width, op, plan, colour=0, *, layout=None):
     require(len({x.data for x in roles.values()}) == 6, 'alias')
     # Materialize the full linear schedule once, outside the bounded search.
     slots, body = {}, []
-    for wave in plan['groups']:
-        for task in wave:
+    regions = None
+    if subdivision is not None:
+        from .rv_stream_regions import partition
+        regions = partition(plan, width, subdivision, pieces)
+    waves = regions['waves'] if regions else [[[t, 0, width] for t in g] for g in plan['groups']]
+    for wave in waves:
+        for task, column, fragment in wave:
             i,k = divmod(task,4)
             node = seq[k]
             local = dict(zip(('x','y','xyz','z')[k],
@@ -80,10 +85,14 @@ def assign(full, target, rows, cols, width, op, plan, colour=0, *, layout=None):
                     if key not in slots:
                         var = tir.Var(key, ir.PointerType(ir.PrimType(b.dtype),b.scope()))
                         slots[key] = tir.decl_buffer(b.shape,b.dtype,name=key,data=var)
-                    b, indices = slots[key], [0,0]
+                    b, indices = slots[key], [0,column]
                 else:
                     indices = list(divmod(starts[i]//2,cols))
-                args.append(tir.Call(reg.dtype,reg.op,[tir.BufferLoad(b,indices),*reg.args[1:]]))
+                    indices[1] += column
+                extents = list(reg.args[1:])
+                if fragment != width:
+                    extents[-1] = tir.IntImm(extents[-1].dtype, fragment)
+                args.append(tir.Call(reg.dtype,reg.op,[tir.BufferLoad(b,indices),*extents]))
             span = ir.Span(ir.SourceName('rv-stream-'+str(task)),1,1,1,1)
             body.append(tir.Evaluate(tir.Call(node.dtype,node.op,args,span)))
     stmt = tir.SeqStmt(body)
@@ -120,6 +129,8 @@ def assign(full, target, rows, cols, width, op, plan, colour=0, *, layout=None):
                   assigned=digest(_image(assigned)),execution_allowed=False)
     if layout is not None:
         record["layout"] = decision
+    if regions is not None:
+        record["regions"] = regions
     return record,assigned
 
 

@@ -94,7 +94,7 @@ def emit(record, entry, domain, *, sync, reuse, parallel=False, unroll=1, compac
     all_fields = {'stride','shape','base'}
     dynamic = all_fields if reuse == 'full' else {'base'}
     rounding = '  rvt_cfg_satu(0, false);\n  rvt_cfg_round_mode(0);'
-    if reuse != 'full':
+    if reuse != 'full' and 'regions' not in record:
         # Distinct descriptor roles are never clobbered by another field user.
         # Partial writes keep shape and stride while replacing the base.
         initialized = set()
@@ -132,20 +132,27 @@ def emit(record, entry, domain, *, sync, reuse, parallel=False, unroll=1, compac
             put('  rvt_parallel(0);')
         if j in fence:
             put('  rvt_sync_i(0xdeadbeef, 0);')
-    start, period, reps, delta = _loop(groups,ids,starts,unroll,fence)
-    end = start+period*reps
-    if any((j in fence) != ((start+(j-start)%period) in fence) for j in range(start,end)):
-        start,period,reps,delta,end = 0,1,1,0,1
-    for j in range(start):
-        wave(j)
-    if reps > 1:
-        put(f'  for (int step=0; step<{reps}; ++step) {{')
-    for j in range(start,start+period):
-        wave(j,delta)
-    if reps > 1:
-        put('  }')
-    for j in range(end,len(groups)):
-        wave(j)
+    fragments = None
+    if 'regions' in record:
+        from .rv_stream_regions import emit_regions
+        require(reuse == 'fixed' and not compact and unroll == 1, 'split policy')
+        fragments = emit_regions(record, put, parallel, fence)
+        start, period, reps, delta = fragments['loop']
+    else:
+        start, period, reps, delta = _loop(groups,ids,starts,unroll,fence)
+        end = start+period*reps
+        if any((j in fence) != ((start+(j-start)%period) in fence) for j in range(start,end)):
+            start,period,reps,delta,end = 0,1,1,0,1
+        for j in range(start):
+            wave(j)
+        if reps > 1:
+            put(f'  for (int step=0; step<{reps}; ++step) {{')
+        for j in range(start,start+period):
+            wave(j,delta)
+        if reps > 1:
+            put('  }')
+        for j in range(end,len(groups)):
+            wave(j)
     put('}\ntypedef struct { global_addr_t a,b,c; } stream_args;')
     put(f'int {entry}(const void * args) {{')
     put('  const stream_args *p = (const stream_args *)args;')
@@ -153,7 +160,10 @@ def emit(record, entry, domain, *, sync, reuse, parallel=False, unroll=1, compac
     put(f'  {entry}_inner(p->a,p->b,p->c);')
     put('  rvt_sync_i(0xdeadbeef, 0);\n  return 0;\n}')
     put(f'TPUKERNEL_FUNC_REGISTER({entry})')
-    return '\n'.join(lines)+'\n', dict(loop=[start,period,reps,delta],fences=sorted(fence),
+    trace = dict(loop=[start,period,reps,delta],fences=sorted(fence),
         tr={('dma' if d else 'math')+s:v for (d,s),v in tr.items()},gr=gr,
         hazards=edges,assumptions=['normal address dependencies','no asynchronous CFG clobber',
                                   'descriptor uses captured or ordered before reconfiguration'])
+    if fragments:
+        trace.update(fragments)
+    return '\n'.join(lines)+'\n', trace
