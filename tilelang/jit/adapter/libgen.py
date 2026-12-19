@@ -458,23 +458,13 @@ class LibraryGenerator(object):
         src_dir = self._ensure_tpu_workspace()
         definitions, includes = self._ppl_compile_flags(
             layout, src_dir, self.tpu_target.programming_model, "pcie", profiling=profiling)
-        common = definitions + ["-Dlibkernel_EXPORTS"
-                               ] + includes + ["-O3", "-DNDEBUG", "-fPIC", "-flto"]
-        kernel_o = os.path.join(src_dir, "kernel.o")
-        helper_o = os.path.join(src_dir, "ppl_helper.o")
-        libkernel = os.path.join(src_dir, "libkernel.so")
+        from .rv_pcie_build import device_commands
 
-        self._run_tpu_command(
-            [cross_gcc, *common, "-c",
-             os.path.join(src_dir, "kernel.c"), "-o", kernel_o], "Compile TPU kernel", timeout)
-        self._run_tpu_command(
-            [cross_gcc, *common, "-c",
-             str(layout.ppl_helper_source), "-o", helper_o], "Compile PPL helper", timeout)
-        self._run_tpu_command([
-            cross_gcc, "-shared", "-fPIC", "-flto", "-Wl,--no-undefined",
-            "-Wl,-soname,libkernel.so", "-o", libkernel, kernel_o, helper_o, "-Wl,--whole-archive",
-            str(layout.firmware_archive), "-Wl,--no-whole-archive", "-Wl,-s", "-ldl", "-lm"
-        ], "Link PCIe libkernel.so", timeout)
+        libkernel = os.path.join(src_dir, "libkernel.so")
+        steps = device_commands(cross_gcc, layout, src_dir, definitions, includes)
+        for command, description in zip(steps, ("Compile TPU kernel", "Compile PPL helper",
+                                                "Link PCIe libkernel.so")):
+            self._run_tpu_command(command, description, timeout)
 
         host_common = definitions + includes + [
             "-O3",

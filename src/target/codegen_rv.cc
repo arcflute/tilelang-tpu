@@ -497,21 +497,42 @@ void CodeGenTileLangTPU::EmitRVElementwise(
     PrintIndent();
     stream << "rvt_cfg_rsqrt_iter(3);\n";
   }
-  if (rv_order_) {
-    OrderSegment(rv_task_index_ - 1, "configure");
-    if (pending_load_.tr) {
-      PrintIndent();
-      stream << "rvt_dma_ld(" << pending_load_.tr << ", 32);\n";
-      const auto owner = rv_task_id_;
-      rv_task_id_ = rv_function_ + "/t" + std::to_string(rv_pair_rank_);
-      OrderSegment(rv_pair_rank_, "issue");
-      rv_task_id_ = owner;
-      pending_load_ = {};
-    }
+  if (rv_order_) OrderSegment(rv_task_index_ - 1, "configure");
+  auto issue_add = [&]() {
+    PrintIndent();
+    stream << "rvt_f" << operation << "(10, 8, 9);\n";
+    if (rv_order_) OrderSegment(rv_task_index_ - 1, "issue");
+  };
+  if (!pending_load_.tr) {
+    issue_add();
+    return;
   }
-  PrintIndent();
-  stream << "rvt_f" << operation << "(10, 8, 9);\n";
-  if (rv_order_) OrderSegment(rv_task_index_ - 1, "issue");
+  auto issue_load = [&]() {
+    PrintIndent();
+    stream << "rvt_dma_ld(" << pending_load_.tr << ", 32);\n";
+    const auto owner = rv_task_id_;
+    rv_task_id_ = rv_function_ + "/t" + std::to_string(rv_pair_rank_);
+    OrderSegment(rv_pair_rank_, "issue");
+    rv_task_id_ = owner;
+  };
+  if (rv_parallel_) {
+    PrintIndent();
+    stream << "rvt_parallel(1);\n";
+    OrderSegment(rv_task_index_ - 1, "parallel_open");
+  }
+  if (rv_reverse_) {
+    issue_add();
+    issue_load();
+  } else {
+    issue_load();
+    issue_add();
+  }
+  if (rv_parallel_) {
+    PrintIndent();
+    stream << "rvt_parallel(0);\n";
+    OrderSegment(rv_task_index_ - 1, "parallel_close");
+  }
+  pending_load_ = {};
 }
 
 // Extended operations own their fixed registers until the completion fence.

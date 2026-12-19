@@ -78,7 +78,7 @@ def _access(op,positions=None):
     return kind,[k for k,mode in zip(keys,nargs) if mode==1],dest
 
 
-def values(shadow, case, seed=731):
+def values(shadow, case, seed=731, *, allocation_order=None):
     """Compare every operand, value version, consumer and observable store."""
     original = shadow['storage_reference']['original_facts']['operations']
     actual = shadow['allocated_facts']['operations']
@@ -97,6 +97,15 @@ def values(shadow, case, seed=731):
     order = [i for g in case['groups'] for i in g]
     need(len(original)==len(names)==len(actual) and len(set(names))==len(names)
          and sorted(order)==list(range(len(names))), 'source count')
+    physical = list(range(len(order)))
+    if allocation_order is not None:
+        # Physical definitions follow the parent TIR. Only the issue order
+        # inside its sole prepared pair can differ.
+        parent = []
+        for group in case['groups']:
+            parent.extend(sorted(group, key=lambda i: case['issued'][i]['kind']=='add'))
+        need(wire_equal(parent, allocation_order), 'wrong parent allocation order')
+        physical = [parent.index(i) for i in order]
     inputs, defs, results, reads, uses = {}, {}, {}, {}, {}
     for i,op in enumerate(original):
         kind, keys, dest = _access(op)
@@ -124,13 +133,15 @@ def values(shadow, case, seed=731):
         old = dict(slots)
         if len(group)==2:
             a,b = group
+            if allocation_order is not None and case['issued'][a]['kind']=='add':
+                a,b = b,a
             pair = interleave(case['issued'][a],case['issued'][b],
                               {k:names[v[0]] for k,v in old.items()},[names[q] for q in reads[b]])
             need(pair['first_error'] is None,'overlapping read before completion')
             per_group.append([a,b,pair])
         writes, end_reads = {}, []
         for i in group:
-            kind, keys, dest = _access(actual[rank],addresses)
+            kind, keys, dest = _access(actual[physical[rank]],addresses)
             row = case['issued'][i]
             need((kind,keys,dest,names[i])==(row['kind'],row['reads'],row['dest'],row['name'])
                  and kind==case['source'][i]['kind'], 'allocated instruction')

@@ -55,7 +55,7 @@ def inspect(shadow, original, header, rows, native):
     return _inspect(shadow, original, header, rows, native)
 
 
-def _inspect(shadow, original, header, rows, native, *, test_guard=None, subset=None):
+def _inspect(shadow, original, header, rows, native, *, test_guard=None, subset=None, direction=None):
     """The test consumer also checks a concrete call at every required boundary."""
     guard = MIXED_GUARD if test_guard is None else test_guard
     late = subset is not None or (test_guard is not None and header['variant'] == 'G_late')
@@ -69,7 +69,15 @@ def _inspect(shadow, original, header, rows, native, *, test_guard=None, subset=
     need(set(native)=={'source','events'} and text.startswith(guard)
          and base.startswith(MIXED_GUARD) and text.isascii(), 'guarded ASCII required')
     order = [i for group in case['groups'] for i in group]
-    if subset is None:
+    reverse = scoped = False
+    if direction is not None:
+        need(test_guard is not None and subset is None and not late, 'direction guard')
+        reverse, scoped = direction
+        need(type(reverse) is type(scoped) is bool and (reverse or scoped), 'direction flags')
+        label = 'G_pre' + ('_rev' if reverse else '') + ('_par' if scoped else '')
+        need(header['variant']==label, 'direction label')
+        groups = _groups(case, 'G_pre')
+    elif subset is None:
         groups = _groups(case, 'G_pre' if late else header['variant'])
     else:
         # Split only along a validated original two-command boundary.
@@ -81,7 +89,7 @@ def _inspect(shadow, original, header, rows, native, *, test_guard=None, subset=
         groups = [part for g in original['groups']
                   for part in ([g] if g in joined else [[v] for v in g])]
     retained = None
-    version = VERSION
+    version = VERSION if direction is None else "rv-pair-direction-v1"
     if header['variant'] == 'S_desc':
         version = DESCRIPTOR_VERSION
         # Use the physical instructions and the old drain boundaries, not a proposed row.
@@ -173,7 +181,13 @@ def _inspect(shadow, original, header, rows, native, *, test_guard=None, subset=
                     generations[key] += 1
                     held[key] = [order[k],generations[key],len(events),payload]
                 events.append(['configure',order[k]])
-            for k,op in zip(batch, actions):
+            if pair and scoped:
+                need(segment(ids[-1], 'parallel_open', 1)==['  rvt_parallel(1);\n'], 'scope entry')
+                events.append(['parallel_open', len(events)])
+            issues = list(zip(batch,actions))
+            if pair and reverse:
+                issues.reverse()
+            for k,op in issues:
                 line, = segment(k,'issue',1)
                 reg = _register(op,pair or order[k] == retained)
                 if op['kind']=='load':
@@ -185,6 +199,8 @@ def _inspect(shadow, original, header, rows, native, *, test_guard=None, subset=
                 events.append(['issue',i])
                 for key in op['fields']:
                     held[key].append(len(events)-1)
+                if direction is not None:
+                    continue
                 last = k==ids[-1]
                 expected_rows.append(dict(rank=str(k),source=str(i),span=conf[k]['span'],
                     tr=reg,step=('rename' if i == retained else 'single' if not pair else 'join' if last else 'late' if late else 'prepare'),
@@ -193,6 +209,17 @@ def _inspect(shadow, original, header, rows, native, *, test_guard=None, subset=
                 if subset is not None:
                     gen = generations['TR'+str(spare(case['descriptor_pool']))] if pair else 0
                     expected_rows[-1]['generation'] = str(gen)
+        if pair and scoped:
+            need(segment(ids[-1], 'parallel_close', 1)==['  rvt_parallel(0);\n'], 'scope exit')
+            events.append(['parallel_close', len(events)])
+        if direction is not None:
+            for k, op in zip(ids, ops):
+                last = k == ids[-1]
+                expected_rows.append(dict(rank=str(k), issue_rank=str(seq.index(order[k])),
+                    source=str(order[k]),span=conf[k]['span'],tr=_register(op,pair),
+                    step='single' if not pair else 'join' if last else 'prepare',
+                    wait=str(len(events)) if last else '-',
+                    prefix=','.join(map(str,seq)) if last else ''))
         marker = len(events)
         wait = ('  __tilelang_shadow_wait('+str(marker)+', 0xdeadbeef, 0);\n'
                 if test_guard is None else '  rvt_sync_i(0xdeadbeef, 0);\n')
@@ -203,11 +230,13 @@ def _inspect(shadow, original, header, rows, native, *, test_guard=None, subset=
     need(wire_equal(rows,expected_rows) and text[offset:]==base[oldpos:]
          and len(events)<=128 and text.count('rvt_sync_i(') == (1 if test_guard is None else len(groups)+1), 'instruction, drain or wrapper')
     _observations(native['events'],emitted,observations,case,order,fn)
+    if reverse:
+        groups = [g[::-1] for g in groups]
     case.update(groups=groups,prefixes=prefixes)
     if header['variant'] in ('S_order', 'S_desc') or (subset is not None and not joined):
         case['credits'] = 1
     from .rv_order_values import values
-    flow = values(shadow,case)
+    flow = values(shadow,case,allocation_order=order if direction is not None else None)
     return case,dict(events=events,leases=leases,flow=flow,groups=groups,
                      waits=len(groups),wrapper=1,peak=max(map(len,groups)),
                      physical=digest([shadow['schedule_after_address'],rows,events,text]))

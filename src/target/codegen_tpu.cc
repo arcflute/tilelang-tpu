@@ -34,6 +34,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <functional>
 #include <exception>
 #include <sstream>
@@ -129,6 +130,99 @@ static size_t ShadowIndex(const String& text, size_t limit) {
   return value;
 }
 
+void CodeGenTileLangTPU::EnableRVComparison(const PrimFunc& f, const String& operation,
+                                             bool grouped, bool panel) {
+  RV_SHADOW_REQUIRE(rv_explain_ && !rv_shadow_ && !rv_reference_ && rv_comparison_entry_.empty());
+  RV_SHADOW_REQUIRE(target_programming_model_ == "rv" && target_chip_ == "bm1690e");
+  RV_SHADOW_REQUIRE(operation == "add" || operation == "sub" || operation == "mul");
+  RV_SHADOW_REQUIRE(f->params.size() == 3 && f->buffer_map.size() == 3);
+  auto no_alias = f->GetAttr<Bool>("tir.noalias");
+  RV_SHADOW_REQUIRE(no_alias.defined() && no_alias.value()->value);
+  for (const auto& kv : f->buffer_map) {
+    const auto& b = kv.second;
+    RV_SHADOW_REQUIRE(b.scope() == "global" && b->dtype == DataType::Float(16));
+    RV_SHADOW_REQUIRE(b->shape.size() == 2 && b->strides.empty() && is_zero(b->elem_offset));
+    for (int j = 0; j < 2; ++j) {
+      const auto* n = b->shape[j].as<IntImmNode>();
+      RV_SHADOW_REQUIRE(n && n->value == (panel ? (j ? 2048 : 64) : (j ? 160 : 4)));
+    }
+  }
+  rv_binary_ = "tl.tpu." + std::string(operation);
+  rv_panel_ = panel;
+  rv_comparison_entry_ = std::string(panel ? "rv87" : "rv85") + (grouped ? "g" : "s") +
+                         std::string(operation);
+}
+
+// A panel is replayed 32 times by the device loop. Even direct calls to the
+// native description API must establish that it covers all four columns.
+static void CheckPanelPointer(const Var& var) {
+  const auto* ptr = var->type_annotation.as<PointerTypeNode>();
+  RV_SHADOW_REQUIRE(ptr && ptr->storage_scope == "shared.dyn");
+  const auto* type = ptr->element_type.as<PrimTypeNode>();
+  RV_SHADOW_REQUIRE(type && type->dtype == DataType::Float(16));
+}
+
+static void CheckSerialPanel(const PrimFunc& f) {
+  const auto* loop = f->body.as<ForNode>();
+  RV_SHADOW_REQUIRE(loop && is_zero(loop->min) && is_const_int(loop->extent, 4));
+  std::set<const BufferNode*> locals;
+  std::set<int64_t> offsets;
+  Stmt body = loop->body;
+  for (int i = 0; i < 3; ++i) {
+    const auto* alloc = body.as<AllocateNode>();
+    RV_SHADOW_REQUIRE(alloc && is_one(alloc->condition) && alloc->dtype == DataType::Float(16));
+    CheckPanelPointer(alloc->buffer_var);
+    const auto* decl = alloc->body.as<DeclBufferNode>();
+    RV_SHADOW_REQUIRE(decl && decl->buffer->data.same_as(alloc->buffer_var));
+    const auto& b = decl->buffer;
+    RV_SHADOW_REQUIRE(locals.insert(b.get()).second && b->strides.empty() && is_zero(b->elem_offset));
+    RV_SHADOW_REQUIRE(alloc->extents.size() == 2 && b->shape.size() == 2);
+    for (int j = 0; j < 2; ++j) {
+      RV_SHADOW_REQUIRE(is_const_int(alloc->extents[j], j ? 512 : 64));
+      RV_SHADOW_REQUIRE(is_const_int(b->shape[j], j ? 512 : 64));
+    }
+    auto addr = f->attrs.GetAttr<PrimExpr>(tl::tpuv7::AddressAttrKey(alloc->buffer_var->name_hint));
+    RV_SHADOW_REQUIRE(addr.defined());
+    const auto* offset = addr.value().as<IntImmNode>();
+    RV_SHADOW_REQUIRE(offset && offset->value % 64 == 0 && offsets.insert(offset->value).second);
+    body = decl->body;
+  }
+  int64_t end = 0;
+  for (int64_t addr : offsets) {
+    RV_SHADOW_REQUIRE(addr >= end && addr <= 262144 - 1024);
+    end = addr + 1024;
+  }
+
+  // EnableRVReference has checked the region types, modes and extents.
+  const auto* seq = body.as<SeqStmtNode>();
+  RV_SHADOW_REQUIRE(seq && seq->seq.size() == 4);
+  const BufferNode* slot[3] = {};
+  arith::Analyzer analyzer;
+  for (size_t k = 0; k < 4; ++k) {
+    const auto* stmt = seq->seq[k].as<EvaluateNode>();
+    RV_SHADOW_REQUIRE(stmt);
+    const auto& args = stmt->value.as<CallNode>()->args;
+    RV_SHADOW_REQUIRE(args.size() == (k == 2 ? 4U : 3U));
+    for (size_t i = 1; i < args.size(); ++i) {
+      const auto* load = args[i].as<CallNode>()->args[0].as<BufferLoadNode>();
+      const auto& b = load->buffer;
+      RV_SHADOW_REQUIRE(is_zero(load->indices[0]));
+      if ((k < 2 && i == 1) || (k == 3 && i == 2)) {
+        RV_SHADOW_REQUIRE(b.same_as(f->buffer_map.at(f->params[k == 3 ? 2 : k])));
+        RV_SHADOW_REQUIRE(is_zero(analyzer.Simplify(load->indices[1] - loop->loop_var * 512)));
+      } else {
+        RV_SHADOW_REQUIRE(locals.count(b.get()) && is_zero(load->indices[1]));
+        if (k < 2 || (k == 2 && i == 1)) {
+          slot[k] = b.get();
+        } else {
+          RV_SHADOW_REQUIRE(slot[k == 3 ? 2 : i - 2] == b.get());
+        }
+      }
+    }
+  }
+  RV_SHADOW_REQUIRE(slot[0] != slot[1] && slot[0] != slot[2] && slot[1] != slot[2]);
+}
+
 void CodeGenTileLangTPU::EnableRVReference(const PrimFunc& f) {
   RV_SHADOW_REQUIRE(rv_explain_ && !rv_draft_ && !rv_shadow_);
   RV_SHADOW_REQUIRE(target_programming_model_ == "rv" && target_chip_ == "bm1690e");
@@ -147,8 +241,8 @@ void CodeGenTileLangTPU::EnableRVReference(const PrimFunc& f) {
       const auto* call = eval->value.as<CallNode>();
       RV_SHADOW_REQUIRE(call && call->op.same_as(builtin::call_extern()) && !call->args.empty());
       const auto* op = call->args[0].as<StringImmNode>();
-      RV_SHADOW_REQUIRE(op && (op->value == "tl.tpu.copy" || op->value == "tl.tpu.add"));
-      const bool add = op->value == "tl.tpu.add";
+      RV_SHADOW_REQUIRE(op && (op->value == "tl.tpu.copy" || op->value == rv_binary_));
+      const bool add = op->value == rv_binary_;
       RV_SHADOW_REQUIRE_EQ(call->args.size(), add ? 4U : 3U);
       int globals = 0;
       for (size_t i = 1; i < call->args.size(); ++i) {
@@ -161,7 +255,7 @@ void CodeGenTileLangTPU::EnableRVReference(const PrimFunc& f) {
         globals += b->buffer.scope() == "global";
         for (int j = 0; j < 2; ++j) {
           const auto* d = r->args[j + 2].as<IntImmNode>();
-          RV_SHADOW_REQUIRE(d && d->value == (j ? 32 : 4));
+          RV_SHADOW_REQUIRE(d && d->value == (rv_panel_ ? (j ? 512 : 64) : (j ? 32 : 4)));
         }
       }
       RV_SHADOW_REQUIRE_EQ(globals, add ? 0 : 1);
@@ -170,6 +264,10 @@ void CodeGenTileLangTPU::EnableRVReference(const PrimFunc& f) {
     }
   });
   RV_SHADOW_REQUIRE(adds && adds < count && extent * count <= 32);
+  if (!rv_comparison_entry_.empty()) {
+    RV_SHADOW_REQUIRE(count == adds * 4 && adds * extent == (rv_panel_ ? 4 : 5));
+  }
+  if (rv_panel_) CheckSerialPanel(f);
   rv_reference_ = true;
 }
 
@@ -252,7 +350,7 @@ void CodeGenTileLangTPU::EnableRVShadow(
         RV_SHADOW_REQUIRE(call->args.size() >= 3U);
         const auto* name = call->args[0].as<StringImmNode>();
         RV_SHADOW_REQUIRE(name);
-        bool add = name->value == "tl.tpu.add";
+        bool add = name->value == rv_binary_;
         RV_SHADOW_REQUIRE(add || name->value == "tl.tpu.copy");
         const auto* region = call->args[1].as<CallNode>();
         RV_SHADOW_REQUIRE(region && !region->args.empty());
@@ -355,7 +453,7 @@ void CodeGenTileLangTPU::EmitRVScopeBoundary() {
 void CodeGenTileLangTPU::EnableRVStaticSerial(
     const PrimFunc& f, const Array<Map<String, String>>& events,
     const Array<PrimExpr>& calls, const Map<String, String>& header,
-    const Array<Map<String, String>>& instructions, bool first_pair_test) {
+    const Array<Map<String, String>>& instructions, bool first_pair_test, bool direction) {
   RV_SHADOW_REQUIRE(!rv_reference_ && !rv_order_ && !rv_static_serial_);
   RV_SHADOW_REQUIRE_EQ(f->params.size(), 3U);
   RV_SHADOW_REQUIRE_EQ(f->buffer_map.size(), 3U);
@@ -378,7 +476,16 @@ void CodeGenTileLangTPU::EnableRVStaticSerial(
   RV_SHADOW_REQUIRE(calls.size() == 8);
   if (first_pair_test) {
     const auto& variant = header.at("variant");
-    RV_SHADOW_REQUIRE(variant == "S_desc" || variant == "G_late" || variant == "G_pre");
+    if (direction) {
+      // These switches affect the issue stream only. The visitor and
+      // descriptor preparation always follow the allocated module.
+      rv_direction_ = true;
+      rv_reverse_ = variant == "G_pre_rev" || variant == "G_pre_rev_par";
+      rv_parallel_ = variant == "G_pre_par" || variant == "G_pre_rev_par";
+      RV_SHADOW_REQUIRE(rv_reverse_ || rv_parallel_);
+    } else {
+      RV_SHADOW_REQUIRE(variant == "S_desc" || variant == "G_late" || variant == "G_pre");
+    }
     // A single original load/Add pair. Validate its complete V2 event table
     // before switching to concrete test waits. No model-wait provider.
     RV_SHADOW_REQUIRE(events.size() + 1 == 3 * calls.size());
@@ -396,7 +503,7 @@ void CodeGenTileLangTPU::EnableRVStaticSerial(
   RV_SHADOW_REQUIRE(permuted != layout);
   if (first_pair_test) {
     RV_SHADOW_REQUIRE(rv_rename_rank_ >= 0);
-    RV_SHADOW_REQUIRE((rv_pair_rank_ >= 0) == (header.at("variant") == "G_pre"));
+    RV_SHADOW_REQUIRE((rv_pair_rank_ >= 0) == (direction || header.at("variant") == "G_pre"));
   } else {
     RV_SHADOW_REQUIRE(rv_pair_rank_ < 0 && rv_rename_rank_ < 0);
   }
@@ -425,10 +532,11 @@ void CodeGenTileLangTPU::EnableRVOrder(const Map<String, String>& header,
   const bool serial_tr = header.at("variant") == "S_desc";
   const bool layout = header.at("variant") == "S_layout";
   RV_SHADOW_REQUIRE(header.at("version") ==
-                    (subset ? "rv-pair-subset-v1" : layout ? "rv-serial-layout-v1" : serial_tr ? "rv-order-v2" : "rv-order-v1"));
+                    (rv_direction_ ? "rv-pair-direction-v1" :
+                     subset ? "rv-pair-subset-v1" : layout ? "rv-serial-layout-v1" : serial_tr ? "rv-order-v2" : "rv-order-v1"));
   RV_SHADOW_REQUIRE(header.at("pool") == rv_shadow_events_[0].at("pool"));
   const bool late = subset || (rv_static_serial_ && header.at("variant") == "G_late");
-  const bool grouped = header.at("variant") == "G_pre" || late;
+  const bool grouped = rv_direction_ || header.at("variant") == "G_pre" || late;
   RV_SHADOW_REQUIRE(layout || serial_tr || grouped || header.at("variant") == "S_order");
   RV_SHADOW_REQUIRE_EQ(instructions.size(), rv_shadow_calls_.size());
   size_t cursor = 0, event = 0;
@@ -436,7 +544,7 @@ void CodeGenTileLangTPU::EnableRVOrder(const Map<String, String>& header,
   for (size_t i = 0; i < instructions.size(); ++i) {
     const auto& row = instructions[i];
     const auto& e = rv_shadow_events_[cursor];
-    RV_SHADOW_REQUIRE_EQ(row.size(), subset ? 8U : 7U);
+    RV_SHADOW_REQUIRE_EQ(row.size(), (subset || rv_direction_) ? 8U : 7U);
     for (const char* k : {"rank", "source", "span", "step", "tr", "wait", "prefix"})
       RV_SHADOW_REQUIRE(row.count(k));
     RV_SHADOW_REQUIRE_EQ(ShadowIndex(row.at("rank"), 32), i);
@@ -471,9 +579,21 @@ void CodeGenTileLangTPU::EnableRVOrder(const Map<String, String>& header,
     RV_SHADOW_REQUIRE(row.at("step") == step);
     size_t tr = ShadowIndex(e.at("load_tr"), 32);
     RV_SHADOW_REQUIRE_EQ(ShadowIndex(row.at("tr"), 32), keep ? tr : tr ? 9U : 0U);
-    if (i) prefix += ",";
-    prefix += std::string(e.at("source_ordinal"));
+    if (rv_direction_) {
+      const size_t issue = !rv_reverse_ ? i : first ? i + 1 : last ? i - 1 : i;
+      RV_SHADOW_REQUIRE(row.count("issue_rank"));
+      RV_SHADOW_REQUIRE_EQ(ShadowIndex(row.at("issue_rank"), 8), issue);
+    }
+    if (!(first && rv_reverse_)) {
+      if (i) prefix += ",";
+      prefix += std::string(e.at("source_ordinal"));
+      if (last && rv_reverse_) {
+        RV_SHADOW_REQUIRE(i > 0);
+        prefix += "," + std::string(instructions[i - 1].at("source"));
+      }
+    }
     event += 2;
+    if (last && rv_parallel_) event += 2;
     RV_SHADOW_REQUIRE(row.at("prefix") == (first ? "" : prefix));
     RV_SHADOW_REQUIRE(row.at("wait") == (first ? "-" : std::to_string(event)));
     rv_order_waits_.push_back(first ? -1 : static_cast<int>(event++));
@@ -507,7 +627,7 @@ void CodeGenTileLangTPU::FinishOrderedTask() {
   int id = rv_order_waits_[rank];
   if (id < 0) return;
   PrintIndent();
-  if (rv_static_serial_) {
+  if (rv_static_serial_ || !rv_comparison_entry_.empty()) {
     stream << "rvt_sync_i(0xdeadbeef, 0);\n";
   } else {
     stream << "__tilelang_shadow_wait(" << id << ", 0xdeadbeef, 0);\n";
@@ -1210,7 +1330,7 @@ void CodeGenTileLangTPU::VisitExpr_(const CallNode *op, std::ostream &os) {
     ICHECK(op_name_node) << "TPU call_extern function name must be a StringImm";
     std::string op_name = op_name_node->value;
     if (rv_shadow_) {
-      RV_SHADOW_REQUIRE(op_name == "tl.tpu.copy" || (rv_shadow_mixed_ && op_name == "tl.tpu.add"));
+      RV_SHADOW_REQUIRE(op_name == "tl.tpu.copy" || (rv_shadow_mixed_ && op_name == rv_binary_));
       RV_SHADOW_REQUIRE_LT(rv_shadow_cursor_ + 1, rv_shadow_events_.size());
       const auto& e = rv_shadow_events_[rv_shadow_cursor_];
       RV_SHADOW_REQUIRE_EQ(std::string(e.at("kind")), "configure");
@@ -2161,6 +2281,8 @@ void CodeGenTileLangTPU::AddFunction(const PrimFunc &f) {
     size_t data_event = 0;
     std::set<const VarNode*> allocated, globals;
     std::set<const BufferNode*> declared, used;
+    std::map<const BufferNode*, size_t> panel_values;
+    std::set<size_t> panel_reads;
     for (auto kv : f->buffer_map) globals.insert(kv.second->data.get());
     // Only the canonical static, dominating Allocate/DeclBuffer prefix.
     bool in_sequence = false;
@@ -2173,6 +2295,7 @@ void CodeGenTileLangTPU::AddFunction(const PrimFunc &f) {
         if (rv_shadow_mixed_) {
           RV_SHADOW_REQUIRE(!in_sequence && allocated.size() < 16U);
           RV_SHADOW_REQUIRE(allocated.insert(n->buffer_var.get()).second);
+          if (rv_panel_) CheckPanelPointer(n->buffer_var);
           RV_SHADOW_REQUIRE(n->dtype == DataType::Float(16) && n->extents.size() == 2U);
           RV_SHADOW_REQUIRE(is_one(n->condition));
           auto* d = n->body.as<DeclBufferNode>();
@@ -2204,7 +2327,7 @@ void CodeGenTileLangTPU::AddFunction(const PrimFunc &f) {
         auto* call = evaluated->value.as<CallNode>(); RV_SHADOW_REQUIRE(call);
         RV_SHADOW_REQUIRE(call->op.same_as(builtin::call_extern()) && !call->args.empty());
         auto* name = call->args[0].as<StringImmNode>();
-        const bool add = name && name->value == "tl.tpu.add";
+        const bool add = name && name->value == rv_binary_;
         RV_SHADOW_REQUIRE(name && (name->value == "tl.tpu.copy" || (rv_shadow_mixed_ && add)));
         RV_SHADOW_REQUIRE_EQ(call->args.size(), add ? 4U : 3U);
         if (rv_shadow_mixed_) {
@@ -2230,6 +2353,28 @@ void CodeGenTileLangTPU::AddFunction(const PrimFunc &f) {
             RV_SHADOW_REQUIRE(b->dtype == DataType::Float(16) && b->shape.size() == 2U);
             RV_SHADOW_REQUIRE(b->strides.empty() && is_zero(b->elem_offset));
             const bool global = b.scope() == "global";
+            if (rv_panel_) {
+              // Reconstruct each producer from source ordinal and operand, including
+              // the two destructive reuses. A reused slot must have been read.
+              size_t id = ShadowIndex(rv_shadow_events_[data_event - 2].at("source_ordinal"), 16);
+              size_t role = id % 4;
+              RV_SHADOW_REQUIRE(add == (role == 2));
+              RV_SHADOW_REQUIRE(global == (!add && (i == (role == 3 ? 2U : 1U))));
+              if (global) {
+                auto param = f->params[role == 3 ? 2 : role];
+                auto col = load->indices[1].as<IntImmNode>();
+                RV_SHADOW_REQUIRE(f->buffer_map.at(param).same_as(b));
+                RV_SHADOW_REQUIRE(is_zero(load->indices[0]) && col && col->value == int64_t(id / 4 * 512));
+              } else if (mode->value == 2) {
+                auto it = panel_values.find(b.get());
+                RV_SHADOW_REQUIRE(it == panel_values.end() || panel_reads.count(it->second));
+                panel_values[b.get()] = id;
+              } else {
+                size_t producer = add ? id - (i == 2 ? 2 : 1) : id - 1;
+                RV_SHADOW_REQUIRE(panel_values.count(b.get()) && panel_values.at(b.get()) == producer);
+                RV_SHADOW_REQUIRE(panel_reads.insert(producer).second);
+              }
+            }
             if (global) {
               RV_SHADOW_REQUIRE(globals.count(b->data.get()));
               ++global_count;
@@ -2253,7 +2398,7 @@ void CodeGenTileLangTPU::AddFunction(const PrimFunc &f) {
               RV_SHADOW_REQUIRE(offset->value >= 0 && offset->value <= size->value - extent->value);
               RV_SHADOW_REQUIRE(global || extent->value == size->value);
               if (rv_static_serial_ || rv_subset_) {
-                RV_SHADOW_REQUIRE_EQ(extent->value, j ? 32 : 4);
+                RV_SHADOW_REQUIRE_EQ(extent->value, rv_panel_ ? (j ? 512 : 64) : (j ? 32 : 4));
                 RV_SHADOW_REQUIRE_EQ(offset->value % extent->value, 0);
               }
               if (i == 1) tile[j] = extent->value;
@@ -2261,9 +2406,10 @@ void CodeGenTileLangTPU::AddFunction(const PrimFunc &f) {
             }
           }
           RV_SHADOW_REQUIRE_EQ(global_count, add ? 0 : 1);
-          RV_SHADOW_REQUIRE(tile[0] * tile[1] <= 4096);
+          RV_SHADOW_REQUIRE(rv_panel_ ? tile[0] * tile[1] == 32768 : tile[0] * tile[1] <= 4096);
           if (scoped) {
-            RV_SHADOW_REQUIRE(tile[0] == 4 && tile[1] == 32);
+            RV_SHADOW_REQUIRE(rv_panel_ ? (tile[0] == 64 && tile[1] == 512) :
+                                         (tile[0] == 4 && tile[1] == 32));
             route << ";";
             RV_SHADOW_REQUIRE_LT(data_event, rv_shadow_events_.size());
             if (rv_shadow_events_[data_event].at("kind") == "wait") {
@@ -2285,6 +2431,15 @@ void CodeGenTileLangTPU::AddFunction(const PrimFunc &f) {
       RV_SHADOW_REQUIRE(!positions.empty() && cap.defined());
       const auto* bytes = cap.value().as<IntImmNode>();
       RV_SHADOW_REQUIRE(bytes && bytes->value >= 64 && *positions.rbegin() <= bytes->value - 64);
+      if (rv_panel_) {
+        RV_SHADOW_REQUIRE(positions.size() == 4 && adds == 4 && panel_reads.size() == 12 &&
+                          bytes->value == 262144);
+        int64_t end = 0;
+        for (int64_t pos : positions) {
+          RV_SHADOW_REQUIRE(pos >= end && pos <= bytes->value - 1024);
+          end = pos + 1024;
+        }
+      }
       RV_SHADOW_REQUIRE(operations == adds * 4 && adds >= 2);
     }
     if (rv_static_serial_) {
@@ -2354,6 +2509,11 @@ void CodeGenTileLangTPU::AddFunction(const PrimFunc &f) {
   CodeGenC::PrintType(f->ret_type, stream);
   this->PrintExtraAttrs(f, stream);
   std::string global_name = static_cast<std::string>(global_symbol.value());
+  std::string entry = "main_kernel";
+  if (!rv_comparison_entry_.empty()) {
+    entry = rv_comparison_entry_;
+    global_name = entry + "_inner";
+  }
   ICHECK(global_name != "main" && global_name != "main_kernel")
       << "TPU inner-kernel global_symbol " << global_name
       << " conflicts with a generated runtime entry; use main_kernel_inner or "
@@ -2422,7 +2582,9 @@ void CodeGenTileLangTPU::AddFunction(const PrimFunc &f) {
     descriptor_rank_[buffer_node->data.get()] = buffer_node->shape.size();
     std::string inst =
         "__tilelang_tpu_tensor_info " + rid + " = {.shape = " + shape_s +
-        ", .stride = {0}, .addr = " + vid + ", .default_stride = true};\n";
+        ", .stride = {0}, .addr = " + vid +
+        (rv_panel_ ? " + (global_addr_t)panel_row * 2048 * 2" : "") +
+        ", .default_stride = true};\n";
     global_descriptor_declarations.push_back(inst);
     this->var_idmap_[v_node] = rid;
     compiler_descriptor_vars_.insert(v_node);
@@ -2460,11 +2622,17 @@ void CodeGenTileLangTPU::AddFunction(const PrimFunc &f) {
                    {"operation", "rvt_cfg_lanemask"}, {"completion_contract", "UNKNOWN"}});
   }
 
+  // One device loop over contiguous 64-row panels. The finite inner plan
+  // ends with a checked drain before any slot is reused by the next panel.
+  if (rv_panel_) {
+    stream << "  for (int panel_row = 0; panel_row < 2048; panel_row += 64) {\n";
+  }
   for (const std::string &declaration : global_descriptor_declarations) {
     this->PrintIndent();
     this->stream << declaration;
   }
   this->PrintStmt(f->body);
+  if (rv_panel_) stream << "  }\n";
   ICHECK_EQ(tpukernel_parallel_depth_, 0)
       << "TPU-Kernel parallel_start has no matching end";
   this->EndScope(func_scope);
@@ -2486,7 +2654,7 @@ void CodeGenTileLangTPU::AddFunction(const PrimFunc &f) {
   this->stream << "} " << api_name << ";\n";
   // The selected backend uniquely owns its command-stream lifecycle.
   this->stream << "int "
-               << "main_kernel(const void * args) {\n"
+               << entry << "(const void * args) {\n"
                << "  " << api_name << " *api = (" << api_name << "*)args;\n";
   if (target_programming_model_ == "tpukernel") {
     this->stream << "  tpu_initialize();\n";
@@ -2525,7 +2693,7 @@ void CodeGenTileLangTPU::AddFunction(const PrimFunc &f) {
   }
   this->stream << "  return 0;\n}\n";
   this->stream << "TPUKERNEL_FUNC_REGISTER("
-               << "main_kernel)\n";
+               << entry << ")\n";
 }
 
 } // namespace codegen

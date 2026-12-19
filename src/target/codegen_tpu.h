@@ -58,12 +58,15 @@ public:
   void EnableRVScopes(const Map<String, String>& header,
                       const Array<Map<String, String>>& actions);
   // Description only. Neither outlet participates in kernel_source.
+  // Set only by the private-source comparison outlet, never by ordinary lowering.
+  void EnableRVComparison(const PrimFunc& f, const String& operation, bool grouped,
+                          bool panel = false);
   void EnableRVReference(const PrimFunc& f);
   // Static host object inspection only. Never part of BuildTileLangTPUObserved.
   void EnableRVStaticSerial(const PrimFunc& f, const Array<Map<String, String>>& events,
                             const Array<PrimExpr>& calls, const Map<String, String>& header,
                             const Array<Map<String, String>>& instructions,
-                            bool first_pair_test = false);
+                            bool first_pair_test = false, bool direction = false);
   void EnableRVOrder(const Map<String, String>& header,
                      const Array<Map<String, String>>& instructions, bool subset = false);
   Array<Map<String, String>> RVEvents() const { return rv_events_; }
@@ -274,10 +277,14 @@ private:
   size_t rv_scope_cursor_{0};
   void EmitRVScopeBoundary();
 
+  bool rv_panel_{false};
+  std::string rv_comparison_entry_;
+  std::string rv_binary_{"tl.tpu.add"};
   bool rv_static_serial_{false};
   bool rv_reference_{false}, rv_order_{false};
   // Retaining a pool register does not imply deferred issue or a merged wait.
   bool rv_subset_{false};
+  bool rv_direction_{false}, rv_reverse_{false}, rv_parallel_{false};
   int rv_rename_rank_{-1};
   int rv_pair_rank_{-1};
   size_t rv_order_offset_{0};

@@ -48,10 +48,22 @@ def _options(options):
                         from .rv_pair_subset_check import validate as validate_subset
                         validate_subset(options)
                         defaults['subset_study'] = None
+                    if 'pcie_pair_study' in options:
+                        from .rv_pcie_pair_check import validate_request
+                        validate_request(options)
+                        defaults['pcie_pair_study'] = None
+                    if 'late_model_study' in options:
+                        from .rv_late_model_check import validate_request
+                        validate_request(options)
+                        defaults['late_model_study'] = None
                     if 'first_pair_study' in options:
                         from .rv_first_pair_check import validate_request
                         validate_request(options)
                         defaults['first_pair_study'] = None
+                        if 'direction_study' in options:
+                            from .rv_pair_direction_check import validate_request
+                            validate_request(options)
+                            defaults['direction_study'] = None
                     if 'layout_study' in options:
                         from .rv_order_layout_check import VERSION as layout_version
                         from .rv_order_check import DESCRIPTOR_VERSION, ET_REL_VERSION, MODEL_UNIT_VERSION
@@ -780,11 +792,24 @@ def preview_safely(analysis, source, before, after, original, target, options, i
                                     extra['pair_subset'] = checked(
                                         target, assigned[key], analysis, spec, cfg, anchor, variants,
                                         identity, out['source_IR'])
+                                if 'pcie_pair_study' in cfg:
+                                    from .rv_pcie_pair import checked
+                                    extra['pcie_pair'] = checked(
+                                        target, assigned[key], (analysis, spec, cfg, anchor, variants,
+                                                                identity, out['source_IR']))
+                                if 'late_model_study' in cfg:
+                                    from .rv_late_model import checked
+                                    extra['late_model_unit'] = checked(
+                                        target, assigned[key], (analysis, spec, cfg, anchor, variants, identity))
                                 if 'first_pair_study' in cfg:
                                     from .rv_first_pair import describe
                                     extra['first_pair_units'] = describe(
                                         target, assigned[key], analysis, spec, cfg,
                                         anchor, variants, identity)
+                                    if 'direction_study' in cfg:
+                                        extra['direction_units'] = _direction_matrix(
+                                            target, assigned[key], extra['first_pair_units'],
+                                            (analysis, spec, cfg, anchor, variants, identity))
                                 if 'layout_study' in cfg:
                                     version = cfg['order_study']['version']
                                     static = version == rv_order_check.ET_REL_VERSION
@@ -814,10 +839,46 @@ def preview_safely(analysis, source, before, after, original, target, options, i
             raise ValueError('no checked placement in bounded pool')
     except Exception as exc:
         out['diagnostics'].append(type(exc).__name__+': '+str(exc))
+    if isinstance(options, dict) and 'pcie_pair_study' in options and 'pcie_pair' not in out:
+        from .rv_order_check import CLOSED
+        from .rv_pcie_pair_check import VERSION
+        out['pcie_pair'] = dict(CLOSED, version=VERSION, SAFE_TO_RUN=False, status='UNSUPPORTED',
+                                reason='no verified PCIe role pair or unsupported request')
+    if isinstance(options, dict) and 'late_model_study' in options and 'late_model_unit' not in out:
+        from .rv_order_check import CLOSED
+        from .rv_late_model_check import VERSION
+        out['late_model_unit'] = dict(CLOSED, version=VERSION, SAFE_TO_RUN=False, status='UNSUPPORTED',
+                                      reason='no verified role pair or unsupported request')
+    if isinstance(options, dict) and 'direction_study' in options and 'direction_units' not in out:
+        from .rv_order_check import CLOSED
+        from .rv_pair_direction_check import VERSION
+        out['direction_units'] = dict(CLOSED, version=VERSION, SAFE_TO_RUN=False, status='UNSUPPORTED',
+                                      reason='no verified first pair or unsupported request')
     if subset_requested and 'pair_subset' not in out:
         out['pair_subset'] = dict(status='UNSUPPORTED', execution_allowed=False,
                                   reason='no verified role plan or unsupported request')
     return deepcopy(out)
+
+
+def _direction_matrix(target, mod, controls, roots):
+    from .rv_order_check import CLOSED
+    from .rv_pair_direction import describe_matrix
+    from .rv_pair_direction_check import VERSION, audit
+    try:
+        # Only the immutable controls and roots outside the producer are
+        # admissible references, even if a returned digest is self-consistent.
+        result = describe_matrix(target, mod, deepcopy(controls), *deepcopy(roots))
+        if result['status'] == 'OBSERVED':
+            audit(roots, controls, result)
+            return deepcopy(result)
+        status = result['status']
+        if status not in ('INVALID', 'BOUNDED', 'UNSUPPORTED'):
+            raise ValueError('unknown direction status')
+        reason = str(result['reason'])
+    except Exception as exc:
+        status = 'BOUNDED' if isinstance(exc, TimeoutError) else 'INVALID'
+        reason = str(exc)[:240]
+    return dict(CLOSED, version=VERSION, SAFE_TO_RUN=False, status=status, reason=reason)
 
 
 def _layout(target, spec, anchor, ordered, cfg, kept=None):

@@ -10,7 +10,7 @@ from .rv_mapping_types import wire_equal
 from .rv_native_facts import need
 
 
-def _dag(group, members, issued, edges, boundary, prepare=False):
+def _dag(group, members, issued, edges, boundary, prepare=False, parallel=None):
     """Local predecessors as event names. No mask or transition oracle imports."""
     pred = {}
     host = []
@@ -19,6 +19,14 @@ def _dag(group, members, issued, edges, boundary, prepare=False):
             host.append((name,i))
     if prepare:
         host.sort(key=lambda step: step[0]!='configure')
+    if parallel is not None and len(members)==2:
+        # The first setup belongs to DMA, independent of submission order.
+        load, = (i for i in members if issued[i]['kind']=='load')
+        add, = (i for i in members if issued[i]['kind']=='add')
+        host[:2] = [('configure',load), ('configure',add)]
+        if parallel:
+            host.insert(2, ('parallel_open',group))
+            host.append(('parallel_close',group))
     enter, leave = ('enter_wait',group), ('leave_wait',group)
     host.extend([enter,leave])
     for j,node in enumerate(host):
@@ -53,7 +61,8 @@ def _dag(group, members, issued, edges, boundary, prepare=False):
 def _ideals(graph, capacity, budget, deadline):
     nodes = list(graph)
     bits = {node:1<<i for i,node in enumerate(nodes)}
-    need(len(nodes)<=32,'local action bound')
+    controls = {key[0] for key in nodes if key[0] in ('parallel_open', 'parallel_close')}
+    need(len(nodes)<=32+len(controls),'local action bound')
     requirements = [(bits[n],sum(bits[p] for p in graph[n])) for n in nodes]
     frontier = [0]
     seen = {0}
@@ -99,7 +108,7 @@ def _path(graph, witness, edges, boundary):
     return key
 
 
-def reference(case, edges, boundary, witnesses=(), *, prepare=False):
+def reference(case, edges, boundary, witnesses=(), *, prepare=False, parallel=None):
     """Independent P0 projection. Applicable only after unrestricted safety checks.
 
     Disjoint group footprints, singleton full-drain cuts and fixed definitions
@@ -117,13 +126,16 @@ def reference(case, edges, boundary, witnesses=(), *, prepare=False):
             need(not set(a['fields']).intersection(b['fields'])
                  and a['dest'] not in b['reads']+[b['dest']] and b['dest'] not in a['reads']
                  and (a['kind']=='add') != (b['kind']=='add'), 'nonseparable group')
-        local = _dag(g,members,case['issued'],edges,boundary,prepare)
+        if parallel is not None:
+            need(type(parallel) is bool and prepare is True, 'scope requires preconfiguration')
+        local = _dag(g,members,case['issued'],edges,boundary,prepare,parallel)
         ds,dt,pubs = _ideals(local,100001-states,1000000-transitions,deadline)
         states += ds
         transitions += dt
         first.append(pubs)
         if g:
-            local['configure',members[0]].add(('leave_wait',g-1))
+            entry, = (key for key,parents in local.items() if not parents)
+            local[entry].add(('leave_wait',g-1))
         graph.update(local)
     if witnesses:
         expected = set()

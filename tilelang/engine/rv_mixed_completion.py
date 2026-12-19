@@ -148,7 +148,7 @@ TR_READ, TR_FREE = 1 << 14, 1 << 15
 
 
 def _explore(c, weak, coupled, history, max_states, max_edges, seconds, *,
-             postpone=None, tr_only=(), gate=None, prepare=False):
+             postpone=None, tr_only=(), gate=None, prepare=False, direction=None):
     # Directed tests use the same enabled edges as exhaustive exploration.
     steps = []
     start = monotonic()
@@ -169,7 +169,12 @@ def _explore(c, weak, coupled, history, max_states, max_edges, seconds, *,
               if loc == k] for k in range(len(locations))]
     host, last, overwrites, overlaps, entered, group_of = [], {}, {}, [], {}, {}
     for g, group in enumerate(c['groups']):
-        for i in group:
+        config = group
+        scoped = False
+        if direction is not None and len(group) == 2:
+            reverse, scoped = direction
+            config = group[::-1] if reverse else group
+        for i in config:
             group_of[i] = g
             overwrites[i] = [(field, last[field]) for field in ops[i]['fields'] if field in last]
             for field in ops[i]['fields']:
@@ -179,8 +184,14 @@ def _explore(c, weak, coupled, history, max_states, max_edges, seconds, *,
             else:
                 host.extend([('configure', i), ('submit', i), ('return', i)])
         if prepare:
+            # Scope boundaries consume host steps only. Neither returns a
+            # credit nor implies that execution samples a snapshot.
+            if scoped:
+                host.append(('parallel_open', g))
             for i in group:
                 host.extend([('submit', i), ('return', i)])
+            if scoped:
+                host.append(('parallel_close', g))
         for i in group:
             entered[i] = len(host)
         host.extend([('enter_wait', g), ('leave_wait', g)])
@@ -438,6 +449,33 @@ def gated(case, edges, boundary, *, max_states=100000, max_transitions=1000000, 
                         gate=(boundary,[e[:] for e in edges]), prepare=prepare)
     except (AttributeError, IndexError, KeyError, TypeError, ValueError, RecursionError) as exc:
         return dict(status='INVALID', reason=str(exc))
+
+
+def directional(case, edges, boundary, *, parallel, max_states=100000,
+                max_transitions=1000000, seconds=30):
+    """Single prepared pair. Keep configuration order even when issues reverse."""
+    try:
+        pair, = (g for g in case['groups'] if len(g)==2)
+        a, b = pair
+        ops = case['issued']
+        reverse = ops[a]['kind']=='add'
+        load, add = (b,a) if reverse else (a,b)
+        _validate(case, retained=load)
+        _require(type(parallel) is bool and case['profile']=='P0' and len(ops)==8
+                 and case['credits']==2 and 'descriptor_pool' in case
+                 and boundary in ('read', 'publish'), 'direction scope')
+        x,y = ops[load],ops[add]
+        _require(x['kind']=='load' and y['kind']=='add'
+                 and not set(x['fields']).intersection(y['fields'])
+                 and x['dest'] not in y['reads']+[y['dest']] and y['dest'] not in x['reads'],
+                 'prepared pair conflict')
+        _require(wire_equal(edges, []) or wire_equal(edges, [pair]), 'wrong parent or child')
+        for value,cap in [(max_states,100000),(max_transitions,1000000),(seconds,30)]:
+            _require(type(value) is int and 0<value<=cap, 'invalid direction budget')
+        return _explore(case,None,False,False,max_states,max_transitions,seconds,
+                        gate=(boundary,edges),prepare=True,direction=(reverse,parallel))
+    except (AttributeError,IndexError,KeyError,TypeError,ValueError,RecursionError) as exc:
+        return dict(status='INVALID',reason=str(exc))
 
 
 def _tile(op, addresses, shape):

@@ -38,14 +38,16 @@ def describe(original, assigned, target, cfg, anchor, ordinary, identity, progra
     return out
 
 
-def _instructions(shadow, commands, groups, prepare, renamed=None):
+def _instructions(shadow, commands, groups, prepare, renamed=None, *, late=False):
     order = [r['source'] for r in commands]
     route = ''.join(''.join(str(a[2])+',' for a in r['slots'])+';' for r in commands)
     configs = [e for e in shadow['native_descriptor'] if e['kind']=='configure']
-    need(not prepare or renamed is None, 'incompatible order actions')
+    need(not (prepare and late) and (not (prepare or late) or renamed is None),
+         'incompatible order actions')
     header = dict(version=DESCRIPTOR_VERSION if renamed is not None else VERSION,
                   pool=configs[0]['pool'], route=route,
-                  variant='S_desc' if renamed is not None else 'G_pre' if prepare else 'S_order')
+                  variant='S_desc' if renamed is not None else 'G_pre' if prepare else
+                  'G_late' if late else 'S_order')
     rows, event = [], 0
     for rank,i in enumerate(order):
         entry = configs[rank]
@@ -54,7 +56,8 @@ def _instructions(shadow, commands, groups, prepare, renamed=None):
         tr = entry['load_tr'] if first or i == renamed or entry['load_tr']=='0' else '9'
         event += 2
         rows.append(dict(rank=str(rank), source=str(i), span=entry['span'], tr=tr,
-                         step='rename' if i == renamed else 'prepare' if first else 'join' if last else 'single',
+                         step='rename' if i == renamed else ('late' if late else 'prepare') if first else
+                         'join' if last else 'single',
                          wait='-' if first else str(event),
                          prefix='' if first else ','.join(map(str,order[:rank+1]))))
         event += int(not first)

@@ -135,47 +135,52 @@ def check(real, spec, s, cfg, ledger, record):
             raise ValueError('branch scope')
         rows = record['issues']
         facts = s['allocated_facts']
-        ops = facts['operations']
-        if len(rows) != len(ops):
-            raise ValueError('incomplete trace')
-        index = {i:g for g,group in enumerate(case['groups']) for i in group}
-        ids = {op['name']:i for i,op in enumerate(case['source'])}
-        prior = []
-        for i,op in enumerate(ops):
-            name = facts['source_tasks'][i]
-            ordinal = ids[name]
-            side = 0 if op['operation']=='tl.tpu.add' else 1
-            sets = {'R':set(), 'W':set()}
-            for arg in op['accesses']:
-                if arg['space']=='LMEM':
-                    address = s['actual_addresses'][arg['owner']]
-                    mode = {1:'R',2:'W'}[arg['mode']]
-                    sets[mode].update(x//8192 for x in range(address,address+2*arg['shape'][1]))
-            hits = []
-            for page in sorted(sets['R']|sets['W']):
-                for use in ('R','W'):
-                    if page not in sets[use]:
-                        continue
-                    for last in ('R','W'):
-                        if last==use=='R':
-                            continue
-                        for j in reversed(range(i)):
-                            engine,touched,number,_ = prior[j]
-                            if engine!=side and page in touched[last]:
-                                hits.append([page,last+use,j,number])
-                                break
-            base = [12+sum(x[0]==0 for x in prior),37+sum(x[0]==1 for x in prior)]
-            post = list(base)
-            post[side] += 1
-            floor = max([0]+[x[3] for x in prior if x[0]==side])
-            bound = max(floor,max([0]+[h[3] for h in hits]) & 0xfffff)
-            expected = dict(task=name,source=ordinal,group=index[ordinal],engine=side,
-                read=sum(2**x for x in sets['R']),write=sum(2**x for x in sets['W']),
-                hits=hits,before=base,after=post,current=base[1-side] & 0xfffff,
-                snapshot=(34,10)[side],floor_before=floor,floor_after=bound,history=bound & 0xfffff)
-            if not wire_equal(rows[i],expected):
-                raise ValueError('field, counter or history mismatch')
-            prior.append((side,sets,base[side],bound))
-        return 'MATCHED'
+        return _check_rows(s, facts, case, rows)
     except (KeyError, TypeError, ValueError, LookupError, AttributeError, RecursionError):
         return 'INVALID'
+
+
+def _check_rows(s, facts, case, rows):
+    """Backward scan in the independently recovered issue order."""
+    ops = facts['operations']
+    if len(rows) != len(ops):
+        raise ValueError('incomplete trace')
+    index = {i:g for g,group in enumerate(case['groups']) for i in group}
+    ids = {op['name']:i for i,op in enumerate(case['source'])}
+    prior = []
+    for i,op in enumerate(ops):
+        name = facts['source_tasks'][i]
+        ordinal = ids[name]
+        side = 0 if op['operation']=='tl.tpu.add' else 1
+        sets = {'R':set(), 'W':set()}
+        for arg in op['accesses']:
+            if arg['space']=='LMEM':
+                address = s['actual_addresses'][arg['owner']]
+                mode = {1:'R',2:'W'}[arg['mode']]
+                sets[mode].update(x//8192 for x in range(address,address+2*arg['shape'][1]))
+        hits = []
+        for page in sorted(sets['R']|sets['W']):
+            for use in ('R','W'):
+                if page not in sets[use]:
+                    continue
+                for last in ('R','W'):
+                    if last==use=='R':
+                        continue
+                    for j in reversed(range(i)):
+                        engine,touched,number,_ = prior[j]
+                        if engine!=side and page in touched[last]:
+                            hits.append([page,last+use,j,number])
+                            break
+        base = [12+sum(x[0]==0 for x in prior),37+sum(x[0]==1 for x in prior)]
+        post = list(base)
+        post[side] += 1
+        floor = max([0]+[x[3] for x in prior if x[0]==side])
+        bound = max(floor,max([0]+[h[3] for h in hits]) & 0xfffff)
+        expected = dict(task=name,source=ordinal,group=index[ordinal],engine=side,
+            read=sum(2**x for x in sets['R']),write=sum(2**x for x in sets['W']),
+            hits=hits,before=base,after=post,current=base[1-side] & 0xfffff,
+            snapshot=(34,10)[side],floor_before=floor,floor_after=bound,history=bound & 0xfffff)
+        if not wire_equal(rows[i],expected):
+            raise ValueError('field, counter or history mismatch')
+        prior.append((side,sets,base[side],bound))
+    return 'MATCHED'
