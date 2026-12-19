@@ -1,0 +1,142 @@
+# Copyright (c) Tile-AI Corporation.
+# Licensed under the MIT License.
+"""Bind RV stream plans to actual lowered tile regions and native bank assignment."""
+from .rv_stream_plan import require, offsets, verify, place, resources
+from .rv_binary_comparison import _image
+from .rv_contracts import digest
+
+
+def assign(full, target, rows, cols, width, op, plan, colour=0):
+    import tvm
+    from tvm import tir, ir, arith
+    from .phase import AssignTPUAddresses
+    from .rv_shadow_storage import _problem
+
+    starts = offsets(rows, cols, width)
+    edges, peak = verify(plan)
+    require(plan['count'] == len(starts) and op in ('add', 'sub', 'mul'), 'operator extent')
+    gv, = full.functions
+    f = full[gv]
+    require(len(f.params) == 3 and bool(f.attrs['tir.noalias']) and
+            ir.structural_equal(f.attrs['target'], target) and
+            target.kind.name == 'tpu' and str(target.attrs['mcpu']) == 'bm1690e' and
+            str(target.attrs['tpu-programming-model']) == 'rv', 'RV no-alias ABI')
+    stmt = f.body
+    loop = []
+    for extent in (rows//64, cols//width):
+        if extent == 1 and not isinstance(stmt, tir.For):
+            loop.append(0)
+        else:
+            require(isinstance(stmt, tir.For) and int(stmt.extent) == extent and
+                    int(stmt.min) == int(stmt.kind) == 0, 'serial loop')
+            loop.append(stmt.loop_var)
+            stmt = stmt.body
+    locals_ = set()
+    for _ in range(3):
+        require(isinstance(stmt, tir.Allocate) and int(stmt.condition) == 1 and
+                str(stmt.dtype) == 'float16' and list(map(int, stmt.extents)) == [64,width],
+                'allocation')
+        var, stmt = stmt.buffer_var, stmt.body
+        require(isinstance(stmt, tir.DeclBuffer) and stmt.buffer.data.same_as(var)
+                and var.type_annotation.storage_scope == 'shared.dyn'
+                and str(var.type_annotation.element_type.dtype) == 'float16', 'pointer')
+        locals_.add(stmt.buffer)
+        stmt = stmt.body
+    require(isinstance(stmt, tir.SeqStmt) and len(stmt.seq) == 4 and
+            all(isinstance(s, tir.Evaluate) for s in stmt.seq), 'tile sequence')
+    seq = [s.value for s in stmt.seq]
+    roles, analyzer = {}, arith.Analyzer()
+    for node, kind, names, modes in zip(seq, ('copy','copy',op,'copy'),
+                                        ('Ax','By','zxy','zC'), ('12','12','211','12')):
+        require(node.op.name == 'tir.call_extern' and node.args[0].value == 'tl.tpu.'+kind
+                and len(node.args) == len(names)+1, 'binary data flow')
+        for reg,name,mode in zip(node.args[1:], names, modes):
+            require(reg.op.name == 'tl.region' and isinstance(reg.args[0], tir.BufferLoad)
+                    and list(map(int,reg.args[1:])) == [int(mode),64,width], 'region')
+            view = reg.args[0]
+            b, glob = view.buffer, name.isupper()
+            require(b.same_as(roles.setdefault(name,b)) and b.dtype == 'float16'
+                    and not b.strides and int(b.elem_offset) == 0 and len(view.indices) == 2
+                    and list(map(int,b.shape)) == ([rows,cols] if glob else [64,width])
+                    and b.scope() == ('global' if glob else 'shared.dyn'), 'layout')
+            require(f.buffer_map[f.params['ABC'.index(name)]].same_as(b) if glob
+                    else b in locals_, 'operand')
+            for got,want in zip(view.indices, (loop[0]*64,loop[1]*width) if glob else (0,0)):
+                require(int(analyzer.simplify(got-want)) == 0, 'affine origin')
+    require(len({x.data for x in roles.values()}) == 6, 'alias')
+    # Materialize the full linear schedule once, outside the bounded search.
+    slots, body = {}, []
+    for wave in plan['groups']:
+        for task in wave:
+            i,k = divmod(task,4)
+            node = seq[k]
+            local = dict(zip(('x','y','xyz','z')[k],
+                             resources(task,plan['versions'],plan['window'])))
+            args = [node.args[0]]
+            for reg,name in zip(node.args[1:], ('Ax','By','zxy','zC')[k]):
+                b = roles[name]
+                if name.islower():
+                    key = local[name]
+                    if key not in slots:
+                        var = tir.Var(key, ir.PointerType(ir.PrimType(b.dtype),b.scope()))
+                        slots[key] = tir.decl_buffer(b.shape,b.dtype,name=key,data=var)
+                    b, indices = slots[key], [0,0]
+                else:
+                    indices = list(divmod(starts[i]//2,cols))
+                args.append(tir.Call(reg.dtype,reg.op,[tir.BufferLoad(b,indices),*reg.args[1:]]))
+            span = ir.Span(ir.SourceName('rv-stream-'+str(task)),1,1,1,1)
+            body.append(tir.Evaluate(tir.Call(node.dtype,node.op,args,span)))
+    stmt = tir.SeqStmt(body)
+    for b in reversed(list(slots.values())):
+        stmt = tir.Allocate(b.data,b.dtype,b.shape,tir.const(True,'bool'),tir.DeclBuffer(b,stmt))
+    fn = f.with_body(stmt)
+    for key in f.attrs.keys():
+        if str(key).startswith('tilelang.tpu.lmem.'):
+            fn = fn.without_attr(key)
+    scheduled = ir.IRModule({gv:fn},attrs=full.attrs)
+    with tvm.transform.PassContext(config={'tl.AddressAssignEmitProblem':True}):
+        problem = _problem(AssignTPUAddresses(scheduled,target))
+    require(problem['buffer_count'] == sum(plan['versions']) == len(slots) and
+            problem['bank_count'] == 16 and problem['bank_size'] == 16384 and
+            all(x['size'] == 2*width for x in problem['buffers']), 'lane geometry')
+    addresses = place(problem,plan['groups'],plan['versions'],plan['window'],colour)
+    replay = [addresses[x['name']] for x in problem['buffers']]
+    with tvm.transform.PassContext(config={'tl.AddressAssignEmitProblem':True,
+                                          'tl.AddressAssignPolicy':'replay',
+                                          'tl.AddressAssignReplayAddresses':','.join(map(str,replay))}):
+        assigned = AssignTPUAddresses(scheduled,target)
+    require(_problem(assigned) == problem and all(
+        int(assigned[gv].attrs['tilelang.tpu.lmem.address.'+k]) == v
+        for k,v in addresses.items()), 'native replay')
+    record = dict(op=op,rows=rows,cols=cols,width=width,starts=starts,plan=plan,
+                  addresses=addresses,problem=problem,edges=edges,
+                  peak=max(len({s for task in wave for s in resources(task,plan['versions'],
+                            plan['window'])}) for wave in plan['groups'])*2*width,
+                  live_after_wave=peak*2*width,reserved=len(slots)*2*width,
+                  tail=max(addresses.values())+2*width,source=digest(_image(full)),
+                  assigned=digest(_image(assigned)),execution_allowed=False)
+    return record,assigned
+
+
+def generate(module, target, operation, shape, width, entry, *, expanded=True,
+             window=None, priority='WCAB', versions=None, depth=None, colour=0,
+             sync='wave', reuse='full', parallel=False, compact=False, unroll=1):
+    """Opt-in test exit. No caller-provided addresses or task IDs are accepted.
+
+    The shape is the actual view seen by lowering. A zero-copy reinterpretation
+    of an entire dense FP16 tensor must be checked at the call boundary.
+    """
+    from .rv_stream_plan import schedule
+    from .rv_stream_emit import emit
+
+    rows, cols = shape
+    count = len(offsets(rows, cols, width))
+    plan = schedule(count, count if window is None else window, expanded,
+                    priority, versions, depth)
+    record, assigned = assign(module, target, rows, cols, width, operation, plan, colour)
+    results = {}
+    for domain in ('model', 'board'):
+        text, commands = emit(record, entry, domain, sync=sync, parallel=parallel,
+                              reuse=reuse, unroll=unroll, compact=compact)
+        results[domain] = dict(source=text, commands=commands)
+    return record, assigned, results
