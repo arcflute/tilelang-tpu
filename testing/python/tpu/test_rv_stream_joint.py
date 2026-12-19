@@ -35,6 +35,23 @@ class Placement(unittest.TestCase):
         self.assertFalse(placement.valid(dict(native, reserved=[(512, 768)]), initial))
 
 
+    def test_reviewed_replay(self):
+        native = dict(alignment=64, bank_size=1024, bank_count=4, capacity=4096,
+                      buffers=[dict(name='a', size=1024)])
+        def replay(mode):
+            if mode == 'best':
+                raise ValueError('native rejection')
+            return dict(addresses={'a':0}, problem=native, layout={'policy':mode},
+                        execution_allowed=False), mode
+        record, module, trace = placement.reviewed_choice(
+            replay, lambda p, m: True if m == 'compact' else 1)
+        self.assertEqual(module, 'compact')
+        self.assertEqual(len(trace), 3)
+        self.assertFalse(record['execution_allowed'])
+        with self.assertRaisesRegex(ValueError, 'no validated placement'):
+            placement.reviewed_choice(replay, lambda p, m: False)
+
+
 class Orders(unittest.TestCase):
     def test_order_space(self):
         old = list(search.legacy_orders())

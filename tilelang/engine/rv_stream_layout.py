@@ -99,3 +99,29 @@ def select(problem, plan, base, mode):
     return dict(zip(sorted(base), pick[-1])), dict(policy=mode, score=pick[0], cfg=pick[1],
         tail=pick[2], rank=rank, count=len(scores), distinct=len({s[0] for s in scores}),
         assumption='adjacent-bank and four-port proxy, no measured port map')
+
+
+def reviewed_choice(place, inspect, modes=('best', 'spaced', 'compact')):
+    """Try a bounded list of native assignments and return only an independently accepted one.
+
+    The caller passes a bound native lowering and an independent consumer. A
+    rejected placement has no effect on the scheduler or provider. Only expected
+    per-candidate validation failures can advance to the next placement.
+    """
+    require(type(modes) is tuple and 0 < len(modes) <= 5
+            and len(set(modes)) == len(modes)
+            and all(m in ('best', 'compact', 'holdout', 'dispersed', 'spaced')
+                    for m in modes), 'fallback list')
+    trace = []
+    for mode in modes:
+        try:
+            record, module = place(mode)
+            require(record['execution_allowed'] is False and record['layout']['policy'] == mode
+                    and valid(record['problem'], record['addresses']), 'native assignment')
+            require(inspect(record, module) is True, 'independent review')
+        except ValueError as exc:
+            trace.append((mode, str(exc)))
+            continue
+        trace.append((mode, 'accepted'))
+        return record, module, trace
+    raise ValueError('no validated placement', trace)
