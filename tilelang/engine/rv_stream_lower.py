@@ -6,7 +6,7 @@ from .rv_binary_comparison import _image
 from .rv_contracts import digest
 
 
-def assign(full, target, rows, cols, width, op, plan, colour=0):
+def assign(full, target, rows, cols, width, op, plan, colour=0, *, layout=None):
     import tvm
     from tvm import tir, ir, arith
     from .phase import AssignTPUAddresses
@@ -100,6 +100,9 @@ def assign(full, target, rows, cols, width, op, plan, colour=0):
             problem['bank_count'] == 16 and problem['bank_size'] == 16384 and
             all(x['size'] == 2*width for x in problem['buffers']), 'lane geometry')
     addresses = place(problem,plan['groups'],plan['versions'],plan['window'],colour)
+    if layout is not None:
+        from .rv_stream_layout import select
+        addresses, decision = select(problem, plan, addresses, layout)
     replay = [addresses[x['name']] for x in problem['buffers']]
     with tvm.transform.PassContext(config={'tl.AddressAssignEmitProblem':True,
                                           'tl.AddressAssignPolicy':'replay',
@@ -115,6 +118,8 @@ def assign(full, target, rows, cols, width, op, plan, colour=0):
                   live_after_wave=peak*2*width,reserved=len(slots)*2*width,
                   tail=max(addresses.values())+2*width,source=digest(_image(full)),
                   assigned=digest(_image(assigned)),execution_allowed=False)
+    if layout is not None:
+        record["layout"] = decision
     return record,assigned
 
 

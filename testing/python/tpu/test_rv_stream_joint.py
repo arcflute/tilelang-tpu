@@ -13,6 +13,27 @@ from pure_joint import rv_stream_plan as plan
 from pure_joint import rv_stream_search as search
 
 
+from pure_joint import rv_stream_layout as placement
+
+
+class Placement(unittest.TestCase):
+    def test_fixed_capacity(self):
+        names = [v+str(i) for v in 'ABC' for i in range(2)]
+        native = dict(alignment=64, bank_size=1024, bank_count=16, capacity=16384,
+                      buffers=[dict(name=k, size=1024) for k in names])
+        p = plan.schedule(4, 4, True)
+        initial = {v:i*1024 for i,v in enumerate(names)}
+        scores = placement.ranking(native, p, initial)
+        self.assertEqual(len(scores), 720)
+        self.assertEqual(len({row[-1] for row in scores}), 720)
+        for mode in ['best', 'holdout', 'dispersed', 'spaced', 'compact']:
+            got, info = placement.select(native, p, initial, mode)
+            self.assertTrue(placement.valid(native, got))
+        for bad in (True, -64, 1024, 8193, 16384):
+            self.assertFalse(placement.valid(native, dict(initial, A0=bad)))
+        self.assertFalse(placement.valid(dict(native, reserved=[(512, 768)]), initial))
+
+
 class Orders(unittest.TestCase):
     def test_order_space(self):
         old = list(search.legacy_orders())
