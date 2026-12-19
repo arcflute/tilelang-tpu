@@ -14,6 +14,7 @@ from pure_joint import rv_stream_search as search
 from pure_joint import rv_stream_regions as regions
 
 from pure_joint import rv_stream_layout as placement
+from pure_joint.rv_stream_paired import paired_scores
 
 
 class Placement(unittest.TestCase):
@@ -108,6 +109,35 @@ class Partitions(unittest.TestCase):
         self.assertEqual(sum('rvt_fsub(' in s for s in text), 6)
         self.assertEqual(sum('rvt_sync_i(' in s for s in text), len(p['groups']))
         self.assertTrue(any('131072,2048,2048,1' in s for s in text))
+
+
+class Ranking(unittest.TestCase):
+    def test_anchor_and_rebinding(self):
+        catalog = {k:dict(op='sub', variant=k, width=256, cols=1024, entry='e'+k,
+                          sha256=k*64) for k in 'PG'}
+        def row(i, label, ticks):
+            datum = catalog[label]
+            return dict(block=i, request_id=str(i)+label, session=label+str(i),
+                        op='sub', elapsed_ns=ticks, clock_ns=[5,7,5+ticks,1],
+                        phase='score', label=label, module_sha256=datum['sha256'],
+                        variant=label, entry=datum['entry'], tile_w=256, view=1024,
+                        experiment='test', bdf='mock', host_sha256='host', clock='local',
+                        cores='1', ab_sha256='ab', ref_sha256='ref', runtime_sha256='fake',
+                        domain='simulated')
+        blocks = [[row(i,'P',100),row(i,'G',n)] for i,n in enumerate([80,90,120],1)]
+        result = paired_scores(catalog, blocks, 'P')
+        self.assertEqual(result[0]['label'], 'G')
+        self.assertEqual(result[0]['win'], 2)
+        self.assertEqual(result[1]['cost'], 0)
+        with self.assertRaises(ValueError):
+            paired_scores(catalog, blocks[:-1]+[blocks[-1][:1]], 'P')
+        for key, val in [('op','add'), ('session','P1'), ('request_id','2G'),
+                         ('clock_ns',[True,10,105,1]), ('module_sha256','G'*64),
+                         ('bdf','another'), ('ref_sha256','other')]:
+            broken = [[dict(x) for x in block] for block in blocks]
+            broken[2][0][key] = val
+            with self.assertRaises(ValueError):
+                paired_scores(catalog, broken, 'P')
 
 
 if __name__ == '__main__':
