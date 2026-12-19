@@ -86,3 +86,38 @@ deviation. Reserve a separate input and balanced blocks for confirmation.
 Keep slow samples. Use joint block resampling to preserve pairing, and report
 uncertainty for each operation. These APIs are experimental. They leave
 ordinary lowering, automatic application and wait contracts unchanged.
+
+### Fragment scheduling study
+
+The explicit `generate_fragments_v1` exporter requires the RV target, verified
+no-alias binary TIR, a dense full-row view, a bounded search and a successful
+native placement replay. It returns source for separate experimental targets.
+It has no automatic application or runtime entry point.
+
+A node binds a parent operation and a half-open column interval. An interval
+may enter the ready set only after all producers covering it have been issued
+in a compatible dependency order. A single whole transfer supplies both
+halves through the same producer. Distinct transfers may feed earlier
+arithmetic. A whole store depends on both results. Separate edges track the
+last consumer and the next writer of a physical slot. Issue order does not
+establish completion. The exit-only study assumes the platform's normal
+address dependencies and configuration capture. These assumptions cannot
+justify removing barriers in other code.
+
+The beam retains complete prefixes. An early-consumer objective prioritizes
+useful regions while independent loads remain issuable. The placement model
+compares relative service windows under separate and shared DMA resources.
+It integrates local byte spans with direction and bank group hypotheses.
+For native refinement, the first chosen placement is replayed on a provisional
+lowering before the next scheduling pass. All placements go through the same
+capacity, reserved-region and replay checks. Time estimates confer no reuse
+rights. Fixed descriptors are keyed by engine, slot, offset and extent. The
+fragment path rejects layouts needing more descriptors or different lifetimes
+than the explicit policy can support.
+
+Use equal-work crossed comparisons of two orders and two placements. Keep
+the same partition and wait policy in all four cells. Rank proposals only
+from training blocks, with a held-out operator and a simpler count baseline.
+Record the selected input, order, identities and resampling rule before
+collecting independent confirmation blocks. An observed difference in host
+completion latency alone cannot establish engine overlap.
