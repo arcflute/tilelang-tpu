@@ -78,5 +78,18 @@ class Frontier(unittest.TestCase):
         self.assertEqual(costs[0],costs[1])
 
 
+
+class Training(unittest.TestCase):
+    def test_regression(self):
+        from pure_fragments.rv_stream_proposals import fit, predict, evaluate
+        model = fit([[2,4],[1,4],[3,4]],[2,1,3])
+        self.assertGreater(predict(model,[3,4]),predict(model,[1,4]))
+        self.assertEqual(evaluate([2,1,3],[2,1,3])['regret'],0)
+        self.assertEqual(evaluate([2,1,3],[2,3,1])['spearman'],-1)
+        self.assertIsNone(evaluate([1,1],[1,2])['spearman'])
+        with self.assertRaises(ValueError):
+            fit([[1],[2,3]],[2,3])
+
+
 if __name__=='__main__':
     unittest.main()
