@@ -28,7 +28,7 @@ def _loop(groups, ids, starts, periods, fences):
     return best[1:]
 
 
-def emit(record, entry, domain, *, sync, reuse, parallel=False, unroll=1, compact=False):
+def emit(record, entry, domain, *, sync, reuse, parallel=False, unroll=1, compact=False, diagnostic=None):
     """Generate a single-core binary test source for a checked assignment.
 
     The experiment assumes normal RV address dependencies and independent
@@ -94,7 +94,7 @@ def emit(record, entry, domain, *, sync, reuse, parallel=False, unroll=1, compac
     all_fields = {'stride','shape','base'}
     dynamic = all_fields if reuse == 'full' else {'base'}
     rounding = '  rvt_cfg_satu(0, false);\n  rvt_cfg_round_mode(0);'
-    if reuse != 'full' and 'regions' not in record:
+    if diagnostic is None and reuse != 'full' and 'regions' not in record:
         # Distinct descriptor roles are never clobbered by another field user.
         # Partial writes keep shape and stride while replacing the base.
         initialized = set()
@@ -133,7 +133,13 @@ def emit(record, entry, domain, *, sync, reuse, parallel=False, unroll=1, compac
         if j in fence:
             put('  rvt_sync_i(0xdeadbeef, 0);')
     fragments = None
-    if 'regions' in record:
+    if diagnostic is not None:
+        from .rv_stream_diagnostic import traffic
+        require(not parallel and not compact and not fence and 'regions' not in record
+                and reuse == 'fixed', 'control isolation')
+        traffic(record, diagnostic, put)
+        start, period, reps, delta = 0, 1, 1, 0
+    elif 'regions' in record:
         from .rv_stream_regions import emit_regions
         require(reuse == 'fixed' and not compact and unroll == 1, 'split policy')
         fragments = emit_regions(record, put, parallel, fence)
