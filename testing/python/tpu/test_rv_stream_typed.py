@@ -9,7 +9,7 @@ from pathlib import Path
 pkg=types.ModuleType('typed_study')
 pkg.__path__=[str(Path(__file__).resolve().parents[3]/'tilelang/engine')]
 sys.modules[pkg.__name__]=pkg
-from typed_study.rv_stream_typed import program, packet, operands, verify_frames
+from typed_study.rv_stream_typed import program, packet, operands, verify_frames, serialize_typed_calls
 
 
 class Typed(unittest.TestCase):
@@ -58,6 +58,29 @@ class Typed(unittest.TestCase):
             for addr in (bases[:3],bases[:3]+[bases[0]],bases[:3]+[2**48-128]):
                 with self.assertRaises(ValueError):
                     packet(op,shape,addr)
+
+    def test_lowered_strict_control(self):
+        args = ('bias_silu', 'singlepass', 1, [64, 128, 1024])
+        doc, _ = program(*args, enable=False)
+        sample = ('void singlepass_inner(void){\n'
+                  '    rvt_dma_ld(a, b);\n'
+                  '    rvt_fmm2_nt(x);\n    rvt_fmm2a_nt(x);\n'
+                  '    rvt_fmm2_nt(x);\n    rvt_fmm2a_nt(x);\n'
+                  '    rvt_dma_st(c, d);\n}\n'
+                  'int singlepass_entry(const void * args) {\n'
+                  '    singlepass_inner();\n    rvt_sync_i(0xdeadbeef, 0);\n}\n')
+        serial, names = serialize_typed_calls(doc, sample)
+        body = serial.split('int singlepass_entry')[0]
+        self.assertEqual(names[-1], 'dma_st')
+        self.assertEqual(body.count('rvt_sync_i('), len(names))
+        self.assertEqual(serial.replace('    rvt_sync_i(0xdeadbeef, 0);\n', '', len(names)), sample)
+        for invalid in [serial, sample.replace('rvt_dma_ld', 'rvt_unknown'),
+                        sample.replace('rvt_dma_st', 'rvt_parallel'),
+                        sample.replace('rvt_fmm2_nt', 'rvt_fmm2a_nt')]:
+            with self.assertRaises(ValueError):
+                serialize_typed_calls(doc, invalid)
+        with self.assertRaises(ValueError):
+            serialize_typed_calls(program(*args)[0], sample)
 
     def test_graph(self):
         for op in ('bias_silu','w8a16'):

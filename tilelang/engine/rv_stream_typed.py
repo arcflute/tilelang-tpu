@@ -170,3 +170,40 @@ def program(op, name, ranks, tile, *, split='m', enable=True, pipeline=None, gro
                 tile=tile,axis=split,groups=groups,traversal=traversal,panel=panel,
                 pipeline=pipeline,scheduled=enable,owners=grid,schedule=sched,nodes=graph,
                 abi=params,execution_allowed=False), '\n'.join(lines)+'\n'
+
+
+def serialize_typed_calls(plan, source):
+    """Add completion to the strict control after target intrinsic selection.
+
+    This pass only accepts unpipelined test functions. The consumer must
+    additionally validate the reachable lowered calls, including both paths
+    through the overwrite/accumulate test and the last store.
+    """
+    require(plan['version'] == 'rv-typed-panel-v1' and plan['execution_allowed'] is False
+            and not plan['scheduled'] and not plan['pipeline']
+            and not plan.get('requested_local_fences'), 'strict control only')
+    entry = plan['entry']
+    require(re.fullmatch('[a-z][a-z0-9]{3,12}', entry), 'identifier')
+    tail = 'int ' + entry + '_entry(const void * args)'
+    require(source.count(tail) == 1 and 'rvt_parallel' not in source, 'entry')
+    body, wrapper = source.split(tail)
+    require(entry + '_inner(' in body and wrapper.count('rvt_sync_i(') == 1, 'wrapper')
+    issues = set(('dma_ld dma_st fmm2_nt fmm2a_nt cvt_f2f cvt_f2i lane_bc smem_bc '
+                  'fadd fsub fmul fmax fdiv sfu_taylor min max add cp').split())
+    updates = {'cfg_quant', 'cfg_lanemask', 'cfg_round_mode', 'cfg_rsqrt_iter', 'cfg_satu'}
+    emit, names = [], []
+    for line in body.splitlines(keepends=True):
+        emit.append(line)
+        if 'rvt_' not in line.split('//')[0] or line.strip() == '#include "rvt_api.h"':
+            continue
+        call = re.fullmatch(r'(\s*)rvt_(\w+)\([^;]*\);\s*(?://.*)?', line.rstrip())
+        require(call is not None and line.count('rvt_') == 1, 'unclassified call')
+        op = call[2]
+        require(op in issues or op in updates, 'unclassified opcode')
+        if op in issues:
+            emit.append(call[1] + 'rvt_sync_i(0xdeadbeef, 0);\n')
+            names.append(op)
+    require(names.count('dma_st') == 1 and names[-1] == 'dma_st' and
+            names.count('fmm2_nt') == names.count('fmm2a_nt') ==
+            plan['shape'][2] // plan['tile'][2], 'reduction sites')
+    return ''.join(emit) + tail + wrapper, names
