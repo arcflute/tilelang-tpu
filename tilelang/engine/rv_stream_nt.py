@@ -153,6 +153,33 @@ def lower_nt(full, cores, strict, *, axis='m', choice=0):
     return record,assigned
 
 
+def nt_grid(dim, geometry, cores, groups, walk):
+    """A rank owns complete output rectangles and the full inner reduction."""
+    h, w, k = geometry
+    require(type(groups) is int and type(cores) is int and cores in (1, 2, 4) and
+            0 < groups <= cores and cores % groups == 0 and
+            walk in ('row', 'snake', 'column'), 'grid factors')
+    require(dim % k == 0 and dim % (groups*h) == 0 and
+            dim % (cores//groups*w) == 0, 'uniform rectangles')
+    rows, cols = dim//(groups*h), dim//(cores//groups*w)
+    grid = partition(dim, dim, h, w, cores, groups, 'column' if walk == 'column' else 'row')
+    if walk == 'snake':
+        for items in grid:
+            for i in range(1, rows, 2):
+                start = i*cols
+                items[start:start+cols] = reversed(items[start:start+cols])
+    return grid
+
+
+def generate_grid_nt(full, entry, cores, *, groups, walk, choice=0):
+    """Map independently allocated NT reductions to rectangular work-item regions."""
+    require(re.fullmatch('[a-z][a-z0-9]{4,13}', entry), 'NT identity')
+    plan, assigned = lower_nt(full, cores, False, choice=choice)
+    plan['owners'] = nt_grid(plan['D'], plan['geometry'], cores, groups, walk)
+    plan.update(groups=groups, walk=walk, axis='grid')
+    return plan, assigned, {name:_emit(plan, entry, name) for name in ('board', 'model')}
+
+
 def generate_nt(full, entry, cores, strict, *, axis='m', choice=0):
     """Emit guarded targets only after a fresh structural and native proof."""
     require(re.fullmatch('[a-z][a-z0-9]{4,13}',entry),'NT identity')
@@ -201,8 +228,14 @@ def _emit(plan,entry,domain):
     row,col=plan['D']//h,plan['D']//w
     cores=plan['cores']
     msplit=plan['axis']=='m'
-    require(plan['owners']==partition(plan['D'],plan['D'],h,w,cores,cores if msplit else 1),
-            'NT grid')
+    if plan['axis'] == 'grid':
+        require(not any(k in plan for k in ('panel_columns', 'diagnostic')) and
+                plan['owners'] == nt_grid(plan['D'], plan['geometry'], cores,
+                                          plan['groups'], plan['walk']), 'rank grid')
+    else:
+        require(plan['axis'] in ('m', 'n'), 'NT axis')
+        require(plan['owners']==partition(plan['D'],plan['D'],h,w,cores,cores if msplit else 1),
+                'NT grid')
     gate = ('!defined(USING_CMODEL) || !defined(__x86_64__) || !defined(kernel_EXPORTS) || '
             'defined(libkernel_EXPORTS) || defined(USING_PCIE)' if domain=='model' else
             '!defined(__riscv) || __riscv_xlen != 64 || !defined(libkernel_EXPORTS) || '
@@ -243,6 +276,17 @@ def _emit(plan,entry,domain):
         put(f'    unsigned flat=it*{row*col-1}/{max(tiles-1,1)};')
         put(f'    unsigned m=flat/{col}*{h}, n=flat%{col}*{w};')
         put('    {')
+    elif plan['axis'] == 'grid':
+        columns = cores//plan['groups']
+        nr, nc = row//plan['groups'], col//columns
+        loops = [('i', nr), ('j', nc)]
+        if plan['walk'] == 'column':
+            loops.reverse()
+        for depth, (idx, size) in enumerate(loops, 1):
+            put('  '*depth + f'for (unsigned {idx}=0; {idx}<{size}; ++{idx}) {{')
+        offset = f'((i&1)?{nc}-1-j:j)' if plan['walk'] == 'snake' else 'j'
+        put(f'      const unsigned m=(i+(r/{columns})*{nr})*{h};')
+        put(f'      const unsigned n=({offset}+(r%{columns})*{nc})*{w};')
     elif 'panel_columns' not in plan:
         put(f'  for (unsigned i=0; i<{nr}; ++i) {{')
         put(f'    for (unsigned j=0; j<{nc}; ++j) {{')
