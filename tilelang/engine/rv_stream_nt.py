@@ -160,6 +160,26 @@ def generate_nt(full, entry, cores, strict, *, axis='m', choice=0):
     return plan,assigned,{name:_emit(plan,entry,name) for name in ('board','model')}
 
 
+def probe_domain(plan, tiles, steps):
+    """Isolated NT prefix. Zero K steps denotes a round-trip of X only."""
+    h,w,k=plan['geometry']
+    count=plan['D']**2//(h*w)
+    require(plan['D']==2048 and plan['cores']==1 and plan['path']['strict']
+            and (h,w,k)==(64,128,512) and type(steps) is int and steps in (0,1,2,4)
+            and type(tiles) is int and tiles in (1,4,16,64,256)
+            and (tiles==1 or steps==4) and tiles<count,'prefix domain')
+    # A sparse rank-one traversal includes the final tile and row transitions.
+    ids=[i*(count-1)//max(1,tiles-1) for i in range(tiles)]
+    return dict(tiles=ids, k=steps*k, copy=not steps, stride=plan['D'])
+
+
+def generate_probe(full, entry, tiles, steps):
+    require(re.fullmatch('[a-z][a-z0-9]{4,13}',entry),'NT identity')
+    record,assigned=lower_nt(full,1,True)
+    record['diagnostic']=probe_domain(record,tiles,steps)
+    return record,assigned,{name:_emit(record,entry,name) for name in ('board','model')}
+
+
 def _emit(plan,entry,domain):
     require(plan['version']=='rv-nt-v1' and plan['execution_allowed'] is False
             and domain in ('board','model'),'NT test only')
@@ -195,10 +215,19 @@ def _emit(plan,entry,domain):
         put('  const unsigned r=0;')
     nr=row//cores if msplit else row
     nc=col if msplit else col//cores
-    put(f'  for (unsigned i=0; i<{nr}; ++i) {{')
-    put(f'    for (unsigned j=0; j<{nc}; ++j) {{')
-    put(f'      const unsigned m=(i+r*{nr if msplit else 0})*{h};')
-    put(f'      const unsigned n=(j+r*{0 if msplit else nc})*{w};')
+    probe=plan.get('diagnostic')
+    if probe:
+        tiles=len(probe['tiles'])
+        require(probe==probe_domain(plan,tiles,probe['k']//k),'stale diagnostic')
+        put(f'  for (unsigned it=0; it<{tiles}; ++it) {{')
+        put(f'    unsigned flat=it*{row*col-1}/{max(tiles-1,1)};')
+        put(f'    unsigned m=flat/{col}*{h}, n=flat%{col}*{w};')
+        put('    {')
+    else:
+        put(f'  for (unsigned i=0; i<{nr}; ++i) {{')
+        put(f'    for (unsigned j=0; j<{nc}; ++j) {{')
+        put(f'      const unsigned m=(i+r*{nr if msplit else 0})*{h};')
+        put(f'      const unsigned n=(j+r*{0 if msplit else nc})*{w};')
     regs={}
     def define(key):
         if key in regs:
@@ -216,7 +245,18 @@ def _emit(plan,entry,domain):
         put(f'      RVT_CFGGR({r},0,TEEW_E16,0,FREE_LAYOUT,{base});')
         put(f'      RVT_CFGGR_SHAPE({r},1,{count},1,{length});')
         put(f'      RVT_GR_STRIDE({r},FREE_LAYOUT,{stride*stride},{stride},{stride},1);')
-    for v in path['order']:
+    if probe and probe['copy']:
+        tr=define('out')
+        for g,base,inst in [(32,'x',f'rvt_dma_ld({tr},32)'),(34,'y',f'rvt_dma_st(34,{tr})')]:
+            global_view(g,base+'+2*(m*2048+n)',2048,h,w)
+            put(f'      {inst};')
+            put('      rvt_sync_i(0xdeadbeef, 0);')
+        order=[]
+    elif probe:
+        order=path['order'][:3*(probe['k']//k)]+path['order'][-2:]
+    else:
+        order=path['order']
+    for v in order:
         node=graph[v]
         unit=node['engine']
         op=node['kind']
