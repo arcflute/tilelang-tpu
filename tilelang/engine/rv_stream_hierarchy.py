@@ -1,0 +1,122 @@
+# Copyright (c) Tile-AI Corporation.
+# Licensed under the MIT License.
+"""Work-item domains and per-lane placements for the explicit stream experiment."""
+from .rv_stream_plan import require, resources, schedule
+from .rv_stream_fragments import graph
+from .rv_stream_domain import tile_domain
+from .rv_stream_layout import valid
+
+
+def prepare(rows, cols, width, policy):
+    require(policy['version']==2 and type(policy['version']) is int and cols==width,
+            'v2 contiguous study')
+    cores = policy['cores']
+    domain = tile_domain(rows, cols, width, cores, policy['distribution'], 2, policy['rotate'])
+    require(len(set(domain['work']))==1 and min(domain['work'])>0, 'uniform domain')
+    count = len(domain['tiles'][0])
+    v = min(count, 1 if policy['strict'] else 2)
+    require(all(type(policy[k]) is bool for k in ['strict','separate','rotate','probe']) and
+            policy['pattern'] in ('U0','U2A','U2B','U3','U4','stream') and
+            (not policy['separate'] or policy['pattern'] in ('U2A','U2B','U4','stream')),
+            'fragment materialization policy')
+    plan = schedule(count,count,True,'WCAB',[v]*3,v)
+    nodes, deps, edges = graph(plan,width,policy['pattern'],2)
+    if policy['strict']:
+        require(policy['pattern']=='U0' and policy['method']=='serial', 'serial order')
+        order, info = list(range(len(nodes))), {}
+    else:
+        from .rv_stream_timeline import search
+        order, info = search(plan, nodes, deps, width, policy)
+    require(sorted(order)==list(range(len(nodes))) and
+            all(deps[node] <= set(order[:j]) for j,node in enumerate(order)), 'schedule')
+    events = [nodes[i] for i in order]
+    expanded = [[4*tiles[t//4]+t%4, col, n] for tiles in domain['tiles'] for t,col,n in events]
+    return dict(version='rv-hierarchy-v2', policy=policy, local=plan, ownership=domain,
+                edges=edges, events=events, waves=[expanded], search=info)
+
+
+def views(h, task, column, width):
+    p = h['local']
+    split = h['policy']['separate']
+    pattern = h['policy']['pattern']
+    roles = dict(U2A='A',U2B='B',U4='ABC',stream='BC').get(pattern,'') if split else ''
+    return [(key+('R' if column else 'L'),0,width//2) if key[0] in roles
+            else (key,column,width) for key in resources(task,p['versions'],p['window'])]
+
+
+def choices(problem, h, width):
+    sizes = {x['name']:x['size'] for x in problem['buffers']}
+    names = sorted(sizes)
+    candidates = []
+    for order in (names,sorted(names,key=lambda k:k[-1]),names[::2]+names[1::2],
+                  sorted(names,key=lambda k:(k[1],k[0],k[-1])),names[::-1]):
+        for gap in (0,problem['alignment'],problem['bank_size']//2):
+            addr, end = {}, 0
+            for key in order:
+                addr[key] = end
+                end += sizes[key]+gap
+            if valid(problem,addr) and addr not in candidates:
+                candidates.append(addr)
+    if h['policy']['separate']:
+        candidates = [a for a in candidates if any(
+            a[k[:-1]+'R']!=v+width for k,v in a.items() if k.endswith('L'))]
+    require(candidates, 'independent native placement')
+    return candidates
+
+
+def emit_domain(record, put):
+    """Configuration fields persist per (engine, allocation, range)."""
+    h, w = record['regions'], record['width']
+    policy = h['policy']
+    require(h==prepare(record['rows'],record['cols'],w,policy), 'hierarchical replay')
+    addr = record['addresses']
+    require(valid(record['problem'],addr) and addr in choices(record['problem'],h,w), 'native placement')
+    n = policy['cores']
+    ids = h['ownership']['tiles']
+    if n>1 or policy['probe']:
+        put('  unsigned rank = tpu_workitem_index();')
+        if policy['probe']:
+            put(f'  if (rank >= {n} || tpu_workitem_num() != {n}) return;')
+    fields, gens, waits = {}, {}, []
+    for j,(task,col,length) in enumerate(h['events']):
+        k = task%4
+        regs = []
+        keys = views(h,task,col,w)
+        for slot,off,size in keys:
+            require(off+length<=size,'out of allocation')
+            key = (k!=2,slot,off,length)
+            if key not in fields:
+                r = 8+len(fields)
+                require(r<32,'TR capacity')
+                fields[key] = r
+                put(f'  RVT_CFGTR({r},0,TEEW_E16,0,HW_ALIGN_LAYOUT,{addr[slot]+2*off});')
+                put(f'  RVT_CFGTR_SHAPE({r},1,64,1,{length});')
+            regs.append(fields[key])
+        if k==2:
+            if 'math' not in gens:
+                put('  rvt_cfg_satu(0, false);')
+                put('  rvt_cfg_round_mode(0);')
+            gens['math'] = True
+            put(f"  rvt_f{record['op']}({regs[2]}, {regs[0]}, {regs[1]});")
+        else:
+            role = keys[0][0][0]
+            g = 32+'ABC'.index(role)
+            offsets = [tiles[task//4]*128*w+col*2 for tiles in ids]
+            expr = str(offsets[0])
+            if n>1:
+                delta = offsets[1]-offsets[0]
+                if delta>0 and all(x==offsets[0]+i*delta for i,x in enumerate(offsets)):
+                    expr += f' + rank * {delta}u'
+                else:
+                    expr = '('+''.join(f'rank=={i}?{x}:' for i,x in enumerate(offsets[:-1]))+str(offsets[-1])+')'
+            put(f'  RVT_CFGGR({g},0,TEEW_E16,0,FREE_LAYOUT,{role.lower()} + {expr});')
+            if gens.get(g)!=length:
+                put(f'  RVT_CFGGR_SHAPE({g},1,64,1,{length});')
+                put(f'  RVT_GR_STRIDE({g},FREE_LAYOUT,{64*w},{w},{w},1);')
+                gens[g] = length
+            put(f'  rvt_dma_ld({regs[0]}, {g});' if k<2 else f'  rvt_dma_st({g}, {regs[0]});')
+        if policy['strict']:
+            waits.append(j)
+            put('  rvt_sync_i(0xdeadbeef, 0);')
+    return dict(tr={str(r):list(k) for k,r in fields.items()},gr=dict(A=32,B=33,C=34),
+                counts=[len(h['events'])]*n, fences=waits, loop=[0,1,1,0])

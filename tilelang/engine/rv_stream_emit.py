@@ -46,7 +46,8 @@ def emit(record, entry, domain, *, sync, reuse, parallel=False, unroll=1, compac
     require(record['edges'] == edges and starts == record['starts'] and
             len(starts) == p['count'], 'graph binding')
     values = sorted(addr.values())
-    require(len(values) == sum(p['versions']) and all(type(x) is int and x%64 == 0
+    hierarchical = record.get('regions',{}).get('version')=='rv-hierarchy-v2'
+    require(hierarchical or len(values) == sum(p['versions']) and all(type(x) is int and x%64 == 0
             and 0 <= x <= 262144-2*w for x in values)
             and all(b-a >= 2*w for a,b in zip(values, values[1:])), 'slot alias')
     def ids(task):
@@ -133,7 +134,13 @@ def emit(record, entry, domain, *, sync, reuse, parallel=False, unroll=1, compac
         if j in fence:
             put('  rvt_sync_i(0xdeadbeef, 0);')
     fragments = None
-    if diagnostic is not None:
+    if hierarchical:
+        from .rv_stream_hierarchy import emit_domain
+        require(diagnostic is None and not parallel and not compact and sync=='exit'
+                and fixed and unroll==1, 'hierarchical policy')
+        fragments = emit_domain(record, put)
+        start, period, reps, delta = fragments['loop']
+    elif diagnostic is not None:
         from .rv_stream_diagnostic import traffic
         require(not parallel and not compact and not fence and 'regions' not in record
                 and reuse == 'fixed', 'control isolation')

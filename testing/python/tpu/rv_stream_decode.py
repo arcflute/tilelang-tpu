@@ -63,14 +63,27 @@ def decode(image, record):
         n, size, ptr = desc(buffers[handle])
         require(n == key and size == shape, 'ordered ABI')
         ids[key] = ptr
+    sub = record.get('regions', {})
+    hierarchical = sub.get('version')=='rv-hierarchy-v2'
+    if hierarchical:
+        policy = sub['policy']
+        ownership = sub['ownership']['tiles']
+        index = {g:j for line in ownership for j,g in enumerate(line)}
+        require(len(ownership)==policy['cores'] and
+                sorted(sum(ownership,[]))==list(range(record['plan']['count'])), 'work items')
+        parts = {'U2A':'A','U2B':'B','U4':'ABC','stream':'BC'}.get(policy['pattern'],'')
+        separate = parts if policy['separate'] else ''
     i = fn['body']
     for _ in assigned:
         alloc = attr(i, 'tir.Allocate')
         decl = attr(alloc['body'], 'tir.DeclBuffer')
         key, size, ptr = desc(decl['buffer'])
+        split = hierarchical and key[0] in separate
+        if split:
+            require(key[-1] in 'LR', 'independent allocation')
         require(key in assigned and key not in ids and int(alloc['buffer_var']) == ptr
                 and alloc['dtype'] == 'float16' and integer(alloc['condition']) == 1
-                and list(map(integer, seq(alloc['extents']))) == size == [64, width],
+                and list(map(integer, seq(alloc['extents']))) == size == [64, width//2 if split else width],
                 'slot')
         ids[key] = ptr
         i = decl['body']
@@ -102,7 +115,14 @@ def decode(image, record):
                 c -= col
             else:
                 key = key.upper()
-                key += str(tile % plan['window'] % plan['versions']['ABC'.index(key)])
+                if hierarchical:
+                    key += str(0 if policy['strict'] else index[tile]%2)
+                    if key[0] in separate:
+                        require(c==0 and integer(extent)==width//2 and label[-1] in 'LR','half slot')
+                        key += label[-1]
+                        c += width//2 if label[-1]=='R' else 0
+                else:
+                    key += str(tile % plan['window'] % plan['versions']['ABC'.index(key)])
             n = integer(extent)
             require(key == label and ids[key] == var and load['dtype'] == 'float16'
                     and r == 0 and 0 <= c < c+n <= width and integer(mode) == int(access)
@@ -111,5 +131,10 @@ def decode(image, record):
         require(len(spans) == 1, 'operand mismatch')
         trace.append([t,*spans.pop()])
     expected = [[t,0,width] for g in plan['groups'] for t in g]
-    require(trace == record.get('regions', {}).get('events', expected), 'issue sequence')
+    if hierarchical:
+        expected = [[4*tiles[t//4]+t%4,c,n] for tiles in ownership for t,c,n in sub['events']]
+        require(sub['waves']==[expected], 'work-item expansion')
+    else:
+        expected = sub.get('events', expected)
+    require(trace == expected, 'issue sequence')
     return trace

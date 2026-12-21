@@ -6,7 +6,7 @@ from .rv_binary_comparison import _image
 from .rv_contracts import digest
 
 
-def assign(full, target, rows, cols, width, op, plan, colour=0, *, layout=None, subdivision=None, pieces=2, fragment=None):
+def assign(full, target, rows, cols, width, op, plan, colour=0, *, layout=None, subdivision=None, pieces=2, fragment=None, hierarchy=None):
     import tvm
     from tvm import tir, ir, arith
     from .phase import AssignTPUAddresses
@@ -67,7 +67,12 @@ def assign(full, target, rows, cols, width, op, plan, colour=0, *, layout=None, 
     # Materialize the full linear schedule once, outside the bounded search.
     slots, body = {}, []
     regions = None
-    if fragment is not None:
+    if hierarchy is not None:
+        from .rv_stream_hierarchy import prepare, views, choices
+        require(fragment is None and subdivision is None and layout is None, 'separate experiments')
+        regions = prepare(rows,cols,width,hierarchy)
+        by_tile = {k:i for row in regions['ownership']['tiles'] for i,k in enumerate(row)}
+    elif fragment is not None:
         from .rv_stream_fragments import propose
         require(layout is None and subdivision is None and width == cols
                 and fragment.get('version') == 1 and type(fragment['version']) is int,
@@ -93,15 +98,17 @@ def assign(full, target, rows, cols, width, op, plan, colour=0, *, layout=None, 
             node = seq[k]
             local = dict(zip(('x','y','xyz','z')[k],
                              resources(task,plan['versions'],plan['window'])))
+            if hierarchy is not None:
+                local = dict(zip(('x','y','xyz','z')[k],views(regions,4*by_tile[i]+k,column,width)))
             args = [node.args[0]]
             for reg,name in zip(node.args[1:], ('Ax','By','zxy','zC')[k]):
                 b = roles[name]
                 if name.islower():
-                    key = local[name]
+                    key, off, size = local[name] if hierarchy is not None else (local[name],column,width)
                     if key not in slots:
                         var = tir.Var(key, ir.PointerType(ir.PrimType(b.dtype),b.scope()))
-                        slots[key] = tir.decl_buffer(b.shape,b.dtype,name=key,data=var)
-                    b, indices = slots[key], [0,column]
+                        slots[key] = tir.decl_buffer([64,size],b.dtype,name=key,data=var)
+                    b, indices = slots[key], [0,off]
                 else:
                     indices = list(divmod(starts[i]//2,cols))
                     indices[1] += column
@@ -121,10 +128,16 @@ def assign(full, target, rows, cols, width, op, plan, colour=0, *, layout=None, 
     scheduled = ir.IRModule({gv:fn},attrs=full.attrs)
     with tvm.transform.PassContext(config={'tl.AddressAssignEmitProblem':True}):
         problem = _problem(AssignTPUAddresses(scheduled,target))
-    require(problem['buffer_count'] == sum(plan['versions']) == len(slots) and
+    require(problem['buffer_count'] == len(slots) and (hierarchy is not None or len(slots)==sum(plan['versions'])) and
             problem['bank_count'] == 16 and problem['bank_size'] == 16384 and
-            all(x['size'] == 2*width for x in problem['buffers']), 'lane geometry')
-    addresses = place(problem,plan['groups'],plan['versions'],plan['window'],colour)
+            all(x['size'] == 2*int(slots[x['name']].shape[1]) for x in problem['buffers']), 'lane geometry')
+    if hierarchy is not None:
+        from .rv_stream_timeline import order_layouts
+        layouts = choices(problem,regions,width)
+        decision = order_layouts(layouts,regions,width,problem)
+        addresses = layouts[decision['chosen']]
+    else:
+        addresses = place(problem,plan['groups'],plan['versions'],plan['window'],colour)
     if fragment is not None:
         from .rv_stream_layout import valid
         require(valid(problem, chosen), 'physical validation')
@@ -147,6 +160,10 @@ def assign(full, target, rows, cols, width, op, plan, colour=0, *, layout=None, 
                   live_after_wave=peak*2*width,reserved=len(slots)*2*width,
                   tail=max(addresses.values())+2*width,source=digest(_image(full)),
                   assigned=digest(_image(assigned)),execution_allowed=False)
+    if hierarchy is not None:
+        sizes = {x['name']:x['size'] for x in problem['buffers']}
+        record.update(reserved=sum(sizes.values()),tail=max(a+sizes[k] for k,a in addresses.items()),
+                      layout=decision,peak=decision['peak'],live_after_wave=0)
     if fragment is not None:
         record['peak'] = regions['peak']
         record['live_after_wave'] = 0
