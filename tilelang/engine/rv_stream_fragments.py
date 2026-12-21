@@ -78,8 +78,8 @@ def opportunities(events):
     early = sum(any(last.get(t-d,-1)>j for d in (1,2))
                 for t,j in first.items() if t%4==2)
     store = sum(last.get(t-1,-1)>j for t,j in first.items() if t%4==3)
-    prefetch = sum(last.get(t+2-t%4,-1)>first.get(t+4,j+1)
-                   for t,j in first.items() if t%4<2)
+    prefetch = sum(last.get(t+2-t%4,-1)>first[t+4]
+                   for t,j in first.items() if t%4<2 and t+4 in first)
     return early, store, prefetch
 
 
@@ -172,8 +172,16 @@ def propose(plan,width,problem,base,options):
     reg = replay(plan,width,pattern,pieces,events)
     if options['order']!='contiguous' and policy!='free':
         require(reg['opportunities'][int(policy=='write')]>0, 'no interleaving')
+    # Re-evaluate the realized sequence. Reference arms must keep their assigned layout.
+    table, _ = rankings(problem,events,plan,width,rates,base)
+    position = next(i for i,r in enumerate(table)
+                    if r[-1]==tuple(chosen[s] for s in sorted(base)))
     state = estimate(events,plan,width,rates)
     return reg, chosen, dict(policy='window-v1',options=options,baseline=base,proposal=first,
             preferred=winner,search=budget,refined=refined,changed=events!=first,
-            layout_count=len(ranks),cost=ranks[0][:3],windows=state,
+            layout_count=len(ranks),proposal_cost=ranks[0][:3],windows=state,
+            cost=table[position][:3],rank=position,
+            strictly_better=sum(row[0]<table[position][0] for row in table),
+            tie_break='combined, independent, shared, sorted slot addresses',
+            reason='fixed control' if chosen==base else 'first pass, final order rescored',
             time_units='relative scenario only', queue_limit='UNKNOWN')
