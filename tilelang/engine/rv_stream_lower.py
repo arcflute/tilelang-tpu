@@ -219,6 +219,10 @@ def joint(full, target, rows, cols, width, op, plan, policy):
     from .rv_stream_timeline import order_layouts
     require(not policy['strict'] and not policy['probe'] and policy['layout']=='best',
             'joint domain')
+    if policy['version'] == 3:
+        from .rv_stream_frontier import explore
+        return explore(policy, rows, cols, width,
+                       lambda proposal: assign(full,target,rows,cols,width,op,plan,hierarchy=proposal))
     candidates = [dict(policy,method=m) for m in ('critical','modulo','adaptive')]
     history, closed, scores = [], set(), []
     current = dict(policy)

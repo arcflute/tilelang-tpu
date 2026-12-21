@@ -116,7 +116,13 @@ def decode(image, record):
             else:
                 key = key.upper()
                 if hierarchical:
-                    key += str(0 if policy['strict'] else index[tile]%2)
+                    if policy['version'] == 3:
+                        versions = policy['buffers']
+                        require(versions == sub['local']['versions'] and len(versions)==3
+                                and all(type(v) is int and 1<=v<=3 for v in versions), 'versions')
+                        key += str(index[tile] % versions['ABC'.index(key)])
+                    else:
+                        key += str(0 if policy['strict'] else index[tile]%2)
                     if key[0] in separate:
                         require(c==0 and integer(extent)==width//2 and label[-1] in 'LR','half slot')
                         key += label[-1]

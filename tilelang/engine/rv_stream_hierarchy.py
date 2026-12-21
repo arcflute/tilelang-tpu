@@ -8,10 +8,16 @@ from .rv_stream_layout import valid
 
 
 def prepare(rows, cols, width, policy):
-    require(policy['version']==2 and type(policy['version']) is int and cols==width,
+    require(policy['version'] in (2, 3) and type(policy['version']) is int and cols==width,
             'v2 contiguous study')
     cores = policy['cores']
-    domain = tile_domain(rows, cols, width, cores, policy['distribution'], 2, policy['rotate'])
+    advanced = policy['version'] == 3
+    group = policy.get('group', 2) if advanced else 2
+    domain = tile_domain(rows, cols, width, cores, policy['distribution'], group, policy['rotate'])
+    if advanced and policy.get('reverse_odd'):
+        for rank in range(1, cores, 2):
+            for key in ('tiles', 'bytes'):
+                domain[key][rank].reverse()
     require(len(set(domain['work']))==1 and min(domain['work'])>0, 'uniform domain')
     count = len(domain['tiles'][0])
     v = min(count, 1 if policy['strict'] else 2)
@@ -19,7 +25,11 @@ def prepare(rows, cols, width, policy):
             policy['pattern'] in ('U0','U2A','U2B','U3','U4','stream') and
             (not policy['separate'] or policy['pattern'] in ('U2A','U2B','U4','stream')),
             'fragment materialization policy')
-    plan = schedule(count,count,True,'WCAB',[v]*3,v)
+    versions = policy.get('buffers', [v]*3) if advanced else [v]*3
+    distance = policy.get('prefetch', v) if advanced else v
+    require(max(versions) <= count and (not policy['strict'] or versions == [1]*3)
+            and 0 < distance <= count, 'buffer counts')
+    plan = schedule(count,count,True,'WCAB',versions,distance)
     nodes, deps, edges = graph(plan,width,policy['pattern'],2)
     if policy['strict']:
         require(policy['pattern']=='U0' and policy['method']=='serial', 'serial order')
@@ -27,6 +37,28 @@ def prepare(rows, cols, width, policy):
     else:
         from .rv_stream_timeline import search
         order, info = search(plan, nodes, deps, width, policy)
+    if advanced:
+        # Delay producer i until consumption at i-distance. A tile split into
+        # independent parts needs every part of that predecessor here.
+        for j, (task, _, _) in enumerate(nodes):
+            tile, role = divmod(task, 4)
+            if role < 2 and tile >= distance:
+                deps[j].update(k for k, (prev, _, _) in enumerate(nodes)
+                               if prev == 4*(tile-distance)+2)
+        if not policy['strict']:
+            pending = list(order)
+            order = []
+            while pending:
+                index = next(i for i in pending if deps[i] <= set(order))
+                order.append(index)
+                pending.remove(index)
+            ordinal = policy.get('exchange', 0)
+            moves = [j for j, (a,b) in enumerate(zip(order,order[1:])) if a not in deps[b]]
+            require(type(ordinal) is int and 0 <= ordinal <= len(moves), 'ready pair index')
+            if ordinal:
+                j = moves[ordinal-1]
+                order[j:j+2] = reversed(order[j:j+2])
+            info = dict(info, legal_exchanges=len(moves), exchange=ordinal)
     require(sorted(order)==list(range(len(nodes))) and
             all(deps[node] <= set(order[:j]) for j,node in enumerate(order)), 'schedule')
     events = [nodes[i] for i in order]

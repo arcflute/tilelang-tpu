@@ -112,5 +112,117 @@ def order_layouts(layouts, h, width, problem):
     pick = 0 if p['layout']=='base' else ranked[0]
     if p['layout']=='alternate':
         pick = next(i for i in ranked if i!=0)
+    if p['version'] == 3 and 'placement' in p:
+        place = p['placement']
+        require(type(place) is int and 0 <= place < len(layouts), 'placement index')
+        pick = place
     return dict(peak=peak,layouts=layouts,scores=costs,ranked=ranked,chosen=pick,
                 reason=p['layout'],scenarios=scenarios)
+
+
+def shared_trace(region, width, mode, *, offsets=None, service=None, issue=(2, 1, 1)):
+    """List simulation on one time base. No ordering or reuse permission is derived here.
+
+    The per-rank command stream is FIFO. A command may be issued before its
+    inputs become visible. Only dependency completion enables service. The
+    slowdown scenario uses a fluid port with all active clients equally served.
+    """
+    from fractions import Fraction
+    from heapq import heappush, heappop
+    require(mode in ('private', 'direction', 'shared', 'fluid'), 'port assumption')
+    p = region['policy']
+    tiles = region['ownership']['tiles']
+    ranks = len(tiles)
+    service = service or p.get('service', (9, 6, 11))
+    offsets = offsets if offsets is not None else [0] * ranks
+    require(len(offsets) == ranks and all(type(t) is int and t >= 0 for t in offsets)
+            and len(service) == 3 and all(type(t) is int and t > 0 for t in service)
+            and len(issue) == 3 and min(issue) >= 0, 'units')
+    nodes, deps, _ = graph(region['local'], width, p['pattern'], 2)
+    idx = {tuple(row): i for i, row in enumerate(nodes)}
+    order = [idx[tuple(x)] for x in region['events']]
+    require(sorted(order) == list(range(len(nodes))), 'permutation')
+    todo, nexts, meta, windows = {}, {}, {}, {}
+    ready, active = [], {}
+    # One slot per local engine. Only DMA, never local banks, crosses ranks.
+    for rank, ids in enumerate(tiles):
+        clk, last_dma, last = offsets[rank], None, {}
+        for pos, i in enumerate(order):
+            task, col, n = nodes[i]
+            t, k = divmod(task, 4)
+            unit = max(0, k-1)
+            switch = int(unit != 1 and last_dma is not None and unit != last_dma)
+            if unit != 1:
+                last_dma = unit
+            clk += width * (issue[0] + issue[1]*switch + issue[2]*int(col == 0))
+            key = (rank, i)
+            pred = {(rank, j) for j in deps[i]}
+            if unit in last:
+                pred.add(last[unit])
+            if p['strict'] and pos:
+                pred.add((rank, order[pos-1]))
+            require(pred <= meta.keys(), 'issue before dependency')
+            last[unit] = key
+            for j in pred:
+                nexts.setdefault(j, []).append(key)
+            todo[key] = len(pred)
+            # Identity and physical byte offset are kept even for equal durations.
+            meta[key] = (clk, unit, service[unit]*n, 128*width*ids[t]+2*col)
+            windows[key] = [clk, None, None]
+            if not pred:
+                heappush(ready, (clk, key))
+    ports = {}
+    now = 0
+
+    def complete(key, end):
+        windows[key][2] = end
+        for child in nexts.get(key, ()):
+            todo[child] -= 1
+            windows[child][0] = max(windows[child][0], end)
+            if not todo[child]:
+                heappush(ready, (windows[child][0], child))
+
+    while ready or active:
+        if active:
+            stop = now + min(active.values())*len(active)
+            at = min(ready[0][0], stop) if ready else stop
+            for key in list(active):
+                active[key] -= Fraction(at-now, len(active))
+            now = at
+            for key in [k for k,v in active.items() if not v]:
+                del active[key]
+                complete(key, now)
+        if ready and (not active or ready[0][0] <= now):
+            at, key = heappop(ready)
+            now = at
+            _, unit, work, _ = meta[key]
+            if mode == 'fluid' and unit != 1:
+                active[key] = Fraction(work)
+                windows[key][1] = at
+            else:
+                port = (key[0], unit) if unit == 1 or mode == 'private' else (
+                    -1, unit if mode == 'direction' else 0)
+                start = max(at, ports.get(port, 0))
+                windows[key][1] = start
+                ports[port] = start+work
+                complete(key, ports[port])
+    require(all(a <= b < c for a,b,c in windows.values()), 'incomplete timeline')
+    rows = [[[meta[r,i][3], meta[r,i][0], *windows[r,i]] for i in order] for r in range(ranks)]
+    tails = [max(x[-1] for x in row) for row in rows]
+    return dict(total=max(tails), tails=tails, rows=rows)
+
+
+def exact_orders(deps, limit=100000):
+    """Independent bounded DFS for tiny graphs. Never fold distinct timing paths."""
+    require(type(limit) is int and limit > 0 and len(deps) <= 32, 'exact bounds')
+    stack = [()]
+    while stack and limit:
+        path = stack.pop()
+        if len(path) == len(deps):
+            yield path
+            limit -= 1
+            continue
+        seen = set(path)
+        for i in reversed(range(len(deps))):
+            if i not in seen and set(deps[i]) <= seen:
+                stack.append(path+(i,))
