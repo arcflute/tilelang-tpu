@@ -134,3 +134,60 @@ def proposals(op, m,n,k,cores):
                 options.append(dict(tile=[h,w,step],groups=ng,traversal=travel,
                                     loads=list(map(len,grid)),cost=max(costs)))
     return sorted(options,key=lambda v:(v['cost'],v['tile'],v['groups'],v['traversal']))
+
+
+def reduction_pipeline(nodes, iterations, versions, ahead, costs=(3, 5), strict=False):
+    """Construct a finite modulo schedule with an explicit prologue and drain.
+
+    A reduction needs two serialized input transfers and one dependent update.
+    The resource and recurrence bounds apply to these units only. The returned
+    issue order must still be checked against every lifetime in the tile.
+    """
+    require(all(type(i) is int and i > 0 for i in (*costs, iterations, versions))
+            and versions <= 3 and type(ahead) is int and 0 <= ahead < versions
+            and (not strict or ahead == 0) and iterations > ahead, 'pipeline distance')
+    require(len(nodes) == 3*iterations + 2, 'unfused NT only')
+    tx, alu = costs
+    load, update = 2*tx, alu
+    # Back edge through the accumulator and back edge through a reused operand slot.
+    ii = max(load, update, (load+update+versions-1)//versions)
+    if strict:
+        ii = load+update
+    def wave(j):
+        transfers = [3*j, 3*j+1] if j < iterations else []
+        compute = [3*(j-ahead)+2] if j >= ahead else []
+        return transfers + compute
+    head = [wave(j) for j in range(ahead)]
+    body = [wave(j) for j in range(ahead, iterations)]
+    tail = [wave(j) for j in range(iterations, iterations+ahead)]
+    order = sum(head+body+tail, []) + [3*iterations, 3*iterations+1]
+    require(sorted(order)==list(range(len(nodes))), 'pipeline cover')
+    visible, available, costs_by_id = {}, {}, {}
+    issue = 0
+    for i in order:
+        n = nodes[i]
+        edges = {src for src, _ in n['edges']}
+        require(edges <= visible.keys(), 'pipeline producer or unretired reader')
+        engine = 'serial' if strict else n['engine']
+        t = max(issue, available.get(engine, 0), max((visible[j] for j in edges), default=0))
+        delay = alu if n['engine']=='matrix' else tx
+        available[engine] = visible[i] = t+delay
+        costs_by_id[i] = [t, t+delay]
+        issue += 1
+    return dict(versions=versions, distance=ahead, prologue=head, steady=body, drain=tail,
+                order=order, resource_bound=max(load,update), recurrence_bound=update,
+                ii_bound=ii, windows=[costs_by_id[i] for i in range(len(nodes))],
+                cost=max(visible.values()), strict=strict)
+
+
+def reductions(box, depth, step, strict=False):
+    options = []
+    iterations = (depth+step-1)//step
+    for versions in range(1, min(3, iterations)+1):
+        graph = tile_graph('gemm',box,depth,step,versions)
+        for ahead in range(versions):
+            if strict and (versions!=1 or ahead):
+                continue
+            path = reduction_pipeline(graph, iterations, versions, ahead, strict=strict)
+            options.append((graph,path))
+    return sorted(options, key=lambda pair: (pair[1]['cost'], pair[1]['versions'], pair[1]['distance']))

@@ -52,5 +52,32 @@ class Matrix(unittest.TestCase):
                                  max(x[2] for x in schedule_tile(nodes,serial=True)))
 
 
+    def test_modulo(self):
+        from matrix_study.rv_stream_matrix import reductions
+        for k in (64,128,256,512,1024):
+            pairs = reductions([0,64,0,128],2048,k)
+            for graph,route in pairs:
+                self.assertEqual(sorted(route['order']),list(range(len(graph))))
+                seen=set()
+                for i in route['order']:
+                    self.assertTrue({u for u,_ in graph[i]['edges']} <= seen)
+                    seen.add(i)
+                self.assertEqual(len(route['prologue']),len(route['drain']))
+                self.assertEqual(len(route['drain']),route['distance'])
+                self.assertGreaterEqual(route['ii_bound'],route['resource_bound'])
+            self.assertLessEqual(pairs[0][1]['cost'],reductions([0,64,0,128],2048,k,True)[0][1]['cost'])
+            pipelined=[v for _,v in pairs if v['distance']>0]
+            self.assertTrue(pipelined)
+            self.assertLessEqual(pairs[0][1]['cost'],min(v['cost'] for v in pipelined))
+            self.assertTrue(all(v['prologue'] and v['steady'] and v['drain'] for v in pipelined))
+
+    def test_modulo_reject(self):
+        from matrix_study.rv_stream_matrix import reduction_pipeline
+        graph=tile_graph('gemm',[0,64,0,128],2048,128,versions=1)
+        for versions,distance in ((1,1),(2,1),(2,2),(0,0)):
+            with self.assertRaises(ValueError):
+                reduction_pipeline(graph,16,versions,distance)
+
+
 if __name__=='__main__':
     unittest.main()
