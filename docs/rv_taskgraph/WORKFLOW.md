@@ -223,3 +223,9 @@ domain separately from local schedules and validate the actual allocation
 after every refinement. Keep experimental scores and selection inputs apart
 from confirmation data. A failed or incomplete execution cannot be admitted
 as a successful observation.
+
+### Joint rank and local scheduling
+
+Follow the [bounded search checks](frontier_study.md) for the experimental
+path. Retain separate records of logical order, realized placement and
+reachable commands. Repeated states do not justify ending the entire search.
