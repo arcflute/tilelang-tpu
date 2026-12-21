@@ -55,7 +55,8 @@ def verify_frames(op, shape, bases, abi, inputs, output, observed):
     require(all(w != sentinel for w, in struct.iter_unpack('<H',output)), 'sentinel')
 
 
-def program(op, name, ranks, tile, *, split='m', enable=True):
+def program(op, name, ranks, tile, *, split='m', enable=True, pipeline=None, groups=None,
+            traversal='row', panel=None):
     """Fully enumerate a bounded K region. Resolve SSA before the external compiler."""
     require(re.fullmatch('[a-z][a-z0-9]{3,12}',name) and split in ('m','n') and
             type(ranks) is int and ranks in (1,2,4) and type(enable) is bool,'program identity')
@@ -63,7 +64,13 @@ def program(op, name, ranks, tile, *, split='m', enable=True):
     h,w,step = tile
     require(h in (64,128) and w == 128 and step in (64,128,512,1024), 'tile')
     params = operands(op,dim,dim,dim)
-    grid = partition(dim,dim,h,w,ranks,ranks if split == 'm' else 1)
+    if groups is None:
+        groups = ranks if split=='m' else 1
+    if pipeline is None:
+        pipeline = enable
+    require(type(pipeline) is bool and traversal in ('row','column','snake'), 'backend policy')
+    grid = partition(dim,dim,h,w,ranks,groups,'column' if traversal=='column' else 'row')
+    require((dim//h)%groups==0 and (dim//w)%(ranks//groups)==0, 'grid tiling')
     quant = op == 'w8a16'
     graph = tile_graph(op,[0,h,0,w],dim,step,versions=2 if enable else 1)
     sched = schedule_tile(graph,share=True,serial=not enable)
@@ -87,14 +94,26 @@ def program(op, name, ranks, tile, *, split='m', enable=True):
         key=p['name']
         vector('global_'+key,dims[key])
         emit(f"  auto g_{key} = gtensor<{p['dtype']}>(global_{key}, GLOBAL, {key});")
-    mr = dim//h//(ranks if split=='m' else 1)
-    nr = dim//w//(ranks if split=='n' else 1)
-    emit(f'  for (int u=0; u<{mr}; ++u) {{')
-    emit(f'  for (int v=0; v<{nr}; ++v) {{')
-    if enable:
+    mr = dim//h//groups
+    nr = dim//w//(ranks//groups)
+    if traversal=='snake':
+        for row in grid:
+            for i in range(1,mr,2):
+                row[i*nr:(i+1)*nr] = reversed(row[i*nr:(i+1)*nr])
+    nrow, ncol = mr, nr
+    if panel is not None:
+        require(type(panel) is int and panel in (1,2,4) and panel<=nr, 'panel columns')
+        nrow,ncol = 1,panel
+        grid = [[item for item in row if item[0]==row[0][0]][:panel] for row in grid]
+    loops = [('u',nrow),('v',ncol)]
+    for var,length in (loops[::-1] if traversal=='column' else loops):
+        emit(f'  for (int {var}=0; {var}<{length}; ++{var}) {{')
+    if pipeline:
         emit('  ppl::enable_pipeline();')
-    emit(f'  int m = (u+rank*{mr if split=="m" else 0})*{h};')
-    emit(f'  int n = (v+rank*{nr if split=="n" else 0})*{w};')
+    cols = ranks//groups
+    offset = f'((u%2==0)?v:({nr}-1-v))' if traversal=='snake' else 'v'
+    emit(f'  int m = (u+(rank/{cols})*{mr})*{h};')
+    emit(f'  int n = ({offset}+(rank%{cols})*{nr})*{w};')
     vector('outshape',[1,h,1,w])
     vector('outoffset',[0,'m',0,'n'])
     emit('  auto accum = make_tensor<fp32>(outshape, outshape);')
@@ -148,5 +167,6 @@ def program(op, name, ranks, tile, *, split='m', enable=True):
         values[key]=out
     lines.extend(['  }','  }','}'])
     return dict(version='rv-typed-panel-v1',op=op,entry=name,cores=ranks,shape=[dim]*3,
-                tile=tile,axis=split,pipeline=enable,owners=grid,schedule=sched,nodes=graph,
+                tile=tile,axis=split,groups=groups,traversal=traversal,panel=panel,
+                pipeline=pipeline,scheduled=enable,owners=grid,schedule=sched,nodes=graph,
                 abi=params,execution_allowed=False), '\n'.join(lines)+'\n'

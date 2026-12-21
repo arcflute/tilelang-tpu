@@ -13,6 +13,28 @@ from typed_study.rv_stream_typed import program, packet, operands, verify_frames
 
 
 class Typed(unittest.TestCase):
+    def test_grid_policy(self):
+        for op, step in [('w8a16',64), ('bias_silu',512)]:
+            opts = dict(groups=2, enable=True, pipeline=False)
+            whole, text = program(op, 'columnwork', 4, [64,128,step], traversal='column', **opts)
+            self.assertTrue(whole['scheduled'])
+            self.assertNotIn('ppl::enable_pipeline', text)
+            self.assertLess(text.index('int v=0'), text.index('int u=0'))
+            self.assertEqual(whole['owners'][3][1], [1088,1152,1024,1152])
+            snake, _ = program(op, 'snakecase', 4, [64,128,step], traversal='snake', **opts)
+            self.assertEqual(snake['owners'][0][8], [64,128,896,1024])
+            self.assertEqual([sorted(a) for a in whole['owners']],
+                             [sorted(a) for a in snake['owners']])
+            for way in ['snake','row','column']:
+                d,_ = program(op,'calibrate',4,[64,128,step],panel=2,traversal=way,**opts)
+                for r,boxes in enumerate(d['owners']):
+                    self.assertEqual([(a,c) for a,b,c,e in boxes],
+                                     [(r//2*1024,r%2*1024+x) for x in (0,128)])
+            for config in [dict(panel=True),dict(panel=0),dict(panel=8),dict(traversal='invalid'),
+                           dict(groups=3),dict(pipeline=1),dict(groups=False)]:
+                with self.assertRaises(ValueError):
+                    program(op,'rejected',4,[64,128,step],**config)
+
     def test_frames(self):
         for op in ('bias_silu','w8a16'):
             shape=(67,133,323)

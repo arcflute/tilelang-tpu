@@ -180,6 +180,17 @@ def generate_probe(full, entry, tiles, steps):
     return record,assigned,{name:_emit(record,entry,name) for name in ('board','model')}
 
 
+def panel_nt(full, entry, cores, strict, *, axis='m', choice=0, columns=2):
+    """Calibrate full reductions on independent column subsets of each rank."""
+    require(re.fullmatch('[a-z][a-z0-9]{4,13}',entry), 'NT identity')
+    record,assigned = lower_nt(full,cores,strict,axis=axis,choice=choice)
+    require(type(columns) is int and columns in (1,2,4)
+            and columns*record['geometry'][1]*(cores if axis=='n' else 1) <= record['D'],
+            'calibration width')
+    record['panel_columns'] = columns
+    return record,assigned,{name:_emit(record,entry,name) for name in ('board','model')}
+
+
 def _emit(plan,entry,domain):
     require(plan['version']=='rv-nt-v1' and plan['execution_allowed'] is False
             and domain in ('board','model'),'NT test only')
@@ -215,6 +226,15 @@ def _emit(plan,entry,domain):
         put('  const unsigned r=0;')
     nr=row//cores if msplit else row
     nc=col if msplit else col//cores
+    if 'panel_columns' in plan:
+        limit = plan['panel_columns']
+        require(type(limit) is int and limit in (1,2,4) and limit <= nc
+                and 'diagnostic' not in plan, 'reduction panel')
+        # Preserve full strides between ranks and an independent complete K.
+        put('  {')
+        put(f'    for (unsigned j=0; j<{limit}; ++j) {{')
+        put(f'      const unsigned m=r*{nr*h if msplit else 0};')
+        put(f'      const unsigned n=(j+r*{0 if msplit else nc})*{w};')
     probe=plan.get('diagnostic')
     if probe:
         tiles=len(probe['tiles'])
@@ -223,7 +243,7 @@ def _emit(plan,entry,domain):
         put(f'    unsigned flat=it*{row*col-1}/{max(tiles-1,1)};')
         put(f'    unsigned m=flat/{col}*{h}, n=flat%{col}*{w};')
         put('    {')
-    else:
+    elif 'panel_columns' not in plan:
         put(f'  for (unsigned i=0; i<{nr}; ++i) {{')
         put(f'    for (unsigned j=0; j<{nc}; ++j) {{')
         put(f'      const unsigned m=(i+r*{nr if msplit else 0})*{h};')
