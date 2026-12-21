@@ -215,3 +215,11 @@ decode each protected text against the allocated views. Record the
 per-group leases and both read witnesses separately. Preserve any
 upstream search limits and keep the generated sources out of build
 and execution paths.
+
+### Work-item and typed-graph experiments
+
+Use the [bounded study workflow](hierarchical_study.md). Check the full output
+domain separately from local schedules and validate the actual allocation
+after every refinement. Keep experimental scores and selection inputs apart
+from confirmation data. A failed or incomplete execution cannot be admitted
+as a successful observation.

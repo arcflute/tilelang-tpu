@@ -314,3 +314,6 @@ comparisons on the same assigned role layout.
 [M69–M71 pair subsets](M69_M71_PAIR_SUBSETS.md) describes the opt-in
 late configuration policy, post-allocation checks and synthetic limits
 for keeping or splitting independent pairs.
+
+[Hierarchical RV experiments](hierarchical_study.md) covers work-item ownership,
+independent storage, finite reduction pipelines and typed frame validation.
