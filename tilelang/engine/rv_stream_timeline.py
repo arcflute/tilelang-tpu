@@ -26,6 +26,8 @@ def timeline(nodes, deps, order, width, shared, scale=1, service=(9,6,11), overh
 
 
 def search(plan, nodes, deps, width, options):
+    service = options.get('service',[9,6,11])
+    require(len(service)==3 and all(type(v) is int and 0<v<=10000 for v in service),'rates')
     method = options['method']
     require(method in ('critical','modulo','beam','mask','adaptive','fifo'), 'search')
     n = len(nodes)
@@ -34,7 +36,7 @@ def search(plan, nodes, deps, width, options):
         paths[i] = (6 if nodes[i][0]%4==2 else 10)*nodes[i][2]+max(
             (paths[j] for j in range(i+1,n) if i in deps[j]),default=0)
     def score(order):
-        costs = [timeline(nodes,deps,order,width,s)[0] for s in (False,True)]
+        costs = [timeline(nodes,deps,order,width,s,service=service)[0] for s in (False,True)]
         return max(costs)+sum(costs)
     if method=='mask':
         require(options['pattern']=='U2A' and 0<=options['mask']<2**plan['count'],'mask')
@@ -92,7 +94,7 @@ def order_layouts(layouts, h, width, problem):
     costs = [0]*len(layouts)
     scenarios = []
     for shared in (True,False):
-        length,windows = timeline(nodes,deps,order,width,shared)
+        length,windows = timeline(nodes,deps,order,width,shared,service=p.get("service",(9,6,11)))
         scenarios.append(dict(shared=shared,total=length,windows=windows))
         for idx,addr in enumerate(layouts):
             prev = []

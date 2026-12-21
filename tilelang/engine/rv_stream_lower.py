@@ -211,3 +211,41 @@ def generate_fragments_v1(module, target, operation, shape, width, entry, option
         text, commands = emit(record, entry, domain, sync='exit', reuse='fixed')
         products[domain] = dict(source=text, commands=commands)
     return record, mod, products
+
+
+def joint(full, target, rows, cols, width, op, plan, policy):
+    """Reschedule on verified allocations only. Keep every feasible incumbent."""
+    from .rv_stream_hierarchy import prepare
+    from .rv_stream_timeline import order_layouts
+    require(not policy['strict'] and not policy['probe'] and policy['layout']=='best',
+            'joint domain')
+    candidates = [dict(policy,method=m) for m in ('critical','modulo','adaptive')]
+    history, closed, scores = [], set(), []
+    current = dict(policy)
+    for step in range(3):
+        record, mod = assign(full,target,rows,cols,width,op,plan,hierarchy=current)
+        addr, actual = record['addresses'], record['layout']
+        events = record['regions']['events']
+        point = digest([events,addr])
+        def value(layout):
+            a,b = [item['total'] for item in layout['scenarios']]
+            return a+b+max(a,b)+layout['scores'][layout['chosen']]
+        evaluated = []
+        for proposal in candidates:
+            h = prepare(rows,cols,width,proposal)
+            cost = order_layouts([addr],h,width,record['problem'])
+            evaluated.append([value(cost),proposal['method'],digest(h['events'])])
+        history.append(dict(native=record['assigned'],addresses=addr,events=events,
+                            policy=current,rerank=sorted(evaluated),actual=value(actual),
+                            rank=actual['ranked'].index(actual['chosen']),tail=record['tail']))
+        scores.append((value(actual),record['tail'],step,record,mod))
+        if point in closed:
+            break
+        closed.add(point)
+        alternatives = [x for x in evaluated if x[1]!=current['method'] and x[2]!=digest(events)]
+        current = dict(policy,method=min(alternatives or evaluated)[1])
+    _,_,step,record,mod = min(scores)
+    record['joint'] = dict(history=history,chosen=step,tie='tail then iteration',
+                           stop='cycle' if len(history)>len(closed) else 'BOUNDED',
+                           input_policy=policy)
+    return record,mod

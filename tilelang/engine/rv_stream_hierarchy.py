@@ -109,10 +109,13 @@ def emit_domain(record, put):
                     expr += f' + rank * {delta}u'
                 else:
                     expr = '('+''.join(f'rank=={i}?{x}:' for i,x in enumerate(offsets[:-1]))+str(offsets[-1])+')'
-            put(f'  RVT_CFGGR({g},0,TEEW_E16,0,FREE_LAYOUT,{role.lower()} + {expr});')
+            contiguous = policy.get('compact',False) and length==w
+            layout = 'CONTINUOUS_LAYOUT' if contiguous else 'FREE_LAYOUT'
+            put(f'  RVT_CFGGR({g},0,TEEW_E16,0,{layout},{role.lower()} + {expr});')
             if gens.get(g)!=length:
                 put(f'  RVT_CFGGR_SHAPE({g},1,64,1,{length});')
-                put(f'  RVT_GR_STRIDE({g},FREE_LAYOUT,{64*w},{w},{w},1);')
+                if not contiguous:
+                    put(f'  RVT_GR_STRIDE({g},FREE_LAYOUT,{64*w},{w},{w},1);')
                 gens[g] = length
             put(f'  rvt_dma_ld({regs[0]}, {g});' if k<2 else f'  rvt_dma_st({g}, {regs[0]});')
         if policy['strict']:
