@@ -28,7 +28,8 @@ def _loop(groups, ids, starts, periods, fences):
     return best[1:]
 
 
-def emit(record, entry, domain, *, sync, reuse, parallel=False, unroll=1, compact=False, diagnostic=None):
+def emit(record, entry, domain, *, sync, reuse, parallel=False, unroll=1, compact=False, diagnostic=None,
+         calibration_tiles=None):
     """Generate a single-core binary test source for a checked assignment.
 
     The experiment assumes normal RV address dependencies and independent
@@ -134,11 +135,12 @@ def emit(record, entry, domain, *, sync, reuse, parallel=False, unroll=1, compac
         if j in fence:
             put('  rvt_sync_i(0xdeadbeef, 0);')
     fragments = None
+    require(calibration_tiles is None or hierarchical, 'calibration needs a hierarchy')
     if hierarchical:
         from .rv_stream_hierarchy import emit_domain
         require(diagnostic is None and not parallel and not compact and sync=='exit'
                 and fixed and unroll==1, 'hierarchical policy')
-        fragments = emit_domain(record, put)
+        fragments = emit_domain(record, put, calibration_tiles=calibration_tiles)
         start, period, reps, delta = fragments['loop']
     elif diagnostic is not None:
         from .rv_stream_diagnostic import traffic

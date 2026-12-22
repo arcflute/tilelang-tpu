@@ -96,7 +96,17 @@ def choices(problem, h, width):
     return candidates
 
 
-def emit_domain(record, put):
+def prefix_events(domain, count):
+    """A calibration subdomain only. Keep the original strides and all producer edges."""
+    ids = domain['ownership']['tiles']
+    require(len(ids) == 1 and ids[0] == list(range(len(ids[0]))) and
+            type(count) is int and 0 < count < len(ids[0]), 'calibration domain')
+    selected = [e for e in domain['events'] if e[0] // 4 < count]
+    require(set(range(count * 4)) == {e[0] for e in selected}, 'incomplete prefix')
+    return selected
+
+
+def emit_domain(record, put, *, calibration_tiles=None):
     """Configuration fields persist per (engine, allocation, range)."""
     h, w = record['regions'], record['width']
     policy = h['policy']
@@ -110,7 +120,8 @@ def emit_domain(record, put):
         if policy['probe']:
             put(f'  if (rank >= {n} || tpu_workitem_num() != {n}) return;')
     fields, gens, waits = {}, {}, []
-    for j,(task,col,length) in enumerate(h['events']):
+    events = h['events'] if calibration_tiles is None else prefix_events(h, calibration_tiles)
+    for j,(task,col,length) in enumerate(events):
         k = task%4
         regs = []
         keys = views(h,task,col,w)
@@ -154,4 +165,4 @@ def emit_domain(record, put):
             waits.append(j)
             put('  rvt_sync_i(0xdeadbeef, 0);')
     return dict(tr={str(r):list(k) for k,r in fields.items()},gr=dict(A=32,B=33,C=34),
-                counts=[len(h['events'])]*n, fences=waits, loop=[0,1,1,0])
+                counts=[len(events)]*n, fences=waits, loop=[0,1,1,0])

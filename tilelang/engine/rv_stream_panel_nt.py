@@ -15,7 +15,7 @@ def materialize(full, ops, roles, shape, tile, cores, *, groups, cluster=(1, 1),
     from .rv_binary_comparison import _image
     plan = panel_graph('gemm', shape, tile, cores, groups, cluster=cluster, keep=keep,
                        order=order, prefix=prefix, defer=defer)
-    require(order in ('row', 'column') and type(layout) is int and layout in (0, 1), 'layout')
+    require(order in ('row', 'column') and type(layout) is int and layout in (0, 1, 2), 'layout')
     gv, = full.functions
     fn = full[gv]
     target = fn.attrs['target']
@@ -86,11 +86,18 @@ def materialize(full, ops, roles, shape, tile, cores, *, groups, cluster=(1, 1),
     bank = problem['bank_size']
     capacity = bank*problem['bank_count']
     tail, addr = 0, {}
-    for item in (buffers if layout == 0 else reversed(buffers)):
+    # A whole-bank placement is useful for isolation but may exhaust the
+    # descriptor-address space for a large resident rectangle. The packed
+    # policy still reserves every logical slot through its last reader.
+    alignment = problem['alignment'] if layout == 2 else bank
+    require(alignment >= 64 and bank % alignment == 0, 'native alignment')
+    placement = sorted(buffers, key=lambda buf: -buf['size']) if layout == 2 else (
+        buffers if layout == 0 else reversed(buffers))
+    for item in placement:
         name = item['name']
         height, extent = map(int, slots[name].shape)
         require(item['size'] == height//64*extent*(4 if name.startswith('acc') else 2), 'stride')
-        tail = (tail+bank-1)//bank*bank
+        tail = (tail+alignment-1)//alignment*alignment
         addr[name] = tail
         tail += item['size']
     require(tail <= capacity, 'physical storage')
