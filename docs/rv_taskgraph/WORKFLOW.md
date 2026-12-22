@@ -236,3 +236,12 @@ Follow the [cross-output study](panel_study.md) for the explicit NT and typed
 experimental exits. Validate the SSA consumer graph and all rank partitions
 before checking physical allocation, reduction modes and reachable commands.
 Keep partial-domain diagnostics separate from full-shape validation.
+
+## Comparing fixed implementations
+
+Use the [scaling study](scaling_study.md) to choose one kernel family before
+varying the work-item count. Retain the ownership map, full logical domain,
+input identity, lowered operations and output slot releases. Compare like
+shapes for strong scaling and equal work per participant for weak scaling.
+Record a shared point once when the input, executable and protocol coincide.
+Keep diagnostic workloads separate from selection and from held-out comparisons.
