@@ -41,7 +41,11 @@ def scan_plan(shape, ranks, policy="block", step=16, pipeline=False, compact=Fal
     y = issue("residual", [hist, scan, "x", "D"], 0, 64)
     issue("round_store", [y], 0, 64)
     return dict(abi=abi, shape=list(shape), ranks=ranks, policy=policy, owners=owners,
-                step=step, compact=compact, pipeline=pipeline, nodes=nodes)
+                step=step, compact=compact, pipeline=pipeline, nodes=nodes,
+                operands=[dict(version=k//step, coeff_columns=[k,k+step],
+                               x_rows=[k,k+step], x_pitch_bytes=128,
+                               placement="separate" if step<64 else "full")
+                          for k in range(0,64,step)])
 
 
 def reduction_control(shape, ranks, *, pipeline):
@@ -88,6 +92,17 @@ def check_scan(plan):
     nodes = plan["nodes"]
     step = plan["step"]
     require(step in (16, 32, 64) and len(nodes) == 4+128//step, "extent")
+    require(all(type(d) is int and d > 0 for d in (b,c,h,step))
+            and type(plan["compact"]) is bool and type(plan["pipeline"]) is bool,
+            "scan types")
+    records = plan.get("operands")
+    require(type(records) is list and len(records)==64//step, "missing scan operands")
+    for i, row in enumerate(records):
+        span = [i*step,(i+1)*step]
+        require(row == dict(version=i, coeff_columns=span, x_rows=span, x_pitch_bytes=128,
+                            placement="full" if step==64 else "separate")
+                and all(type(x) is int for x in [row["version"],*row["coeff_columns"],
+                                                 *row["x_rows"]]), "operand coverage")
     if "reduction" in plan:
         schedule = plan["reduction"]
         require(not plan["pipeline"] and not plan["compact"] and step == 16
@@ -186,21 +201,27 @@ def lower_scan(plan, entry):
         emit('tiu::fmm2(partial,l,rhs,false,false,false,false,false,DT_FP32);')
         emit('tiu::fadd(scan,scan,partial);')
         emit('}')
+    elif plan["step"] == 64:
+        local("lhs", 64, 64, "fp16")
+        emit("tiu::cast(lhs,coef,RM_HALF_TO_EVEN);")
+        emit("tiu::fmm2(scan,lhs,x,false,false,false,false,false,DT_FP32);")
     else:
-        local('lhs',64,64,'fp16')
-        emit('tiu::cast(lhs,coef,RM_HALF_TO_EVEN);')
-        for node in plan['nodes']:
-            if node['kind'] != 'scan_nn':
-                continue
-            k = node['start']
-            step = node['end'] - k
-            emit('{')
-            emit(f'dim4 ls={{1,64,1,{step}}}; dim4 lo={{0,0,0,{k}}};')
-            emit(f'dim4 rs={{1,{step},1,64}}; dim4 ro={{0,{k},0,0}};')
-            emit('auto l=lhs.sub_view(ls,lo); auto rhs=x.sub_view(rs,ro);')
-            update = 'true' if k else 'false'
-            emit(f'tiu::fmm2(scan,l,rhs,false,false,false,false,{update},DT_FP32);')
-            emit('}')
+        # A sliced local view can encode the column offset or lane offset
+        # in the matrix operand. Form compact tensors before issuing NN.
+        # The additional global x reads are part of the kernel.
+        for pair in plan["operands"]:
+            k, end = pair["coeff_columns"]
+            emit("{")
+            local("l", 64, end-k, "fp16")
+            local("rhs", end-k, 64, "fp16")
+            emit(f"dim4 src={{0,0,0,{k}}};")
+            emit(f"dim4 off_x={{0,task*64+{pair['x_rows'][0]},0,0}};")
+            emit("auto scores_k=coef.sub_view(s_l,src);")
+            emit("tiu::cast(l,scores_k,RM_HALF_TO_EVEN);")
+            emit("dma::load(rhs,g_x.sub_view(s_rhs,off_x));")
+            update = "true" if pair["version"] else "false"
+            emit(f"tiu::fmm2(scan,l,rhs,false,false,false,false,{update},DT_FP32);")
+            emit("}")
     emit('tiu::fmul(residual,f_x,f_D);')
     emit('tiu::fadd(sum,state,scan);')
     emit('tiu::fadd(output,sum,residual);')
