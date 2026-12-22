@@ -47,3 +47,15 @@ order requires evidence that the backend accepted its contract.
 Run the CPU-only tests from the TPU test directory with
 `python3 -m unittest test_rv_output_panel test_rv_grouped_panels test_rv_scan test_rv_scaling`.
 No device is needed.
+
+### Narrow reductions
+
+When the score matrix is split along K, place each pair of operands in
+independent compact local tensors. The cast reads the selected score columns
+and a separate load reads the matching rows of the original input. Account
+for this read in addition to the residual input. Inspect the lowered command
+stream for the order of the cast, load and matrix update. Verify the two
+source strides separately, even when the shape alone would permit a view.
+The experimental decoder accepts a conservative subset of layouts. It does
+not establish a target-wide rule for arbitrary views. Static acceptance is
+insufficient to qualify any new binary for measurement.
