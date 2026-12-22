@@ -56,3 +56,49 @@ def traffic(record, kind, put):
                 put(f"  rvt_fadd({tr[dst]}, {tr[src]}, {tr['B0']});")
                 src, dst = dst, src
             dma('c', src, i)
+
+
+def rank_traffic(record, mode, put):
+    """Generate a separate DMA diagnostic over a checked contiguous assignment.
+
+    The small control moves one tile per participant. The second read in the
+    matched control is visible on odd tiles. Every store has a local drain.
+    """
+    from .rv_stream_hierarchy import choices
+    from .rv_stream_scaling import check_scaling
+
+    w = record['width']
+    plan = record['regions']
+    owners = plan['ownership']['tiles']
+    ranks = len(owners)
+    bases = record['addresses']
+    n = len(check_scaling(record))
+    require(mode in ('minimal', 'read_write', 'two_reads') and record['op'] == 'add'
+            and w == record['cols'] and record['scaling']['mode'] == 'strong'
+            and n % ranks == 0 and ranks in (1, 2, 4)
+            and owners == [list(range(j*n//ranks, (j+1)*n//ranks)) for j in range(ranks)],
+            'rank traffic domain')
+    require(valid(record['problem'], bases) and bases in choices(record['problem'], plan, w)
+            and abs(bases['A0'] - bases['B0']) >= 2*w, 'diagnostic slots')
+    nr = 1 if mode == 'minimal' else n//ranks
+    reads = 2 if mode == 'two_reads' else 1
+    require(reads == 1 or nr % 2 == 0, 'unmatched inputs')
+    if ranks > 1:
+        put('  unsigned rank = tpu_workitem_index();')
+    for i in range(reads):
+        base = bases['AB'[i]+'0']
+        put(f'  RVT_CFGTR({8+i},0,TEEW_E16,0,HW_ALIGN_LAYOUT,{base});')
+        put(f'  RVT_CFGTR_SHAPE({8+i},1,64,1,{w});')
+    for i in range(nr):
+        offset = str(i*128*w) + (f' + rank * {nr*128*w}u' if ranks > 1 else '')
+        for j in list(range(reads))+[2]:
+            put(f'  RVT_CFGGR({32+j},0,TEEW_E16,0,CONTINUOUS_LAYOUT,{"abc"[j]} + {offset});')
+            if not i:
+                put(f'  RVT_CFGGR_SHAPE({32+j},1,64,1,{w});')
+            if j == 2:
+                put(f'  rvt_dma_st(34, {8+i%reads});')
+            else:
+                put(f'  rvt_dma_ld({8+j}, {32+j});')
+        put('  rvt_sync_i(0xdeadbeef, 0);')
+    return dict(mode=mode, per_rank=nr, reads=reads, payload=nr*ranks*128*w,
+                fences=[i*(reads+1) for i in range(1,nr+1)], loop=[0,1,1,0])

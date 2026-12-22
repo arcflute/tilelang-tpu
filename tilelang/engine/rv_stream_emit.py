@@ -45,7 +45,8 @@ def emit(record, entry, domain, *, sync, reuse, parallel=False, unroll=1, compac
     edges, _ = verify(p)
     if 'scaling' in record:
         from .rv_stream_scaling import check_scaling
-        require(diagnostic is None and calibration_tiles is None, 'full scaling domain')
+        require(calibration_tiles is None and diagnostic in (None, 'minimal', 'read_write', 'two_reads'),
+                'full scaling domain')
         starts = check_scaling(record)
     else:
         starts = offsets(record['rows'],cols,w)
@@ -141,7 +142,13 @@ def emit(record, entry, domain, *, sync, reuse, parallel=False, unroll=1, compac
             put('  rvt_sync_i(0xdeadbeef, 0);')
     fragments = None
     require(calibration_tiles is None or hierarchical, 'calibration needs a hierarchy')
-    if hierarchical:
+    if hierarchical and diagnostic is not None:
+        from .rv_stream_diagnostic import rank_traffic
+        require('scaling' in record and not parallel and not compact and sync == 'exit'
+                and fixed and unroll == 1, 'traffic mode')
+        fragments = rank_traffic(record, diagnostic, put)
+        start, period, reps, delta = fragments['loop']
+    elif hierarchical:
         from .rv_stream_hierarchy import emit_domain
         require(diagnostic is None and not parallel and not compact and sync=='exit'
                 and fixed and unroll==1, 'hierarchical policy')
