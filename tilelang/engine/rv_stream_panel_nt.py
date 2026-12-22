@@ -3,12 +3,12 @@
 """Opt-in NT lowering with explicit addresses and whole-output ownership."""
 import re
 from .rv_stream_plan import require
-from .rv_stream_panels import panel_graph
+from .rv_stream_panels import panel_graph, output_leases
 from .rv_contracts import digest
 
 
 def materialize(full, ops, roles, shape, tile, cores, *, groups, cluster=(1, 1), keep='X',
-                order='row', prefix=None, layout=0, defer=False):
+                order='row', prefix=None, layout=0, defer=False, slots_out=1, merge=1):
     from tvm import tir, ir, transform
     from .phase import AssignTPUAddresses
     from .rv_shadow_storage import _problem
@@ -16,6 +16,9 @@ def materialize(full, ops, roles, shape, tile, cores, *, groups, cluster=(1, 1),
     plan = panel_graph('gemm', shape, tile, cores, groups, cluster=cluster, keep=keep,
                        order=order, prefix=prefix, defer=defer)
     require(order in ('row', 'column') and type(layout) is int and layout in (0, 1, 2), 'layout')
+    lease = output_leases(plan, slots_out, merge)
+    if slots_out > 1:
+        plan['output_leases'] = lease
     gv, = full.functions
     fn = full[gv]
     target = fn.attrs['target']
@@ -29,7 +32,7 @@ def materialize(full, ops, roles, shape, tile, cores, *, groups, cluster=(1, 1),
     code = [[], []]
     proto = dict(activation=(0, 'Xx'), weight=(1, 'Ww'), overwrite_nt=(2, 'xwa'),
                  accumulate_nt=(5, 'xwa'), round=(-2, 'ay'), write=(-1, 'yY'))
-    for idx in plan['order']:
+    for idx in lease['issues']:
         node = plan['nodes'][idx]
         idx0, names = proto[node['kind']]
         ref = ops[idx0]
@@ -43,7 +46,7 @@ def materialize(full, ops, roles, shape, tile, cores, *, groups, cluster=(1, 1),
         elif mode in ('X', 'W'):
             key = mode + str(idx)
         elif mode == 'output':
-            key = 'out'
+            key = 'out' if slots_out == 1 or merge > 1 else 'out'+str(lease['rotation'][idx])
         else:
             key = 'Y'
         refs[idx] = key
@@ -61,9 +64,15 @@ def materialize(full, ops, roles, shape, tile, cores, *, groups, cluster=(1, 1),
                 spec = roles[ch]
                 if name not in slots:
                     ptr = tir.Var(name, ir.PointerType(ir.PrimType(spec.dtype), 'shared.dyn'))
-                    slots[name] = tir.decl_buffer(spec.shape, spec.dtype, name=name, data=ptr)
+                    extent = (h*merge, w) if name.startswith('out') else spec.shape
+                    slots[name] = tir.decl_buffer(extent, spec.dtype, name=name, data=ptr)
                 buf, pos = slots[name], [0, 0]
-            args[z] = tir.Call(region.dtype, region.op, [tir.BufferLoad(buf, pos), *region.args[1:]])
+                if name.startswith('out') and mode == 'output' and merge > 1:
+                    pos = [h*lease['rotation'][idx], 0]
+            sizes = list(region.args[1:])
+            if mode == 'Y' and merge > 1:
+                sizes[1] = tir.const(h*merge, 'int32')
+            args[z] = tir.Call(region.dtype, region.op, [tir.BufferLoad(buf, pos), *sizes])
         code[int(not node['outer'])].append(tir.Evaluate(tir.Call(ref.dtype, ref.op, args)))
     loops = [(i, rows*groups), (j, width*cols)]
     if order == 'column':
@@ -135,30 +144,46 @@ def _source(plan, entry, domain):
             ('j', columns, 'n', f'(j+(r%{cols})*{columns})*{y*w}')]
     if plan['walk'] == 'column':
         axes.reverse()
+    lease = plan.get('output_leases', dict(merge=1, issues=plan['order']))
+    merge = lease['merge']
     regs = {}
+    def tensor(idx):
+        n = plan['nodes'][idx]
+        key = n['slot']
+        if merge > 1 and n['kind'] == 'round':
+            return key+'_'+str(lease['rotation'][idx])
+        return key
     for level, (var, bound, coord, expr) in enumerate(axes):
         limit = (plan['panel'] if level else 1) if plan['panel'] else bound
         put(f'  for (unsigned {var}=0; {var}<{limit}; ++{var}) {{')
         put(f'    const unsigned {coord}={expr};')
-        for idx in plan['order']:
+        for idx in lease['issues']:
             node = plan['nodes'][idx]
             if node['outer'] != (level == 0):
                 continue
-            key = node['slot']
+            key = tensor(idx)
             typ = node['kind']
             a, _, b, *_ = node['rect']
             if key != 'Y' and key not in regs:
                 tr = 8+len(regs)
-                require(tr < 32, 'tensor descriptor limit')
+                require(tr < (31 if merge > 1 else 32), 'tensor descriptor limit')
                 regs[key] = tr
                 bits = 32 if key.startswith('acc') else 16
                 nr, nc = (w, step) if key[0] == 'W' else (h, step) if key[0] == 'X' else (h, w)
-                put(f'    RVT_CFGTR({tr},0,TEEW_E{bits},0,HW_ALIGN_LAYOUT,{plan["addresses"][key]});')
+                address = plan['addresses'][node['slot']]
+                if merge > 1 and typ == 'round':
+                    address += lease['rotation'][idx]*(h//64)*w*2
+                put(f'    RVT_CFGTR({tr},0,TEEW_E{bits},0,HW_ALIGN_LAYOUT,{address});')
                 put(f'    RVT_CFGTR_SHAPE({tr},1,{nr},1,{nc});')
-            src = [regs[plan['nodes'][v]['slot']] for v in node['args']]
+            src = [regs[tensor(v)] for v in node['args']]
             if node['engine'] in ('load', 'store'):
                 if typ == 'write':
-                    g, p, nr, nc, stride = 34, f'y+2*((m+{a})*{width}+n+{b})', h, w, width
+                    if merge > 1:
+                        base = plan['addresses']['out']
+                        put(f'    RVT_CFGTR(31,0,TEEW_E16,0,HW_ALIGN_LAYOUT,{base});')
+                        put(f'    RVT_CFGTR_SHAPE(31,1,{h*merge},1,{w});')
+                        src = [31]
+                    g, p, nr, nc, stride = 34, f'y+2*((m+{a})*{width}+n+{b})', h*merge, w, width
                 elif typ == 'activation':
                     g, p, nr, nc, stride = 32, f'x+2*((m+{a})*{depth}+{b})', h, step, depth
                 else:

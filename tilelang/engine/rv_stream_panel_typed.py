@@ -12,7 +12,7 @@ def lower_panels(op, name, shape, tile, ranks, groups, *, pipeline=False, **poli
     require(re.fullmatch('[a-z][a-z0-9]{3,12}', name) and type(pipeline) is bool, 'program')
     m, n, k = shape
     h, w, step = tile
-    require(op in ('w8a16', 'bias_silu', 'bias') and h in (64, 128) and w == 128,
+    require(op in ('w8a16', 'bias_silu', 'bias') and h in (64, 128) and w in (128, 256),
             'typed tile')
     g = panel_graph(op, shape, tile, ranks, groups, **policy)
     abi = operands('bias_silu' if op == 'bias' else op, m, n, k)
@@ -47,6 +47,14 @@ def lower_panels(op, name, shape, tile, ranks, groups, *, pipeline=False, **poli
     if g['walk'] == 'column':
         axes.reverse()
     values = {}
+    mode = g.get('assembly')
+    # For strips the subviews share a single contiguous BF16 parent.
+    destinations = {}
+    for join in g['nodes']:
+        if join['kind'] == 'assemble':
+            for arg in join['args']:
+                destinations[arg] = join
+    allocated = set()
     for level, (var, bound, coord, formula) in enumerate(axes):
         length = (g['panel'] if level else 1) if g['panel'] else bound
         emit(f'  for (int {var}=0; {var}<{length}; ++{var}) {{')
@@ -64,13 +72,13 @@ def lower_panels(op, name, shape, tile, ranks, groups, *, pipeline=False, **poli
             if item['engine'] == 'load':
                 key = item['role'].lower()
                 if key == 'scale':
-                    size = [1, 1, 1, 1]
+                    size = [rect[1]-rect[0], 1, rect[3]-rect[2], 1]
                     base = [f'n/128+{rect[0]}', 0, rect[2], 0]
                 elif key == 'bias':
                     size = [1, 1, 1, w]
                     base = [0, 0, 0, f'n+{rect[0]}']
                 else:
-                    size = [1, rect[1]-rect[0], 1, step]
+                    size = [1, rect[1]-rect[0], 1, rect[3]-rect[2]]
                     base = [0, ('m' if key == 'x' else 'n')+f'+{rect[0]}', 0, rect[2]]
                 vector(dim, size)
                 vector(off, base)
@@ -87,18 +95,38 @@ def lower_panels(op, name, shape, tile, ranks, groups, *, pipeline=False, **poli
             elif kind == 'write':
                 vector(off, [0, f'm+{rect[0]}', 0, f'n+{rect[2]}'])
                 emit(f'  dma::store(g_y.sub_view(dst, {off}), {args[0]});')
+            elif kind == 'assemble':
+                if idx not in allocated:
+                    raise ValueError('missing assembly destination')
             elif kind == 'broadcast':
                 v = args[0]
             else:
                 if kind in ('convert', 'dequant'):
-                    vector(dim, [1, w, 1, step])
+                    vector(dim, [1, rect[1]-rect[0], 1, rect[3]-rect[2]])
                 elif kind == 'broadcast_bias':
                     vector(dim, [1, 1, 1, w])
                 else:
                     dim = 'dst'
-                emit(f'  auto {v} = make_tensor<{dtype}>({dim}, {dim});')
+                if idx in destinations:
+                    parent = destinations[idx]
+                    target = parent['id']
+                    if target not in allocated:
+                        vector('panel'+str(target), [1, w, 1, step])
+                        emit(f'  auto t{target} = make_tensor<bf16>(panel{target}, panel{target});')
+                        allocated.add(target)
+                    origin = parent['rect']
+                    vector(off, [0, rect[0]-origin[0], 0, rect[2]-origin[2]])
+                    v = f't{target}.sub_view({dim}, {off})'
+                else:
+                    emit(f'  auto {v} = make_tensor<{dtype}>({dim}, {dim});')
                 if kind in ('convert', 'round', 'broadcast_bias'):
                     emit(f'  tiu::cast({v}, {args[0]}, RM_HALF_TO_EVEN);')
+                elif kind == 'dequant' and mode == 'vector':
+                    shape, scale = 'groups'+str(idx), 'factors'+str(idx)
+                    vector(shape, [w//128, 128, step//128, 128])
+                    vector(scale, [w//128, 1, step//128, 1])
+                    emit(f'  tiu::fmul({v}.view({shape}), {args[0]}.view({shape}), '
+                         f'{args[1]}.view({scale}));')
                 elif kind in ('dequant', 'add'):
                     fun = 'fmul' if kind == 'dequant' else 'fadd'
                     emit(f'  tiu::{fun}({v}, {args[0]}, {args[1]});')

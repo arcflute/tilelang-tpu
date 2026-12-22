@@ -15,7 +15,7 @@ from .rv_stream_plan import require
 
 
 def panel_graph(op, shape, tile, ranks, groups, *, cluster=(1, 1), keep='none',
-                cache='dequant', prefix=None, order='row', defer=False):
+                cache='dequant', prefix=None, order='row', defer=False, assembly=None):
     """Generate SSA with explicit multi-consumer input and accumulator versions."""
     m, n, depth = shape
     h, w, step = tile
@@ -24,9 +24,14 @@ def panel_graph(op, shape, tile, ranks, groups, *, cluster=(1, 1), keep='none',
             all(type(v) is int and 0 < v <= 8192 for v in (*shape, *tile, a, b, groups, ranks))
             and ranks in (1, 2, 4) and ranks % groups == 0, 'panel domain')
     quant = op == 'w8a16'
+    grouped = assembly is not None
+    if grouped:
+        require(quant and assembly in ('strips', 'vector') and step >= 128 and
+                step % 128 == w % 128 == 0 and cache == 'dequant',
+                'dense group assembly')
     require(h in (64, 128) and w in (64, 128, 256) and
             step in (64, 128, 256, 512, 1024, 2048) and depth % step == 0
-            and (not quant or (w == 128 and 128 % step == 0 and depth % 128 == 0)),
+            and (not quant or grouped or (w == 128 and 128 % step == 0 and depth % 128 == 0)),
             'tile or group boundary')
     cols = ranks // groups
     require(m % (h*a*groups) == n % (w*b*cols) == 0 and a*b <= 8, 'incomplete cluster')
@@ -70,6 +75,34 @@ def panel_graph(op, shape, tile, ranks, groups, *, cluster=(1, 1), keep='none',
         xr = [x*h, (x+1)*h, k, k+step]
         wr = [y*w, (y+1)*w, k, k+step]
         ix = emit('activation', 'X', xr, data_type, 'load', persistent=keep == 'X')
+        if grouped:
+            # One accumulator update can depend on many disjoint rounded pieces.
+            pin = keep == 'W'
+            slices = []
+            for u in range(wr[0], wr[1], 128):
+                for t in range(k, k+step, 128):
+                    slices.append([u, u+128, t, t+128])
+            if assembly == 'vector':
+                raw = emit('weight', 'W', wr, 'e4m3fn', 'load', persistent=pin)
+                sg = [wr[0]//128, wr[1]//128, k//128, (k+step)//128]
+                scales = emit('scale', 'scale', sg, 'bf16', 'load', persistent=pin)
+                cast = emit('convert', 'converted', wr, 'bf16', 'vector', [raw], pin)
+                factor = emit('broadcast', 'scale_view', wr, 'bf16', 'view', [scales], pin)
+                iw = emit('dequant', 'scaled', wr, 'bf16', 'vector', [cast, factor], pin)
+            else:
+                pieces = []
+                for u, v, t, end in slices:
+                    sub = [u, v, t, end]
+                    raw = emit('weight', 'W', sub, 'e4m3fn', 'load', persistent=pin)
+                    sg = [u//128, u//128+1, t//128, t//128+1]
+                    scales = emit('scale', 'scale', sg, 'bf16', 'load', persistent=pin)
+                    cast = emit('convert', 'converted', sub, 'bf16', 'vector', [raw], pin)
+                    factor = emit('broadcast', 'scale_view', sub, 'bf16', 'view', [scales], pin)
+                    pieces.append(emit('dequant', 'piece', sub, 'bf16', 'vector',
+                                       [cast, factor], pin))
+                iw = emit('assemble', 'scaled', wr, 'bf16', 'view', pieces, pin)
+            events[iw]['groups'] = [[i, j, i//128, j//128] for i, _, j, _ in slices]
+            return ix, iw
         iw = emit('weight', 'W', wr, 'e4m3fn' if quant else data_type, 'load',
                   persistent=keep == 'W', unique=cache == 'reload')
         if quant:
@@ -108,7 +141,10 @@ def panel_graph(op, shape, tile, ranks, groups, *, cluster=(1, 1), keep='none',
             finish(x, y, [x*h, (x+1)*h, y*w, (y+1)*w])
     sequence = sorted(range(len(events)), key=lambda j: not events[j]['outer'])
     require(all(p < j for i in events for j in i['users'] for p in [i['id']]), 'cycle')
-    return dict(version='rv-output-panel-v1', op=op, shape=list(shape), tile=list(tile),
+    extension = dict(assembly=assembly, quantum=[128, 128],
+                     load_k=step if assembly == 'vector' else 128,
+                     cast_k=step if assembly == 'vector' else 128) if grouped else {}
+    return dict(**extension, version='rv-group-panel-v2' if grouped else 'rv-output-panel-v1', op=op, shape=list(shape), tile=list(tile),
                 cores=ranks, groups=groups, cluster=list(cluster), walk=order, cache=cache,
                 keep=keep, defer=defer, panel=prefix, owners=owners, clusters=outer,
                 rank_grid=[groups, cols], loops=[rows, width], nodes=events, order=sequence,
@@ -133,7 +169,7 @@ def expand(plan, rank):
             rect = node['rect']
             delta = {'X': [m, m, 0, 0], 'scale': [n//128, n//128, 0, 0],
                      'bias': [n, n], 'bias32': [n, n]}
-            for key in ('W', 'converted', 'scale_view', 'scaled'):
+            for key in ('W', 'converted', 'scale_view', 'scaled', 'piece'):
                 delta[key] = [n, n, 0, 0]
             start = delta.get(role, [m, m, n, n, 0, 0])
             absolute = [x+y for x, y in zip(rect, start)]
@@ -157,3 +193,45 @@ def traffic(plan, rank):
             volume[e['role']] += area * (1 if e['dtype'] == 'e4m3fn' else 2)
     return dict(operations=dict(counts), logical_bytes=dict(volume),
                 max_readers=max(readers.values(), default=0))
+
+
+def output_leases(graph, slots=1, merge=1):
+    """Coalesce consecutive complete M rectangles before touching physical IR.
+
+    Logical writes remain individually visible to the graph consumer. A fused
+    write consumes the union of the rounded slots and has exactly one drain.
+    No independently issued stores may be outstanding across a drain.
+    """
+    h, w, _ = graph['tile']
+    a, b = graph['cluster']
+    require(type(slots) is int and type(merge) is int and slots in (1, 2, 4)
+            and merge in (1, slots) and h % 64 == 0 and w % 64 == 0
+            and (slots == 1 or (b == 1 and a % slots == 0)), 'output rectangles')
+    nodes, order = graph['nodes'], graph['order']
+    rounds = [i for i in order if nodes[i]['kind'] == 'round']
+    writes = [i for i in order if nodes[i]['kind'] == 'write']
+    require(len(rounds) == len(writes) == a*b, 'incomplete writes')
+    by_id, bundles, result = {}, [], []
+    for i, (src, sink) in enumerate(zip(rounds, writes)):
+        lo, hi, x, y = nodes[src]['rect']
+        require(nodes[src]['users'] == [sink] and nodes[sink]['args'] == [src]
+                and nodes[sink]['rect'] == [lo, hi, x, y] and hi-lo == h and y-x == w
+                and (b > 1 or lo == i*h), 'store source')
+        by_id[src] = by_id[sink] = i % slots
+    for start in range(0, len(writes), merge):
+        out = writes[start:start+merge]
+        require(len(out) == merge and (merge == 1 or all(
+            nodes[q]['rect'] == [(start+i)*h, (start+i+1)*h, 0, w]
+            for i, q in enumerate(out))), 'rectangle union')
+        bundles.append(dict(logical=out, sources=rounds[start:start+merge],
+                            origin=nodes[out[0]]['rect'][::2], height=h*merge,
+                            pitch=graph['strides']['Y'], drain=True))
+    for idx in order:
+        if idx not in writes:
+            result.append(idx)
+        else:
+            offset = writes.index(idx)
+            if (offset+1) % merge == 0:
+                result.append(writes[offset+1-merge])
+    return dict(slots=slots, merge=merge, issues=result, bundles=bundles,
+                rotation=[by_id.get(i) for i in range(len(nodes))])

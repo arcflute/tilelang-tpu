@@ -19,12 +19,21 @@ def verify_panels(graph):
     op = graph['op']
     bf = op == 'w8a16'
     base = 'bf16' if bf else 'fp16'
-    require(graph['version'] == 'rv-output-panel-v1' and graph['noalias'] is True
+    multi = graph['version'] == 'rv-group-panel-v2'
+    mode = graph.get('assembly')
+    if multi:
+        require(bf and mode in ('vector', 'strips') and bk in (128, 256, 512, 1024, 2048)
+                and w in (128, 256) and graph['quantum'] == [128, 128]
+                and graph['load_k'] == graph['cast_k'] == (128 if mode == 'strips' else bk)
+                and graph['cache'] == 'dequant', 'group layout')
+    else:
+        require(mode is None and graph['version'] == 'rv-output-panel-v1', 'version')
+    require(graph['noalias'] is True
             and graph['execution_allowed'] is False, 'domain')
     require(op in ('bias', 'bias_silu', 'w8a16', 'gemm') and
             all(type(v) is int and v > 0 for v in (r, c, h, w, bk, a, b, m, n, depth))
             and m % (r*h*a) == n % (c*w*b) == depth % bk == 0, 'shape')
-    require(not bf or (bk in (64, 128) and w == 128 and depth % 128 == 0), 'group')
+    require(multi or not bf or (bk in (64, 128) and w == 128 and depth % 128 == 0), 'group')
     require(graph['strides'] == dict(X=depth, W=depth, Y=n, scale=depth//128, bias=1),
             'address pitch')
     require(graph['cores'] == len(graph['owners']) == len(graph['clusters']) == r*c
@@ -46,6 +55,8 @@ def verify_panels(graph):
         role = e['role']
         unit = {'X': 'load', 'W': 'load', 'bias': 'load', 'scale': 'load',
                 'acc': 'matrix', 'scale_view': 'view', 'Y': 'store'}
+        if multi and mode == 'strips':
+            unit['scaled'] = 'view'
         require(e['engine'] == unit.get(role, 'vector') and
                 e['space'] == ('global' if role == 'Y' else 'local'), 'operation type')
         for p in e['args']:
@@ -86,26 +97,41 @@ def verify_panels(graph):
                     if role in ('X', 'W'):
                         u, v, k, end = rect
                         q, length, size = (i, h, a) if role == 'X' else (j, w, b)
-                        require(u in range(0, length*size, length) and v == u+length
-                                and k in range(0, depth, bk) and end == k+bk, 'operand')
+                        narrow = mode == 'strips' and role == 'W'
+                        gran, span = (128, 128) if narrow else (length, bk)
+                        require(u in range(0, length*size, gran) and v == u+gran
+                                and k in range(0, depth, span) and end == k+span, 'operand')
                         value = (role, q+u, k)
                         typ = 'e4m3fn' if bf and role == 'W' else base
                         require(kind == ('activation' if role == 'X' else 'weight'), 'operand role')
                     elif role == 'scale':
                         u, v, k, end = rect
-                        require(bf and kind == 'scale' and 0 <= u < b and v == u+1
-                                and 0 <= k < depth//128 and end == k+1, 'group index')
+                        gn, gk = (w//128, bk//128) if mode == 'vector' else (1, 1)
+                        require(bf and kind == 'scale' and u in range(0, b*w//128, gn)
+                                and v == u+gn and k in range(0, depth//128, gk)
+                                and end == k+gk, 'group index')
                         value, typ = ('scale', j//128+u, k), 'bf16'
                     else:
                         u, v = rect
                         require(kind == 'bias' and u in range(0, b*w, w) and v == u+w, 'bias axis')
                         value, typ = ('bias', j+u), 'fp16'
                     loads[role] += 1
-                elif role in ('converted', 'scale_view', 'scaled'):
+                elif role in ('converted', 'scale_view', 'scaled', 'piece'):
                     u, v, k, end = rect
-                    require(bf and v == u+w and end == k+bk, 'dequant shape')
+                    narrow = mode == 'strips' and role != 'scaled'
+                    gn, gk = (128, 128) if narrow else (w, bk)
+                    require(bf and v == u+gn and end == k+gk and
+                            (role != 'piece' or narrow), 'dequant shape')
+                    if multi and role == 'scaled':
+                        require(e['groups'] == [[y, t, y//128, t//128]
+                                for y in range(u, v, 128) for t in range(k, end, 128)],
+                                'assembly mapping')
                     item = (j+u, k)
-                    if role == 'converted':
+                    if mode == 'strips' and role == 'scaled':
+                        need = [('piece', j+y, t) for y in range(u, v, 128)
+                                for t in range(k, end, 128)]
+                        require(kind == 'assemble' and args == need, 'incomplete K or N')
+                    elif role == 'converted':
                         require(kind == 'convert' and args == [('W', *item)], 'weight cast')
                     elif role == 'scale_view':
                         require(kind == 'broadcast' and args == [('scale', (j+u)//128, k//128)],
@@ -158,3 +184,47 @@ def verify_panels(graph):
             epoch = outer
     require(len(coverage) == (r*c*step*a*b if step else m*n//(h*w)), 'output domain')
     return dict(tiles=len(coverage), loads=dict(loads), operations=dict(counts))
+
+
+def verify_output_lease(graph):
+    """Check drain epochs and store unions without invoking the scheduler."""
+    verify_panels(graph)
+    info = graph['output_leases']
+    depth, step = info['slots'], info['merge']
+    h, w, _ = graph['tile']
+    require(graph['op'] == 'gemm' and type(depth) is int and type(step) is int
+            and depth in (2, 4) and step in (1, depth) and graph['cluster'][1] == 1
+            and h % 64 == w % 64 == 0, 'output layout')
+    live, done, origins = {}, set(), set()
+    nodes, pitch = graph['nodes'], graph['shape'][1]
+    logical = {i for i, item in enumerate(nodes) if item['kind'] == 'write'}
+    groups = {x['logical'][0]: x for x in info['bundles']}
+    require(len(groups) == len(info['bundles']) and len(groups)*step == len(logical)
+            and len(info['rotation']) == len(nodes), 'bundle count')
+    for i in info['issues']:
+        item = nodes[i]
+        require(i not in done and set(item['args']) <= done, 'ordering')
+        if i in logical:
+            packet = groups[i]
+            first, col = packet['origin']
+            require(len(packet['logical']) == len(packet['sources']) == step
+                    and packet['height'] == h*step and packet['pitch'] == pitch
+                    and packet['drain'] is True, 'drain')
+            for off, (ld, st) in enumerate(zip(packet['sources'], packet['logical'])):
+                lane = info['rotation'][st]
+                row = first + off*h
+                require(st in logical and st not in done and live.pop(lane, None) == ld
+                        and (step == 1 or lane == off) and nodes[st]['args'] == [ld]
+                        and nodes[st]['rect'] == [row, row+h, col, col+w], 'DMA region')
+                done.add(st)
+                origins.add((row, col))
+        else:
+            if item['kind'] == 'round':
+                slot = info['rotation'][i]
+                require(type(slot) is int and 0 <= slot < depth and slot not in live,
+                        'source overwritten')
+                live[slot] = i
+            done.add(i)
+    require(len(origins) == len(logical) and len(done) == len(nodes) and not live,
+            'missing write or drain')
+    return len(groups)
