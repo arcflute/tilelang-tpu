@@ -229,3 +229,10 @@ as a successful observation.
 Follow the [bounded search checks](frontier_study.md) for the experimental
 path. Retain separate records of logical order, realized placement and
 reachable commands. Repeated states do not justify ending the entire search.
+
+### Output panels
+
+Follow the [cross-output study](panel_study.md) for the explicit NT and typed
+experimental exits. Validate the SSA consumer graph and all rank partitions
+before checking physical allocation, reduction modes and reachable commands.
+Keep partial-domain diagnostics separate from full-shape validation.
