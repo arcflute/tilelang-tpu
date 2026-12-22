@@ -7,7 +7,7 @@ from .rv_stream_matrix import reductions, partition
 from .rv_contracts import digest
 
 
-def lower_nt(full, cores, strict, *, axis='m', choice=0):
+def lower_nt(full, cores, strict, *, axis='m', choice=0, panels=None):
     """Validate the lowered source, then assign physical storage for a repeated tile."""
     from tvm import tir, ir, arith, transform
     from .phase import AssignTPUAddresses
@@ -21,6 +21,10 @@ def lower_nt(full, cores, strict, *, axis='m', choice=0):
             and bool(f.attrs['tir.noalias']) and type(cores) is int and cores in (1,2,4)
             and type(strict) is bool and axis in ('m','n'), 'NT domain')
     dim = 2048
+    shape = tuple(map(int, f.buffer_map[f.params[0]].shape)) + (int(f.buffer_map[f.params[1]].shape[0]),)
+    M, depth, N = shape
+    if panels is None:
+        require(shape == (dim, dim, dim), 'legacy NT shape')
     stmt, loops = f.body, []
     for _ in range(2):
         require(isinstance(stmt,tir.For) and int(stmt.kind)==int(stmt.min)==0,'outer loops')
@@ -37,10 +41,12 @@ def lower_nt(full, cores, strict, *, axis='m', choice=0):
                 and list(map(int,alloc.extents))==list(map(int,stmt.buffer.shape)), 'decl')
         locals_.add(stmt.buffer)
         stmt=stmt.body
-    require(isinstance(stmt,tir.SeqStmt) and len(stmt.seq) in (6,8),'panel')
+    require(isinstance(stmt,tir.SeqStmt) and (len(stmt.seq) in (6,8) or (panels is not None and len(stmt.seq)==5)),'panel')
     a,b,c = stmt.seq[:3]
     d,e = stmt.seq[-2:]
-    if len(stmt.seq)==6:
+    if len(stmt.seq)==5:
+        body, iterations, t = [], 1, 0
+    elif len(stmt.seq)==6:
         loop=stmt.seq[3]
         require(isinstance(loop,tir.For) and int(loop.min)==1 and int(loop.kind)==0
                 and isinstance(loop.body,tir.SeqStmt) and len(loop.body.seq)==3,'K loop')
@@ -49,9 +55,9 @@ def lower_nt(full, cores, strict, *, axis='m', choice=0):
         # Constant simplification eliminated exactly one trip of the update loop.
         body,iterations,t=stmt.seq[3:6],2,1
     h,w,k = map(int,c.value.args[6:9])
-    require(h in (64,128) and w in (64,128,256) and k in (64,128,256,512,1024)
-            and h*int(loops[0].extent)==dim and w*int(loops[1].extent)==dim
-            and k*iterations==dim,'panel shape')
+    require(h in (64,128) and w in (64,128,256) and k in (64,128,256,512,1024,2048)
+            and h*int(loops[0].extent)==M and w*int(loops[1].extent)==N
+            and k*iterations==depth,'panel shape')
     i,j = loops[0].loop_var,loops[1].loop_var
     dims = dict(X=[h,k],W=[w,k],Y=[h,w],x=[h,k],w=[w,k],a=[h,w],y=[h,w])
     analyzer, roles = arith.Analyzer(), {}
@@ -73,7 +79,7 @@ def lower_nt(full, cores, strict, *, axis='m', choice=0):
                     str(buf.dtype)==('float32' if ch=='a' else 'float16'),'value')
             if ch.isupper():
                 require(buf.same_as(f.buffer_map[f.params['XWY'.index(ch)]]) and
-                        list(map(int,buf.shape))==[dim,dim] and buf.scope()=='global','operand')
+                        list(map(int,buf.shape))==dict(X=[M,depth],W=[N,depth],Y=[M,N])[ch] and buf.scope()=='global','operand')
             else:
                 require(buf in locals_ and list(map(int,buf.shape))==dims[ch],'storage')
             idx={'X':[i*h,offset],'W':[j*w,offset],'Y':[i*h,j*w]}.get(ch,[0,0])
@@ -86,6 +92,10 @@ def lower_nt(full, cores, strict, *, axis='m', choice=0):
             nodes.append(inspect(value,r,m,t*k if p else 0))
     nodes += [inspect(d,'ay','12',0),inspect(e,'yY','12',0)]
     require(len({r.data for r in roles.values()})==7,'alias')
+    if panels is not None:
+        from .rv_stream_panel_nt import materialize
+        require(not strict and choice == 0 and axis == 'm', 'ambiguous panel policy')
+        return materialize(full, nodes, roles, [M,N,depth], [h,w,k], cores, **panels)
     grid = partition(dim,dim,h,w,cores,cores if axis=='m' else 1)
     options = reductions([0,h,0,w],dim,k,strict)
     require(type(choice) is int and 0<=choice<len(options),'NT search rank')
@@ -236,27 +246,8 @@ def _emit(plan,entry,domain):
         require(plan['axis'] in ('m', 'n'), 'NT axis')
         require(plan['owners']==partition(plan['D'],plan['D'],h,w,cores,cores if msplit else 1),
                 'NT grid')
-    gate = ('!defined(USING_CMODEL) || !defined(__x86_64__) || !defined(kernel_EXPORTS) || '
-            'defined(libkernel_EXPORTS) || defined(USING_PCIE)' if domain=='model' else
-            '!defined(__riscv) || __riscv_xlen != 64 || !defined(libkernel_EXPORTS) || '
-            'defined(USING_CMODEL) || defined(kernel_EXPORTS)')
-    lines=[]
-    put=lines.append
-    put('#if !defined(TILELANG_RV_STREAM_TEST_V1) || !defined(TILELANG_RV_NT_TEST) || '
-        '!defined(TILELANG_TPU_RV) || !defined(__tpub_7_1_e__) || !defined(__bm1690e__) || '
-        '!defined(__sg2260e__) || defined(TILELANG_TPU_TPUKERNEL) || '
-        'defined(TILELANG_RV_PCIE_PAIR_V1) || defined(TILELANG_RV_LATE_MODEL_TEST) || '+gate)
-    put('#error RV_NT_TEST_ONLY\n#endif')
-    put('static const char purpose[] __attribute__((used, section(".tilelang.rv.binary"))) = '
-        f'"rv-nt-v1:{domain}:mm:{entry}";')
-    put('#include "ppl_helper.h"\n#include "atomic_def.h"\n#include "rvt_api.h"')
-    put(f'void {entry}_inner(global_addr_t x, global_addr_t b, global_addr_t y) {{')
-    put('  rvt_cfg_lanemask(gdma_get_lane_mask());')
-    if cores>1:
-        put('  unsigned r=tpu_workitem_index();')
-        put(f'  if (r>={cores} || tpu_workitem_num()!={cores}) return;')
-    else:
-        put('  const unsigned r=0;')
+    lines = _preamble(entry, domain, cores)
+    put = lines.append
     nr=row//cores if msplit else row
     nc=col if msplit else col//cores
     if 'panel_columns' in plan:
@@ -348,10 +339,42 @@ def _emit(plan,entry,domain):
         if path['strict'] or unit=='store':
             put('      rvt_sync_i(0xdeadbeef, 0);')
     put('    }\n  }\n}')
+    return '\n'.join(lines + _wrapper(entry))+'\n'
+
+
+def _preamble(entry, domain, cores):
+    require(domain in ('model', 'board'), 'NT target')
+    gate = ('!defined(USING_CMODEL) || !defined(__x86_64__) || !defined(kernel_EXPORTS) || '
+            'defined(libkernel_EXPORTS) || defined(USING_PCIE)' if domain=='model' else
+            '!defined(__riscv) || __riscv_xlen != 64 || !defined(libkernel_EXPORTS) || '
+            'defined(USING_CMODEL) || defined(kernel_EXPORTS)')
+    lines=[]
+    put=lines.append
+    put('#if !defined(TILELANG_RV_STREAM_TEST_V1) || !defined(TILELANG_RV_NT_TEST) || '
+        '!defined(TILELANG_TPU_RV) || !defined(__tpub_7_1_e__) || !defined(__bm1690e__) || '
+        '!defined(__sg2260e__) || defined(TILELANG_TPU_TPUKERNEL) || '
+        'defined(TILELANG_RV_PCIE_PAIR_V1) || defined(TILELANG_RV_LATE_MODEL_TEST) || '+gate)
+    put('#error RV_NT_TEST_ONLY\n#endif')
+    put('static const char purpose[] __attribute__((used, section(".tilelang.rv.binary"))) = '
+        f'"rv-nt-v1:{domain}:mm:{entry}";')
+    put('#include "ppl_helper.h"\n#include "atomic_def.h"\n#include "rvt_api.h"')
+    put(f'void {entry}_inner(global_addr_t x, global_addr_t b, global_addr_t y) {{')
+    put('  rvt_cfg_lanemask(gdma_get_lane_mask());')
+    if cores>1:
+        put('  unsigned r=tpu_workitem_index();')
+        put(f'  if (r>={cores} || tpu_workitem_num()!={cores}) return;')
+    else:
+        put('  const unsigned r=0;')
+    return lines
+
+
+def _wrapper(entry):
+    lines = []
+    put = lines.append
     put('typedef struct { global_addr_t x, w, y; } nt_args;')
     put(f'int {entry}(const void * args) {{')
     put('  const nt_args *p = (const nt_args *)args;\n  rvt_kernel_start();')
     put(f'  {entry}_inner(p->x,p->w,p->y);')
     put('  rvt_sync_i(0xdeadbeef, 0);\n  return 0;\n}')
     put(f'TPUKERNEL_FUNC_REGISTER({entry})')
-    return '\n'.join(lines)+'\n'
+    return lines

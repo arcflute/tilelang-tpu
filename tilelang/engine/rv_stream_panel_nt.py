@@ -1,0 +1,179 @@
+# Copyright (c) Tile-AI Corporation.
+# Licensed under the MIT License.
+"""Opt-in NT lowering with explicit addresses and whole-output ownership."""
+import re
+from .rv_stream_plan import require
+from .rv_stream_panels import panel_graph
+from .rv_contracts import digest
+
+
+def materialize(full, ops, roles, shape, tile, cores, *, groups, cluster=(1, 1), keep='X',
+                order='row', prefix=None, layout=0, defer=False):
+    from tvm import tir, ir, transform
+    from .phase import AssignTPUAddresses
+    from .rv_shadow_storage import _problem
+    from .rv_binary_comparison import _image
+    plan = panel_graph('gemm', shape, tile, cores, groups, cluster=cluster, keep=keep,
+                       order=order, prefix=prefix, defer=defer)
+    require(order in ('row', 'column') and type(layout) is int and layout in (0, 1), 'layout')
+    gv, = full.functions
+    fn = full[gv]
+    target = fn.attrs['target']
+    i, j = tir.Var('i', 'int32'), tir.Var('j', 'int32')
+    h, w, k = tile
+    a, b = cluster
+    cols = cores // groups
+    rows, width = plan['loops']
+    # The allocation IR spans every rank. Each rank executes the indicated subset.
+    slots, refs = {}, {}
+    code = [[], []]
+    proto = dict(activation=(0, 'Xx'), weight=(1, 'Ww'), overwrite_nt=(2, 'xwa'),
+                 accumulate_nt=(5, 'xwa'), round=(-2, 'ay'), write=(-1, 'yY'))
+    for idx in plan['order']:
+        node = plan['nodes'][idx]
+        idx0, names = proto[node['kind']]
+        ref = ops[idx0]
+        mode = node['role']
+        box = node['rect']
+        args = list(ref.args)
+        inputs = [refs[v] for v in node['args']]
+        if mode == 'acc':
+            key = f'acc{box[0]//h}_{box[2]//w}'
+            require(not inputs[2:] or inputs[2:] == [key], 'accumulator lease')
+        elif mode in ('X', 'W'):
+            key = mode + str(idx)
+        elif mode == 'output':
+            key = 'out'
+        else:
+            key = 'Y'
+        refs[idx] = key
+        node['slot'] = key
+        for z, ch in enumerate(names, 1):
+            region = ref.args[z]
+            if ch.isupper():
+                buf = roles[ch]
+                yy = i*(a*h)+box[0]
+                xx = j*(b*w)+box[0]
+                offsets = dict(X=[yy, box[2]], W=[xx, box[2]], Y=[yy, j*(b*w)+box[2]])
+                pos = offsets[ch]
+            else:
+                name = key if z == len(names) else inputs[z-1]
+                spec = roles[ch]
+                if name not in slots:
+                    ptr = tir.Var(name, ir.PointerType(ir.PrimType(spec.dtype), 'shared.dyn'))
+                    slots[name] = tir.decl_buffer(spec.shape, spec.dtype, name=name, data=ptr)
+                buf, pos = slots[name], [0, 0]
+            args[z] = tir.Call(region.dtype, region.op, [tir.BufferLoad(buf, pos), *region.args[1:]])
+        code[int(not node['outer'])].append(tir.Evaluate(tir.Call(ref.dtype, ref.op, args)))
+    loops = [(i, rows*groups), (j, width*cols)]
+    if order == 'column':
+        loops.reverse()
+    (u, nu), (v, nv) = loops
+    inner = tir.For(v, 0, nv, 0, tir.SeqStmt(code[1]))
+    body = tir.For(u, 0, nu, 0, tir.SeqStmt(code[0]+[inner]))
+    for buf in reversed(list(slots.values())):
+        body = tir.Allocate(buf.data, buf.dtype, buf.shape, tir.const(True, 'bool'), tir.DeclBuffer(buf, body))
+    fn = fn.with_body(body)
+    for key in fn.attrs.keys():
+        if str(key).startswith('tilelang.tpu.lmem.'):
+            fn = fn.without_attr(key)
+    scheduled = ir.IRModule({gv: fn}, attrs=full.attrs)
+    with transform.PassContext(config={'tl.AddressAssignEmitProblem': True}):
+        initial = AssignTPUAddresses(scheduled, target)
+    problem = _problem(initial)
+    buffers = problem['buffers']
+    require(len(buffers) <= 24 and {x['name'] for x in buffers} == set(slots), 'descriptor capacity')
+    bank = problem['bank_size']
+    capacity = bank*problem['bank_count']
+    tail, addr = 0, {}
+    for item in (buffers if layout == 0 else reversed(buffers)):
+        name = item['name']
+        height, extent = map(int, slots[name].shape)
+        require(item['size'] == height//64*extent*(4 if name.startswith('acc') else 2), 'stride')
+        tail = (tail+bank-1)//bank*bank
+        addr[name] = tail
+        tail += item['size']
+    require(tail <= capacity, 'physical storage')
+    values = ','.join(str(addr[x['name']]) for x in buffers)
+    config = {'tl.AddressAssignEmitProblem': True, 'tl.AddressAssignPolicy': 'replay',
+              'tl.AddressAssignReplayAddresses': values}
+    with transform.PassContext(config=config):
+        native = AssignTPUAddresses(scheduled, target)
+    require(_problem(native) == problem and all(
+        int(native[gv].attrs['tilelang.tpu.lmem.address.'+key]) == addr[key]
+        for key in addr), 'native placement changed')
+    plan.update(addresses=addr, layout=layout, problem=problem, tail=tail,
+                reserved=sum(item['size'] for item in buffers), source=digest(_image(full)),
+                scheduled=digest(_image(scheduled)), assigned=digest(_image(native)))
+    return plan, native
+
+
+def generate(full, entry, cores, **policy):
+    from .rv_stream_nt import lower_nt
+    require(re.fullmatch('[a-z][a-z0-9]{4,13}', entry), 'NT entry')
+    plan, assigned = lower_nt(full, cores, False, panels=policy)
+    return plan, assigned, {d: _source(plan, entry, d) for d in ('model', 'board')}
+
+
+def _source(plan, entry, domain):
+    from .rv_stream_nt import _preamble, _wrapper
+    lines = _preamble(entry, domain, plan['cores'])
+    put = lines.append
+    h, w, step = plan['tile']
+    height, width, depth = plan['shape']
+    x, y = plan['cluster']
+    groups, cols = plan['rank_grid']
+    rows, columns = plan['loops']
+    axes = [('i', rows, 'm', f'(i+(r/{cols})*{rows})*{x*h}'),
+            ('j', columns, 'n', f'(j+(r%{cols})*{columns})*{y*w}')]
+    if plan['walk'] == 'column':
+        axes.reverse()
+    regs = {}
+    for level, (var, bound, coord, expr) in enumerate(axes):
+        limit = (plan['panel'] if level else 1) if plan['panel'] else bound
+        put(f'  for (unsigned {var}=0; {var}<{limit}; ++{var}) {{')
+        put(f'    const unsigned {coord}={expr};')
+        for idx in plan['order']:
+            node = plan['nodes'][idx]
+            if node['outer'] != (level == 0):
+                continue
+            key = node['slot']
+            typ = node['kind']
+            a, _, b, *_ = node['rect']
+            if key != 'Y' and key not in regs:
+                tr = 8+len(regs)
+                require(tr < 32, 'tensor descriptor limit')
+                regs[key] = tr
+                bits = 32 if key.startswith('acc') else 16
+                nr, nc = (w, step) if key[0] == 'W' else (h, step) if key[0] == 'X' else (h, w)
+                put(f'    RVT_CFGTR({tr},0,TEEW_E{bits},0,HW_ALIGN_LAYOUT,{plan["addresses"][key]});')
+                put(f'    RVT_CFGTR_SHAPE({tr},1,{nr},1,{nc});')
+            src = [regs[plan['nodes'][v]['slot']] for v in node['args']]
+            if node['engine'] in ('load', 'store'):
+                if typ == 'write':
+                    g, p, nr, nc, stride = 34, f'y+2*((m+{a})*{width}+n+{b})', h, w, width
+                elif typ == 'activation':
+                    g, p, nr, nc, stride = 32, f'x+2*((m+{a})*{depth}+{b})', h, step, depth
+                else:
+                    g, p, nr, nc, stride = 33, f'b+2*((n+{a})*{depth}+{b})', w, step, depth
+                total = (height if g != 33 else width)*stride
+                put(f'    RVT_CFGGR({g},0,TEEW_E16,0,FREE_LAYOUT,{p});')
+                put(f'    RVT_CFGGR_SHAPE({g},1,{nr},1,{nc});')
+                put(f'    RVT_GR_STRIDE({g},FREE_LAYOUT,{total},{stride},{stride},1);')
+                if typ == 'write':
+                    put(f'    rvt_dma_st({g},{src[0]});')
+                    put('    rvt_sync_i(0xdeadbeef, 0);')
+                else:
+                    put(f'    rvt_dma_ld({regs[key]},{g});')
+            elif node['engine'] == 'matrix':
+                insn = 'rvt_fmm2_nt' if typ == 'overwrite_nt' else 'rvt_fmm2a_nt'
+                put('    rvt_cfg_quant(0);')
+                put('    rvt_cfg_satu(0, false);')
+                put(f'    {insn}({regs[key]},{src[0]},{src[1]},0,0,0);')
+            else:
+                require(typ == 'round', 'NT epilogue')
+                put('    rvt_cfg_satu(0, true);')
+                put('    rvt_cfg_round_mode(0);')
+                put(f'    rvt_cvt_f2f({regs[key]},{src[0]});')
+    put('  }\n  }\n}')
+    return '\n'.join(lines+_wrapper(entry))+'\n'
