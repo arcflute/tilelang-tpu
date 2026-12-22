@@ -31,3 +31,19 @@ class TaskDomain(unittest.TestCase):
                             f['abi'].reverse()
                         with self.assertRaises(ValueError):
                             scan.check_scan(f)
+
+    def test_reduction_schedule(self):
+        for r in (1, 2, 4):
+            for pipe in (True, False):
+                p = scan.reduction_control((1, 16, 8), r, pipeline=pipe)
+                code = scan.lower_scan(p, 'causal')
+                self.assertEqual(code.count('enable_pipeline'), int(pipe))
+                if pipe:
+                    self.assertLess(code.index('for(int k='), code.index('enable_pipeline'))
+                self.assertLess(code.index('tiu::cast(l,'),code.index('dma::load(rhs,'))
+                self.assertLess(code.index('tiu::fadd(scan,'), code.index('tiu::fmul(residual,'))
+                for key in ('left', 'owner', 'end', 'start', 'version'):
+                    q = deepcopy(p)
+                    q['reduction']['parts'][2][key] += 1
+                    with self.assertRaises(ValueError):
+                        scan.lower_scan(q, 'causal')

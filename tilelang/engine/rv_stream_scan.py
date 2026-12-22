@@ -44,6 +44,23 @@ def scan_plan(shape, ranks, policy="block", step=16, pipeline=False, compact=Fal
                 step=step, compact=compact, pipeline=pipeline, nodes=nodes)
 
 
+def reduction_control(shape, ranks, *, pipeline):
+    """K16 control with a serial task loop and an independent schedule on K.
+
+    The causal matrix is prepared once. Each reduction step reads one
+    contiguous x segment, rounds its matching coefficients, accumulates
+    one partial product in FP32, and releases the temporaries. The task
+    loop has a separate read of x for the residual.
+    """
+    p = scan_plan(shape, ranks, policy="block", step=16)
+    p["reduction"] = dict(pipeline=pipeline, parts=[
+        dict(left=i-1, right="x", start=n["start"], end=n["end"],
+             owner=i, version=j) for j, (i, n) in
+        enumerate((i, n) for i, n in enumerate(p["nodes"]) if n["kind"] == "scan_nn")])
+    check_scan(p)
+    return p
+
+
 def check_scan(plan):
     """Reconstruct every slice, rank, input pitch, reduction and guard."""
     b, c, h = plan["shape"]
@@ -71,6 +88,14 @@ def check_scan(plan):
     nodes = plan["nodes"]
     step = plan["step"]
     require(step in (16, 32, 64) and len(nodes) == 4+128//step, "extent")
+    if "reduction" in plan:
+        schedule = plan["reduction"]
+        require(not plan["pipeline"] and not plan["compact"] and step == 16
+                and plan["policy"] == "block" and type(schedule["pipeline"]) is bool,
+                "reduction loop")
+        require(schedule["parts"] == [
+            dict(left=2*j+2, right="x", start=16*j, end=16*(j+1), owner=2*j+3,
+                 version=j) for j in range(4)], "partial product mapping")
     required = [("history_nt", ["C", "prev_states"], 0, 128),
                 ("decay", [0, "dA_cumsum"], 0, 64)]
     for i in range(64//step):
@@ -145,20 +170,37 @@ def lower_scan(plan, entry):
     emit('for (int row=0;row<63;++row) {')
     emit('dim4 upper={1,1,1,63-row}; dim4 off={0,row,0,row+1};')
     emit('auto masked=coef.sub_view(upper,off); tiu::fill(masked,0.0f); }')
-    local('lhs',64,64,'fp16')
-    emit('tiu::cast(lhs,coef,RM_HALF_TO_EVEN);')
-    for node in plan['nodes']:
-        if node['kind'] != 'scan_nn':
-            continue
-        k = node['start']
-        step = node['end'] - k
-        emit('{')
-        emit(f'dim4 ls={{1,64,1,{step}}}; dim4 lo={{0,0,0,{k}}};')
-        emit(f'dim4 rs={{1,{step},1,64}}; dim4 ro={{0,{k},0,0}};')
-        emit('auto l=lhs.sub_view(ls,lo); auto rhs=x.sub_view(rs,ro);')
-        update = 'true' if k else 'false'
-        emit(f'tiu::fmm2(scan,l,rhs,false,false,false,false,{update},DT_FP32);')
+    if 'reduction' in plan:
+        schedule = plan['reduction']
+        emit('tiu::fill(scan,0.0f);')
+        emit(f'for(int k=0;k<{len(schedule["parts"])};++k) {{')
+        if schedule['pipeline']:
+            emit('ppl::enable_pipeline();')
+        local('l',64,16,'fp16')
+        local('rhs',16,64,'fp16')
+        local('partial',64,64)
+        emit('dim4 src={0,0,0,k*16}; dim4 off_x={0,task*64+k*16,0,0};')
+        emit('auto scores_k=coef.sub_view(s_l,src);')
+        emit('tiu::cast(l,scores_k,RM_HALF_TO_EVEN);')
+        emit('dma::load(rhs,g_x.sub_view(s_rhs,off_x));')
+        emit('tiu::fmm2(partial,l,rhs,false,false,false,false,false,DT_FP32);')
+        emit('tiu::fadd(scan,scan,partial);')
         emit('}')
+    else:
+        local('lhs',64,64,'fp16')
+        emit('tiu::cast(lhs,coef,RM_HALF_TO_EVEN);')
+        for node in plan['nodes']:
+            if node['kind'] != 'scan_nn':
+                continue
+            k = node['start']
+            step = node['end'] - k
+            emit('{')
+            emit(f'dim4 ls={{1,64,1,{step}}}; dim4 lo={{0,0,0,{k}}};')
+            emit(f'dim4 rs={{1,{step},1,64}}; dim4 ro={{0,{k},0,0}};')
+            emit('auto l=lhs.sub_view(ls,lo); auto rhs=x.sub_view(rs,ro);')
+            update = 'true' if k else 'false'
+            emit(f'tiu::fmm2(scan,l,rhs,false,false,false,false,{update},DT_FP32);')
+            emit('}')
     emit('tiu::fmul(residual,f_x,f_D);')
     emit('tiu::fadd(sum,state,scan);')
     emit('tiu::fadd(output,sum,residual);')
