@@ -43,7 +43,12 @@ def emit(record, entry, domain, *, sync, reuse, parallel=False, unroll=1, compac
     require(sync in ('wave','window','local','exit') and reuse in ('full','partial','fixed')
             and type(parallel) is bool and type(unroll) is int and 1 <= unroll <= 8, 'policy')
     edges, _ = verify(p)
-    starts = offsets(record['rows'],cols,w)
+    if 'scaling' in record:
+        from .rv_stream_scaling import check_scaling
+        require(diagnostic is None and calibration_tiles is None, 'full scaling domain')
+        starts = check_scaling(record)
+    else:
+        starts = offsets(record['rows'],cols,w)
     require(record['edges'] == edges and starts == record['starts'] and
             len(starts) == p['count'], 'graph binding')
     values = sorted(addr.values())

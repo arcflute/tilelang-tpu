@@ -10,6 +10,26 @@ scale = import_module(pkg.__name__ + '.rv_stream_scaling')
 
 
 class Scaling(unittest.TestCase):
+    def test_linear_view(self):
+        import copy
+        for r in (1, 2, 4):
+            d = scale.scaling_domain(256*r, 4096, 4096, r, "weak")
+            self.assertEqual([4]*r, list(map(len, d["domain"]["tiles"])))
+            self.assertEqual(d["last_exclusive"], 2*512*r*2048)
+            p = dict(cores=r, distribution="linear", rotate=False)
+            regions = dict(policy=p, ownership=d["domain"])
+            q = dict(rows=256*r, cols=4096, width=4096, regions=copy.deepcopy(regions),
+                     starts=d["starts"], scaling=d)
+            self.assertEqual(scale.check_scaling(q), d["starts"])
+            q["regions"]["ownership"]["bytes"][0][0] += 128
+            with self.assertRaises(ValueError):
+                scale.check_scaling(q)
+        self.assertEqual(scale.scaling_domain(1024, 4096, 4096, 4, "weak")["domain"],
+                         scale.scaling_domain(1024, 4096, 4096, 4, "strong")["domain"])
+        for r in (0, True, 3, 8):
+            with self.assertRaises(ValueError):
+                scale.scaling_domain(256, 4096, 4096, r, "weak")
+
     def test_merging(self):
         rates = dict(issue=8, turn=4, fence=3, matrix=1, vector=3, load=4, store=4)
         p = panels.panel_graph('gemm', (1024, 512, 2048), (128, 256, 2048),

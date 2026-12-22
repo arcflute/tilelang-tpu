@@ -128,3 +128,35 @@ def shortlist(predictions, classes, count=2):
         seen.add(classes[take])
         keep.append(take)
     return keep
+
+
+def scaling_domain(rows, cols, width, ranks, mode):
+    """Validate the contiguous linear study and its inverse row-major view."""
+    from .rv_stream_domain import tile_domain
+
+    require(mode in ("strong", "weak") and type(ranks) is int and ranks in (1, 2, 4),
+            "scaling mode or rank count")
+    logical_rows = 2048 if mode == "strong" else 512 * ranks
+    require(all(type(x) is int and x > 0 for x in (rows, cols, width))
+            and width == cols and width in (4096, 8192, 16384)
+            and rows * cols == 2048 * logical_rows, "scaling extent")
+    d = tile_domain(rows, cols, width, ranks)
+    extent = 2 * 2048 * logical_rows
+    step = 2 * 64 * width
+    starts = [base for values in d["bytes"] for base in values]
+    require(starts == list(range(0, extent, step)) and starts[-1] + step == extent
+            and len(set(d["work"])) == 1 and d["work"][0] > 0, "scaling partition")
+    return dict(mode=mode, logical=[logical_rows, 2048], ranks=ranks, domain=d,
+                last_exclusive=extent, starts=starts)
+
+
+def check_scaling(record):
+    """Rebuild the physical task addresses after native replay."""
+    policy = record["regions"]["policy"]
+    expected = scaling_domain(record["rows"], record["cols"], record["width"],
+                              policy["cores"], record["scaling"]["mode"])
+    require(record["scaling"] == expected and record["starts"] == expected["starts"]
+            and record["regions"]["ownership"] == expected["domain"]
+            and policy["distribution"] == "linear" and not policy["rotate"]
+            and not policy.get("reverse_odd", False), "changed scaling identity")
+    return expected["starts"]

@@ -6,13 +6,20 @@ from .rv_binary_comparison import _image
 from .rv_contracts import digest
 
 
-def assign(full, target, rows, cols, width, op, plan, colour=0, *, layout=None, subdivision=None, pieces=2, fragment=None, hierarchy=None):
+def assign(full, target, rows, cols, width, op, plan, colour=0, *, layout=None, subdivision=None, pieces=2, fragment=None, hierarchy=None, scaling=None):
     import tvm
     from tvm import tir, ir, arith
     from .phase import AssignTPUAddresses
     from .rv_shadow_storage import _problem
 
-    starts = offsets(rows, cols, width)
+    if scaling is None:
+        starts = offsets(rows, cols, width)
+    else:
+        from .rv_stream_scaling import scaling_domain, check_scaling
+        require(hierarchy is not None and not (fragment or subdivision or layout),
+                "fixed hierarchy required")
+        study = scaling_domain(rows, cols, width, hierarchy["cores"], scaling)
+        starts = study["starts"]
     edges, peak = verify(plan)
     require(plan['count'] == len(starts) and op in ('add', 'sub', 'mul'), 'operator extent')
     gv, = full.functions
@@ -171,6 +178,9 @@ def assign(full, target, rows, cols, width, op, plan, colour=0, *, layout=None, 
         record["layout"] = decision
     if regions is not None:
         record["regions"] = regions
+    if scaling is not None:
+        record["scaling"] = study
+        check_scaling(record)
     return record,assigned
 
 
