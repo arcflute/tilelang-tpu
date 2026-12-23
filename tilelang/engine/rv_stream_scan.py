@@ -48,7 +48,7 @@ def scan_plan(shape, ranks, policy="block", step=16, pipeline=False, compact=Fal
                           for k in range(0,64,step)])
 
 
-def reduction_control(shape, ranks, *, pipeline):
+def reduction_control(shape, ranks, *, pipeline, explicit=False):
     """K16 control with a serial task loop and an independent schedule on K.
 
     The causal matrix is prepared once. Each reduction step reads one
@@ -61,6 +61,19 @@ def reduction_control(shape, ranks, *, pipeline):
         dict(left=i-1, right="x", start=n["start"], end=n["end"],
              owner=i, version=j) for j, (i, n) in
         enumerate((i, n) for i, n in enumerate(p["nodes"]) if n["kind"] == "scan_nn")])
+    require(type(explicit) is bool, "explicit issue choice")
+    if explicit:
+        # Separate SSA objects for both sides. Never reuse an incoming
+        # panel until its partial has been consumed.
+        look = int(pipeline)
+        events = []
+        ready = 0
+        for i in range(len(p["reduction"]["parts"])):
+            while ready <= min(i+look, 3):
+                events.append(["prepare", ready])
+                ready += 1
+            events.append(["consume", i])
+        p["reduction"]["issues"] = events
     check_scan(p)
     return p
 
@@ -113,6 +126,22 @@ def check_scan(plan):
         require(not plan["pipeline"] and not plan["compact"] and step == 16
                 and plan["policy"] == "block" and type(schedule["pipeline"]) is bool,
                 "reduction loop")
+        require(set(schedule) in ({"parts", "pipeline"}, {"parts", "pipeline", "issues"}),
+                "unknown reduction policy")
+        if "issues" in schedule:
+            produced = retired = 0
+            for action, i in schedule["issues"]:
+                require(type(i) is int and 0 <= i < 4, "panel index")
+                if action == "prepare":
+                    require(i == produced and i <= retired+int(schedule["pipeline"]),
+                            "live panel bound")
+                    produced += 1
+                else:
+                    require(action == "consume" and i == retired and
+                            produced == min(4, retired+1+int(schedule["pipeline"])),
+                            "partial order")
+                    retired += 1
+            require(produced == retired == 4, "missing reduction")
         require(schedule["parts"] == [
             dict(left=2*j+2, right="x", start=16*j, end=16*(j+1), owner=2*j+3,
                  version=j) for j in range(4)], "partial product mapping")
@@ -203,7 +232,24 @@ def lower_scan(plan, entry):
     emit('for (int row=0;row<63;++row) {')
     emit('dim4 upper={1,1,1,63-row}; dim4 off={0,row,0,row+1};')
     emit('auto masked=coef.sub_view(upper,off); tiu::fill(masked,0.0f); }')
-    if 'reduction' in plan:
+    if "issues" in plan.get("reduction", {}):
+        schedule = plan["reduction"]
+        emit("tiu::fill(scan,0.0f);")
+        for action, i in schedule["issues"]:
+            start = schedule["parts"][i]["start"]
+            if action == "prepare":
+                local(f"left{i}", 64, 16, "fp16")
+                local(f"right{i}", 16, 64, "fp16")
+                emit(f"dim4 src{i}={{0,0,0,{start}}};")
+                emit(f"dim4 off_x{i}={{0,task*64+{start},0,0}};")
+                emit(f"auto scores{i}=coef.sub_view(s_left{i},src{i});")
+                emit(f"tiu::cast(left{i},scores{i},RM_HALF_TO_EVEN);")
+                emit(f"dma::load(right{i},g_x.sub_view(s_right{i},off_x{i}));")
+            else:
+                local(f"partial{i}", 64, 64)
+                emit(f"tiu::fmm2(partial{i},left{i},right{i},false,false,false,false,false,DT_FP32);")
+                emit(f"tiu::fadd(scan,scan,partial{i});")
+    elif 'reduction' in plan:
         schedule = plan['reduction']
         emit('tiu::fill(scan,0.0f);')
         emit(f'for(int k=0;k<{len(schedule["parts"])};++k) {{')
