@@ -85,14 +85,61 @@ class TaskDomain(unittest.TestCase):
                 ], 8):
                     stream.extend([(0xe00c05b+i*128, ty << 48 | base),
                                    (0xe30c05b+i*128, shape(c, w))])
-                stream.extend([(0xe20c05b, 0x1010 << 48 | k*xstep*128),
+                stream.extend([(0xe20c05b, 0x1010 << 48 | 1 << 29 | k*xstep*128),
                                (0xe60c05b, shape(32, 64)),
                                issue(170, 44, 8, 10), issue(224, 32, 9),
                                issue(165, update if k else 56, 11, 8, 9)])
             return stream
 
-        self.assertEqual(len(inspect_split(projection(), [0], 32, 0)), 2)
+        # A self-consistent suffix has no cb, dt, full FP32 producer or mask.
+        # Neither a source nor an allocation can be inferred from this suffix.
+        with self.assertRaises(ValueError):
+            inspect_split(projection(), [0], 32, 1 << 29)
         for args in [dict(lhs=32), dict(rhs=1 << 18), dict(gap=0), dict(xstep=0),
                      dict(update=56), dict(rhs=64)]:
             with self.assertRaises(ValueError):
-                inspect_split(projection(**args), [0], 32, 0)
+                inspect_split(projection(**args), [0], 32, 1 << 29)
+
+    def test_scan_placement_from_reaching_full_write(self):
+        from rv_scan_operands import coefficient_placement
+
+        code = """
+        int32_t coef = 24;
+        int32_t limit = 63;
+        int32_t slot = 512;
+        RVT_CFGTR(coef,0,TEEW_E32,0,HW_ALIGN_LAYOUT,slot /*addr*/);
+        rvt_fmul(coef, score, weights);
+        for (int32_t r = first; r < limit; r += one) {}
+        """
+        self.assertEqual(coefficient_placement(code), 512)
+        self.assertEqual(coefficient_placement(code.replace('512', '768')), 768)
+        for token in ('HW_ALIGN_LAYOUT', 'TEEW_E32', '63', 'slot /*addr*/'):
+            with self.assertRaises(ValueError):
+                coefficient_placement(code.replace(token, 'unknown'))
+
+    def test_causal_rows_and_columns(self):
+        from rv_scan_operands import _View, _check_mask, _check_slice
+
+        for base in (0, 512, 8192):
+            producer = _View(0x2000, base, (1, 64, 1, 64), (), 5)
+            for row in range(63):
+                begin = (row << 18) + base + 4*(row+1)
+                shape = (1, 1, 1, 63-row)
+                stride = ((64 << 32)+64, (64 << 32)+1)
+                def verify(a, dims=shape, pitch=stride):
+                    _check_mask(producer, row, _View(0x2030, a, dims, pitch, 9), 0x2000 << 48, 7)
+                verify(begin)
+                for wrong in (begin-4, begin+4, begin+(1 << 18)):
+                    with self.assertRaises(ValueError):
+                        verify(wrong)
+                with self.assertRaises(ValueError):
+                    verify(begin, pitch=(0, 0))
+            for k in (16, 32, 64):
+                for offset in range(0, 64, k):
+                    pos = base + 4*offset
+                    def read(a):
+                        _check_slice(producer, _View(0x2000, a, (1,64,1,k), (), 9), offset, k)
+                    read(pos)
+                    for wrong in (pos+64, pos+4, pos+(1 << 18)):
+                        with self.assertRaises(ValueError):
+                            read(wrong)
