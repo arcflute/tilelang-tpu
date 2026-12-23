@@ -113,6 +113,8 @@ class TaskDomain(unittest.TestCase):
         """
         self.assertEqual(coefficient_placement(code), 512)
         self.assertEqual(coefficient_placement(code.replace('512', '768')), 768)
+        with self.assertRaisesRegex(ValueError, "ambiguous"):
+            coefficient_placement(code + "int32_t slot = 128;")
         for token in ('HW_ALIGN_LAYOUT', 'TEEW_E32', '63', 'slot /*addr*/'):
             with self.assertRaises(ValueError):
                 coefficient_placement(code.replace(token, 'unknown'))

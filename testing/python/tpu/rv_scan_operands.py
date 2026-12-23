@@ -192,11 +192,14 @@ def _origin(events, task, x_base, step, allocation):
                  (13, 29), (25, 27), (27, len(events)-4), (42, 44)):
         _live(events, a, b)
     history, decay, broadcast, diff = events[26:30]
+    _check(all(e.mode == (0, 0) for e in events[26:30] + events[41:108]),
+           "production arithmetic mode")
     history.left.same(inputs[4])
     history.right.same(inputs[5])
     decay.left.same(history.dst.require(_F32, _FULL))
     decay.right.require(_FREE, _FULL, events[25].dst.base)
     broadcast.left.same(events[10].dst)
+    broadcast.dst.require(_F32, _FULL)
     diff.left.require(_FREE, _FULL, events[13].dst.base)
     diff.right.require(_FREE, _FULL, broadcast.dst.base)
     _check(decay.right.strides == diff.left.strides == ((16 << 32)+16, 1 << 32)
@@ -261,6 +264,9 @@ def _inspect(rows, tasks, step, x_base, *, allocation=None):
                 right = seq[1].dst
             nn = seq[cursor]
             cursor += 1
+            _check(nn.mode == (0, 0), "matrix arithmetic mode")
+            if step == 64:
+                _live(seq, 1, cursor-1)
             nn.left.same(left)
             nn.right.same(right)
             if acc is None:
@@ -275,7 +281,10 @@ def _inspect(rows, tasks, step, x_base, *, allocation=None):
             products.append([task, offset, left.base, right.base, acc.base])
             prior = nn.pos
         bc, res, add, combine, cast, store = seq[cursor:]
+        _check(all(e.mode == (0, 0) for e in (bc, res, add, combine))
+               and cast.mode == (0, 1), "result arithmetic mode")
         bc.left.same(seq[11].dst)
+        bc.dst.require(_F32, _COLUMN)
         res.left.same(seq[7].dst)
         res.right.require(_FREE, _FULL, bc.dst.base)
         _check(res.right.strides == (16 << 32, 1 << 32), "residual broadcast")
@@ -301,7 +310,9 @@ def inspect_split(rows, tasks, step, x_base, *, allocation=None):
 
 def coefficient_placement(source):
     """Resolve the generated C descriptor just before the causal suffix loop."""
-    const = {v: int(n) for v, n in re.findall(r'int32_t\s+(\w+)\s*=\s*(\d+)\s*;', source)}
+    literals = re.findall(r'int32_t\s+(\w+)\s*=\s*(\d+)\s*;', source)
+    const = {v: int(n) for v, n in literals}
+    _check(len(literals) == len(const), "ambiguous producer constants")
     matches = re.findall(r'rvt_fmul\((\w+),[^;]+;[^;]*?for\s*\(int32_t\s+\w+\s*=\s*'
                          r'\w+;\s*\w+\s*<\s*(\w+);', source)
     _check(len(matches) == 1 and const.get(matches[0][1]) == 63, "unresolved mask loop")

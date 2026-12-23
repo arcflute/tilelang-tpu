@@ -66,7 +66,7 @@ def reference(payloads):
     columns = list(zip(*x))
     for q in range(64):
         scale = _f32(math.exp(da[q]))
-        weights = [_f32(_f32(cb[q][j]*dt[j])*_f32(math.exp(_f32(da[q]-da[j]))))
+        weights = [_f32(_f32(cb[q][j]*_f32(math.exp(_f32(da[q]-da[j]))))*dt[j])
                    if j <= q else 0. for j in range(64)]
         for m in range(64):
             history = _f32(scale*_dot(c[q], prev[m]))
