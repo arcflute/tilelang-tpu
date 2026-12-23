@@ -192,7 +192,9 @@ def verify_output_lease(graph):
     info = graph['output_leases']
     depth, step = info['slots'], info['merge']
     h, w, _ = graph['tile']
-    require(graph['op'] == 'gemm' and type(depth) is int and type(step) is int
+    typed = graph['op'] in ('bias', 'bias_silu', 'w8a16') and graph.get('join_source') == 'typed-subview'
+    require((graph['op'] == 'gemm' or (typed and step == depth))
+            and type(depth) is int and type(step) is int
             and depth in (2, 4) and step in (1, depth) and graph['cluster'][1] == 1
             and h % 64 == w % 64 == 0, 'output layout')
     live, done, origins = {}, set(), set()
@@ -228,3 +230,58 @@ def verify_output_lease(graph):
     require(len(origins) == len(logical) and len(done) == len(nodes) and not live,
             'missing write or drain')
     return len(groups)
+
+
+def verify_wave(graph):
+    """Validate final reductions, vector work, and the boundary between waves."""
+    verify_panels(graph)
+    nodes = graph['nodes']
+    order = graph['order']
+    policy = graph['waves']
+    size, ahead, outer = (policy[k] for k in ('size', 'ahead', 'invariants'))
+    writes = [i for i in order if nodes[i]['role'] == 'Y']
+    require(all(type(x) is int for x in (size, ahead, outer))
+            and 1 <= size <= len(writes) and 0 <= ahead <= len(writes)
+            and outer == sum(n['outer'] for n in nodes), 'wave bound')
+    require(all(nodes[i]['outer'] == (pos < outer) for pos, i in enumerate(order)),
+            'outer definition scope')
+    end = graph['shape'][2]
+    ends = [i for i in order if nodes[i]['role'] == 'acc' and nodes[i]['rect'][-1] == end]
+    require([nodes[i]['rect'][:4] for i in ends] == [nodes[i]['rect'] for i in writes],
+            'final accumulator ownership')
+    position = {i: pos for pos, i in enumerate(order)}
+    # Compute the prerequisite set of each output using a single forward
+    # pass. At each boundary check sets, independent of traversal ties.
+    closure = {}
+    dependent = set()
+    prefix = set(order[:outer])
+    for idx in order:
+        n = nodes[idx]
+        closure[idx] = {idx}.union(*(closure[key] for key in n['args']))
+        if n['engine'] == 'matrix' or dependent.intersection(n['args']):
+            dependent.add(idx)
+        if n['role'] == 'acc' and n['rect'][-1] < end:
+            prefix.update(closure[idx])
+    previous = -1
+    for start in range(0, len(writes), size):
+        stop = start + size
+        group = ends[start:stop]
+        inputs = set().union(*(closure[i] for i in writes[start:stop+ahead]))
+        prefix.update(inputs.difference(dependent))
+        require(set(order[:position[group[0]]]) == prefix, 'lookahead frontier')
+        prefix.update(*(closure[i] for i in writes[start:stop]))
+        require(set(order[:position[writes[min(stop, len(writes))-1]]+1]) ==
+                prefix, 'trailing work outside wave')
+        require(previous < position[group[0]], 'too many live final accumulators')
+        for i in group:
+            first = min(position[x] for x in nodes[i]['users'])
+            require(first > position[group[-1]], 'premature epilogue')
+        previous = position[writes[min(stop, len(writes))-1]]
+    if 'output_leases' in graph:
+        info = graph['output_leases']
+        aliases = {st: b['logical'][0] for b in info['bundles'] for st in b['logical']}
+        expected = [aliases.get(i, i) for i in order
+                    if i not in aliases or any(b['logical'][-1] == i for b in info['bundles'])]
+        require(expected == info['issues'], 'reordered physical issues')
+        verify_output_lease(graph)
+    return len(writes)

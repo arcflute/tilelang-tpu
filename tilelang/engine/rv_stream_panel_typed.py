@@ -8,13 +8,22 @@ from .rv_stream_plan import require
 from .rv_stream_typed import operands
 
 
-def lower_panels(op, name, shape, tile, ranks, groups, *, pipeline=False, **policy):
+def lower_panels(op, name, shape, tile, ranks, groups, *, pipeline=False, wave=None, ahead=0, merge=1, **policy):
     require(re.fullmatch('[a-z][a-z0-9]{3,12}', name) and type(pipeline) is bool, 'program')
     m, n, k = shape
     h, w, step = tile
     require(op in ('w8a16', 'bias_silu', 'bias') and h in (64, 128) and w in (128, 256),
             'typed tile')
     g = panel_graph(op, shape, tile, ranks, groups, **policy)
+    if wave is not None:
+        from .rv_stream_waves import arrange
+        arrange(g, wave, ahead)
+    else:
+        require(type(ahead) is int and ahead == 0, 'missing wave')
+    from .rv_stream_panels import output_leases
+    stores = output_leases(g, merge, merge)
+    if merge > 1:
+        g.update(output_leases=stores, join_source='typed-subview')
     abi = operands('bias_silu' if op == 'bias' else op, m, n, k)
     g.update(entry=name, pipeline=pipeline, abi=abi)
     types = {t['name']: t['dtype'] for t in abi}
@@ -38,6 +47,8 @@ def lower_panels(op, name, shape, tile, ranks, groups, *, pipeline=False, **poli
         vector('global_'+key, dims[key])
         emit(f'  auto g_{key} = gtensor<{t}>(global_{key}, GLOBAL, {key});')
     vector('dst', [1, h, 1, w])
+    if merge > 1:
+        vector('joined', [1, h*merge, 1, w])
     rows, cols = g['loops']
     a, b = g['cluster']
     stride = ranks//groups
@@ -61,7 +72,7 @@ def lower_panels(op, name, shape, tile, ranks, groups, *, pipeline=False, **poli
         if pipeline and level:
             emit('  ppl::enable_pipeline();')
         emit(f'  int {coord} = {formula};')
-        for idx in g['order']:
+        for idx in stores['issues']:
             item = g['nodes'][idx]
             if item['outer'] != (level == 0):
                 continue
@@ -94,7 +105,10 @@ def lower_panels(op, name, shape, tile, ranks, groups, *, pipeline=False, **poli
                      f'{str(update).lower()}, DT_FP32);')
             elif kind == 'write':
                 vector(off, [0, f'm+{rect[0]}', 0, f'n+{rect[2]}'])
-                emit(f'  dma::store(g_y.sub_view(dst, {off}), {args[0]});')
+                if merge > 1:
+                    emit(f'  dma::store(g_y.sub_view(joined, {off}), {group_buffer});')
+                else:
+                    emit(f'  dma::store(g_y.sub_view(dst, {off}), {args[0]});')
             elif kind == 'assemble':
                 if idx not in allocated:
                     raise ValueError('missing assembly destination')
@@ -107,7 +121,14 @@ def lower_panels(op, name, shape, tile, ranks, groups, *, pipeline=False, **poli
                     vector(dim, [1, 1, 1, w])
                 else:
                     dim = 'dst'
-                if idx in destinations:
+                if kind == 'round' and merge > 1:
+                    offset = stores['rotation'][idx]
+                    if offset == 0:
+                        group_buffer = f'bundle{idx}'
+                        emit(f'  auto {group_buffer} = make_tensor<{dtype}>(joined, joined);')
+                    vector(off, [0, h*offset, 0, 0])
+                    v = f'{group_buffer}.sub_view(dst, {off})'
+                elif idx in destinations:
                     parent = destinations[idx]
                     target = parent['id']
                     if target not in allocated:

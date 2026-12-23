@@ -9,7 +9,7 @@ from .rv_contracts import digest
 
 
 def materialize(full, ops, roles, shape, tile, cores, *, groups, cluster=(1, 1), keep='X',
-                order='row', prefix=None, layout=0, defer=False, slots_out=1, merge=1):
+                order='row', prefix=None, layout=0, defer=False, slots_out=1, merge=1, wave=None, ahead=0):
     from tvm import tir, ir, transform
     from .phase import AssignTPUAddresses
     from .rv_shadow_storage import _problem
@@ -17,6 +17,11 @@ def materialize(full, ops, roles, shape, tile, cores, *, groups, cluster=(1, 1),
     plan = panel_graph('gemm', shape, tile, cores, groups, cluster=cluster, keep=keep,
                        order=order, prefix=prefix, defer=defer)
     require(order in ('row', 'column') and type(layout) is int and layout in (0, 1, 2), 'layout')
+    if wave is not None:
+        from .rv_stream_waves import arrange
+        arrange(plan, wave, ahead)
+    else:
+        require(type(ahead) is int and ahead == 0, 'missing wave')
     lease = output_leases(plan, slots_out, merge)
     if slots_out > 1:
         plan['output_leases'] = lease
@@ -143,7 +148,7 @@ def repartition_assigned(plan, assigned_image, groups, entry, *, expected_plan):
     require(isinstance(assigned_image, str) and digest(plan) == expected_plan
             and plan['assigned'] == digest(assigned_image), 'allocation identity')
     require(plan['op'] == 'gemm' and plan['execution_allowed'] is False
-            and plan['panel'] is None and type(groups) is int
+            and 'waves' not in plan and plan['panel'] is None and type(groups) is int
             and re.fullmatch('[a-z][a-z0-9]{4,13}', entry), 'full NT experiment')
 
     def rebuild(grid_rows):
