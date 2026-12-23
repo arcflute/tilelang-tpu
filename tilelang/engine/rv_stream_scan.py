@@ -68,6 +68,11 @@ def reduction_control(shape, ranks, *, pipeline):
 def check_scan(plan):
     """Reconstruct every slice, rank, input pitch, reduction and guard."""
     b, c, h = plan["shape"]
+    count = plan.get("score_slots", 1)
+    require(type(count) is int and count in (1, 2, 4)
+            and (count == 1 or not (plan["pipeline"] or plan["compact"] or
+                                   plan.get("reduction") or plan["step"] == 64)),
+            "score allocation control")
     total = b*c*h
     r = plan["ranks"]
     require(type(r) is int and r in (1, 2, 4) and len(plan["owners"]) == r
@@ -122,6 +127,15 @@ def check_scan(plan):
     require([(v["kind"], v["args"], v["start"], v["end"]) for v in nodes] == required, "scan chain")
 
 
+def reserve_score_rows(plan, copies):
+    """Change only the allocation extent for a static placement control."""
+    from copy import deepcopy
+    new = deepcopy(plan)
+    new['score_slots'] = copies
+    check_scan(new)
+    return new
+
+
 def lower_scan(plan, entry):
     """Lower packed buffers to one experimental PPL kernel, no runtime calls."""
     import re
@@ -155,7 +169,11 @@ def lower_scan(plan, entry):
 
     def local(name, rows, cols, dtype="float"):
         emit(f'dim4 s_{name}={{1,{rows},1,{cols}}};')
-        emit(f'auto {name}=make_tensor<{dtype}>(s_{name},s_{name});')
+        if name == 'coef' and plan.get('score_slots', 1) > 1:
+            emit('dim4 pool={' + str(plan['score_slots']) + ',64,1,64};')
+            emit('auto coef=make_tensor<float>(pool,s_coef);')
+        else:
+            emit(f'auto {name}=make_tensor<{dtype}>(s_{name},s_{name});')
     for n, rows, w in zip(names[:-1], (64,64,1,1,64,64,1), (64,64,64,64,128,128,1)):
         u = f'(task/{plan["shape"][2]})' if plan['compact'] and n in ('cb','C') else 'task'
         local(n, rows, w, 'fp16')

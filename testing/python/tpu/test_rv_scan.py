@@ -143,3 +143,26 @@ class TaskDomain(unittest.TestCase):
                     for wrong in (pos+64, pos+4, pos+(1 << 18)):
                         with self.assertRaises(ValueError):
                             read(wrong)
+
+    def test_static_placement_control(self):
+        from rv_scan_allocation import verify_placement
+        g = scan.scan_plan((1,2,1), 1, step=16)
+        v = scan.reserve_score_rows(g, 2)
+        self.assertNotIn('score_slots', g)
+        self.assertEqual(g['nodes'], v['nodes'])
+        self.assertEqual(g['abi'], v['abi'])
+        self.assertIn('auto coef=make_tensor<float>(pool,s_coef)',scan.lower_scan(v,'sample'))
+        for invalid in (0, 3, True, None):
+            with self.assertRaises(ValueError):
+                scan.reserve_score_rows(g, invalid)
+        with self.assertRaises(ValueError):
+            scan.reserve_score_rows(scan.scan_plan((1,2,1), 1, step=64), 2)
+        view = {'slices': [dict(offset=0, left=dict(address=64),
+                                right=dict(address=256), acc=dict(address=512))]}
+        actual = [[i,0,64,256,512] for i in (0,1)]
+        verify_placement(view, [0,1], actual)
+        for i in range(5):
+            bad = deepcopy(actual)
+            bad[1][i] += 64
+            with self.assertRaises(ValueError):
+                verify_placement(view, [0,1], bad)
