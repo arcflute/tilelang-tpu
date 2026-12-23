@@ -317,3 +317,6 @@ for keeping or splitting independent pairs.
 
 [Hierarchical RV experiments](hierarchical_study.md) covers work-item ownership,
 independent storage, finite reduction pipelines and typed frame validation.
+
+See [Scan reductions and panel waves](scan_panels.md) for the experimental
+operand verifier, explicit partial sums, rectangular outputs and cost checks.

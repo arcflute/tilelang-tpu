@@ -254,3 +254,16 @@ directory, then verify the actual allocation and each reachable path.
 Keep the original input and image identities when recording a rejection.
 An independent build can supply a relocation control. Keep that control
 separate from any previously measured artifact.
+
+## Scan and panel regression checks
+
+From `testing/python/tpu` run the CPU checks below before using the optional
+[scan and panel transformations](scan_panels.md).
+
+```sh
+python3 -B -m unittest test_rv_scan test_rv_scan_exponent test_rv_scan_table \
+    test_rv_partial_schedule test_rv_panel_waves test_rv_panel_estimate
+```
+
+The standalone checks do not grant hardware access. Validate independently
+pinned allocation, source and reachable command evidence for each new image.
