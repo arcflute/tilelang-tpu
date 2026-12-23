@@ -22,6 +22,21 @@ _READ, _CAST, _MUL, _BC = (224, 32), (170, 44), (169, 40), (174, 44)
 _ADD, _MOVE, _NT = (169, 32), (170, 56), (165, 60)
 _EXP = [(169, 60), _MOVE, _MUL, _CAST, _MUL, (169, 36), (170, 40),
         (168, 56), (168, 52), (168, 33), (172, 96), _MUL]
+
+# Fixed RV fexp expansion in the unrolled scan lowering (PPL 1.7.122).
+# Compare scalar values at their actual uses. Register allocation may change.
+# A different expansion needs an independently checked profile.
+_EXP_MODES_V8 = (
+    (0, 0), (0, 0), (0, 0), (3, 1), (0, 0), (0, 0),
+    (1, 0), (0, 0), (0, 0), (1, 2), (1, 2), (0, 0),
+)
+_EXP_RHS_V8 = (
+    (0, 0x20000000FA831265), (2, 0x200000003FB8AA3B),
+    (4, 0x200000003F317218), (7, 0x180000000000007F),
+    (8, 0x180000000000FF81), (9, 0x280000000000007F),
+)
+_EXP_SHIFT_V8 = 0x2800000000000017
+
 _PREFIX = ([_READ]*7 + [_CAST]*5 + [_READ, _CAST] + _EXP +
            [_NT, _MUL, _BC, (169, 36)] + _EXP + [_MUL, _BC, _MUL])
 _TAIL = [_BC, _MUL, _ADD, _ADD, _CAST, (225, 40)]
@@ -74,6 +89,7 @@ class _Event:
     right: object
     global_view: object
     mode: tuple
+    extra_scalar: object = None
 
 
 def _decode(rows):
@@ -94,13 +110,15 @@ def _decode(rows):
             group, op = word >> 52, word >> 20 & 255
             dst, left, right = (word >> s & 31 for s in (47, 39, 7))
             fixed = word & ~((31 << 47) | (31 << 39) | (31 << 7))
+            extra_scalar = None
             if (group, op) == (168, 33):
+                extra_scalar = scalars.get((word >> 15) & 7)
                 fixed &= ~(7 << 15)  # scalar selector
             _check(fixed == ((group << 52) | (op << 20) | 0x305b0000305b |
                              (0x8000 if group == 224 else 0)), "instruction format")
             yield _Event(pos, (group, op), operand(dst), operand(left), operand(right),
                          operand(32) if group in (224, 225) else None,
-                         (modes.get(0xa50c05b), modes.get(0xa00c05b)))
+                         (modes.get(0xa50c05b), modes.get(0xa00c05b)), extra_scalar)
             continue
         if word == 0xe90405b:
             _check(value is None, "control")
@@ -136,8 +154,17 @@ def _live(seq, first, end):
         _check(limit <= addr or addr+size <= v.base, "overwritten value")
 
 
+def _check_exp_profile(seq):
+    _check([e.kind for e in seq] == _EXP, "unsupported RV exp expansion")
+    _check(tuple(e.mode for e in seq) == _EXP_MODES_V8, "v8 exp mode at use")
+    for i, expected in _EXP_RHS_V8:
+        _check(seq[i].right == expected, "v8 exp scalar at use")
+    _check(seq[9].extra_scalar == _EXP_SHIFT_V8, "v8 exp auxiliary scalar at use")
+
+
 def _exp_chain(events, start, parent, shape):
     seq = events[start:start+len(_EXP)]
+    _check_exp_profile(seq)
     seq[0].left.same(events[parent].dst)
     for j, op in enumerate(seq):
         tag = 0x1800 if j in (6, 7, 8) else (0x2800 if j == 9 else _F32)
