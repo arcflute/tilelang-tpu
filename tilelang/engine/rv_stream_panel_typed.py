@@ -139,3 +139,34 @@ def lower_panels(op, name, shape, tile, ranks, groups, *, pipeline=False, **poli
             values[idx] = v
     parts += ['  }', '  }', '}']
     return g, '\n'.join(parts)+'\n'
+
+
+def row_scaling_family(op, shape, tile, cluster, *, keep, order, pipeline,
+                       defer, assembly=None, cache="dequant", ranks=(1, 2, 4)):
+    """Prepare full-output launches under a fixed, row-partitioned policy.
+
+    The local working set must fit a whole output cluster on the smallest
+    shard. Splitting K or silently changing reuse on smaller shards would
+    invalidate the comparison. Shared points refer to the same lowering.
+    This function only enumerates inputs to lower_panels.
+    """
+    m, n, k = shape
+    require(tuple(ranks) == (1, 2, 4) and all(type(r) is int for r in ranks)
+            and type(m) is int and m > 0 and m % ranks[-1] == 0, "row scaling")
+    require(type(pipeline) is bool, "pipeline flag")
+    points = {}
+    for mode in ("strong", "weak"):
+        for r in ranks:
+            rows = m if mode == "strong" else m//ranks[-1]*r
+            key = (r, rows)
+            if key in points:
+                points[key]["series"].append(mode)
+                continue
+            config = dict(op=op, shape=(rows,n,k), tile=tuple(tile), ranks=r, groups=r,
+                          cluster=tuple(cluster), keep=keep, order=order, defer=defer,
+                          assembly=assembly, cache=cache)
+            graph = panel_graph(**config)
+            require(len(graph["clusters"]) == r and all(graph["clusters"]),
+                    "empty owner")
+            points[key] = dict(series=[mode], options=dict(config, pipeline=pipeline))
+    return list(points.values())

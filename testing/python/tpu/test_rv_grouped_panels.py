@@ -57,3 +57,26 @@ class Grouping(unittest.TestCase):
             graph.panel_graph('w8a16', (2048,)*3, (128,128,256), 1, 1)
         with self.assertRaises(ValueError):
             graph.panel_graph('w8a16', (2048,)*3, (128,128,64), 1, 1, assembly='vector')
+
+    def test_controlled_residency(self):
+        for op in ('w8a16', 'bias_silu'):
+            opts = dict(keep='X', order='row', pipeline=True, defer=True,
+                        assembly='vector' if op == 'w8a16' else None)
+            points = typed.row_scaling_family(op, (2048,)*3, (128,256,2048), (4,1), **opts)
+            self.assertEqual(len(points), 5)
+            self.assertEqual(points[2]['series'], ['strong','weak'])
+            for q in points:
+                opt = q['options']
+                g, src = typed.lower_panels(name='example', **opt)
+                check.verify_panels(g)
+                self.assertIn('ppl::enable_pipeline()', src)
+                if 'weak' in q['series']:
+                    self.assertEqual(opt['shape'][0], 512*opt['ranks'])
+                self.assertEqual(len(g['clusters']), opt['ranks'])
+                self.assertEqual([len(t) for t in g['clusters']],
+                                 [opt['shape'][0]//(512*opt['ranks'])*8]*opt['ranks'])
+            for shape in ((2176,2048,2048),(2048,1920,2048),(2048,2048,2047)):
+                with self.assertRaises(ValueError):
+                    typed.row_scaling_family(op, shape, (128,256,2048), (4,1), **opts)
+            with self.assertRaises(ValueError):
+                typed.row_scaling_family(op, (2048,)*3, (128,256,2048), (8,1), **opts)
