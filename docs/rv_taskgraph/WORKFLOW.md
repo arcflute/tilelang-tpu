@@ -245,3 +245,12 @@ input identity, lowered operations and output slot releases. Compare like
 shapes for strong scaling and equal work per participant for weak scaling.
 Record a shared point once when the input, executable and protocol coincide.
 Keep diagnostic workloads separate from selection and from held-out comparisons.
+
+## Checking scan projections
+
+Follow [the operand provenance checks](scan_provenance.md) before using
+any new scan projection. Start with isolated CPU tests in the TPU test
+directory, then verify the actual allocation and each reachable path.
+Keep the original input and image identities when recording a rejection.
+An independent build can supply a relocation control. Keep that control
+separate from any previously measured artifact.
