@@ -60,3 +60,27 @@ class PanelTest(unittest.TestCase):
         self.assertNotIn('accumulate_nt', counts)
         self.assertEqual(counts['overwrite_nt'], 2)
         self.assertEqual(counts['weight'], 1)
+
+    def test_rank_grid_does_not_change_global_loop_domain(self):
+        from unittest.mock import patch
+
+        nt = importlib.import_module(pkg.__name__ + '.rv_stream_panel_nt')
+        image = 'unit-test allocation identity'
+        plan = panels.panel_graph('gemm', (512, 512, 128), (64, 128, 128), 4, 2,
+                                  cluster=(4, 1), keep='X')
+        plan['assigned'] = nt.digest(image)
+        pin = nt.digest(plan)
+        with patch.object(nt, '_source', return_value=None):
+            child, _ = nt.repartition_assigned(plan, image, 1, 'example', expected_plan=pin)
+            self.assertEqual(child['rank_grid'], [1, 4])
+            self.assertEqual(child['nodes'], plan['nodes'])
+            def boxes(p):
+                return sorted(tuple(rect) for shard in p['owners'] for rect in shard)
+            self.assertEqual(boxes(child), boxes(plan))
+            self.assertNotEqual(plan['owners'], child['owners'])
+            for bad, grid in ((image, True), (image, 4), ('changed', 1)):
+                with self.assertRaises(ValueError):
+                    nt.repartition_assigned(plan, bad, grid, 'example', expected_plan=pin)
+            plan['nodes'][0]['outer'] = False
+            with self.assertRaises(ValueError):
+                nt.repartition_assigned(plan, image, 1, 'example', expected_plan=nt.digest(plan))

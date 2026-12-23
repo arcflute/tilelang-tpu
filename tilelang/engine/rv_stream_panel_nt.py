@@ -2,6 +2,7 @@
 # Licensed under the MIT License.
 """Opt-in NT lowering with explicit addresses and whole-output ownership."""
 import re
+from copy import deepcopy
 from .rv_stream_plan import require
 from .rv_stream_panels import panel_graph, output_leases
 from .rv_contracts import digest
@@ -129,6 +130,47 @@ def generate(full, entry, cores, **policy):
     require(re.fullmatch('[a-z][a-z0-9]{4,13}', entry), 'NT entry')
     plan, assigned = lower_nt(full, cores, False, panels=policy)
     return plan, assigned, {d: _source(plan, entry, d) for d in ('model', 'board')}
+
+
+def repartition_assigned(plan, assigned_image, groups, entry, *, expected_plan):
+    """Change the launch grid of an already allocated, whole-domain NT plan.
+
+    materialize constructs global loop extents before slicing them by rank.
+    Reuse an independently pinned assignment only when every allocation,
+    per-cluster instruction and global loop extent stays identical. This
+    experiment cannot authorize execution or change output lifetimes.
+    """
+    require(isinstance(assigned_image, str) and digest(plan) == expected_plan
+            and plan['assigned'] == digest(assigned_image), 'allocation identity')
+    require(plan['op'] == 'gemm' and plan['execution_allowed'] is False
+            and plan['panel'] is None and type(groups) is int
+            and re.fullmatch('[a-z][a-z0-9]{4,13}', entry), 'full NT experiment')
+
+    def rebuild(grid_rows):
+        return panel_graph('gemm', plan['shape'], plan['tile'], plan['cores'], grid_rows,
+                           cluster=plan['cluster'], keep=plan['keep'], order=plan['walk'],
+                           defer=plan['defer'])
+
+    domain = {'groups', 'clusters', 'owners', 'rank_grid', 'loops'}
+    old, new = rebuild(plan['groups']), rebuild(groups)
+    for key, value in old.items():
+        actual = plan[key]
+        if key == 'nodes':
+            actual = [{k: v for k, v in node.items() if k != 'slot'} for node in actual]
+        require(digest(actual) == digest(value), 'parent schedule')
+        if key not in domain:
+            require(digest(value) == digest(new[key]), 'local schedule changed')
+    for axis in (0, 1):
+        require(old['loops'][axis] * old['rank_grid'][axis]
+                == new['loops'][axis] * new['rank_grid'][axis], 'allocation loop extent')
+    if 'output_leases' in plan:
+        q = plan['output_leases']
+        require(digest(q) == digest(output_leases(new, q['slots'], q['merge'])),
+                'changed release order')
+    child = deepcopy(plan)
+    child.update({key: new[key] for key in domain})
+    child['parent'] = expected_plan
+    return child, {d: _source(child, entry, d) for d in ('model', 'board')}
 
 
 def _source(plan, entry, domain):
