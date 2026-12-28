@@ -396,3 +396,94 @@ def alternatives(op, shape, ranks, shortlist, *, budget, coefficients=None):
             result.append(dict(options=q, tile=tile, score=score(rec, coefficients),
                                projected=rec['max_rank'], shared_input=shared))
     return result, errors, False
+
+
+def refine_window(op, shape, ranks, observations, *, native, limit,
+                  available=(2, 2, 2), coefficients=None):
+    """Propose neighbors of the best screened schedules.
+
+    Input rows contain an emitted tile and options, a physical identity,
+    and an aligned vector of screening durations. The score ranks proposals
+    within a parent. A proposal still needs placement and instruction checks.
+    """
+    require(type(limit) is int and limit > 0 and observations, 'feedback domain')
+    observed, signatures = set(), set()
+    ordered = []
+    count = None
+    for row in observations:
+        durations = row['durations']
+        ident = row['physical']
+        require(row['phase'] == 'B1' and isinstance(ident, str) and ident
+                and ident not in observed and durations and all(
+                    type(t) is int and t > 0 for t in durations), 'feedback scope')
+        require(count is None or count == len(durations), 'unpaired feedback')
+        count = len(durations)
+        t = sorted(durations)
+        ordered.append((t[(count-1)//2]+t[count//2], ident, row))
+        observed.add(ident)
+        signatures.add(_key([row['tile'], row['options']]))
+
+    def neighbors(o, graph):
+        if native:
+            if graph['loops'][1] > 1:
+                for pos in range(1, o['cluster'][0]+1):
+                    for b in candidates(pos, available):
+                        yield dict(o, binding=b, n_pipeline=dict(versions=2, after_nt=pos))
+            for b in candidates(None, available):
+                if graph['loops'][1] == 1 and b['local']:
+                    continue
+                x = dict(o, binding=b, n_pipeline=dict(versions=1+b['local'], after_nt=None))
+                if not b['local']:
+                    x.pop('weight_layout', None)
+                yield x
+        else:
+            # Output grouping and preparation distance affect the lifetime
+            # of a cached panel. Rebuild the graph for every change.
+            for group in (ranks, ranks//2, 1):
+                if not group or ranks % group:
+                    continue
+                for depth, width in product((8, 4, 2), (4, 2)):
+                    if depth < width:
+                        continue
+                    for merge, pipeline in product((width, 1), (True, False)):
+                        yield dict(o, groups=group, cluster=[depth, 1], wave=width,
+                                   ahead=min(1, o.get('ahead', 0)), merge=merge,
+                                   pipeline=pipeline)
+
+    proposals, rejected = [], []
+    for median2, identity, parent in sorted(ordered):
+        tile, options = parent['tile'], parent['options']
+
+        def rebuild(o):
+            policy = {k: v for k, v in o.items() if k not in
+                      ('wave', 'ahead', 'merge', 'stagger', 'pipeline', 'layout',
+                       'weight_layout', 'n_pipeline', 'binding', 'slots_out')}
+            g = panel_graph(op, shape, tile, ranks, **policy)
+            arrange(g, o['wave'], o.get('ahead', 0), stagger=o.get('stagger', False))
+            if o['merge'] > 1:
+                g['output_leases'] = output_leases(g, o['merge'], o['merge'])
+                if not native:
+                    g['join_source'] = 'typed-subview'
+            if native:
+                g.update(binding=o['binding'], n_pipeline=schedule_iterations(
+                    g, **o['n_pipeline']))
+            verify_wave(g)
+            return g
+
+        candidates_for_parent = []
+        for option in neighbors(options, rebuild(options)):
+            sig = _key([tile, option])
+            if sig in signatures:
+                continue
+            signatures.add(sig)
+            trial = dict(options=option, tile=tile, parent=identity, twice_median=median2)
+            try:
+                record = features(rebuild(option))
+                trial.update(projected=record['max_rank'], score=score(record, coefficients))
+            except ValueError as exc:
+                rejected.append(dict(trial, reason=str(exc)))
+                continue
+            candidates_for_parent.append(trial)
+        proposals.extend(sorted(candidates_for_parent, key=lambda p: (p['score'], _key(p['options']))))
+    return dict(shortlist=proposals[:limit], proposals=proposals, rejected=rejected,
+                clipped=max(0, len(proposals)-limit))

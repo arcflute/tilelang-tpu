@@ -72,3 +72,31 @@ class Selection(unittest.TestCase):
                 self.assertEqual(len({e['issue'] for e in loads}), turns*4)
                 self.assertTrue(all(len(e['consumers']) == 1 for e in loads))
                 self.assertEqual(sum(e['drain'] for e in events), turns)
+
+
+class Feedback(unittest.TestCase):
+    def test_refinement(self):
+        picks = proposals([(256, 256, 2048)])['shortlist']
+        parent = next(p for p in picks if p['options']['groups'] == 2)
+        a = dict(parent, physical='first', durations=[3, 1], phase='B1')
+        b = dict(picks[-1], physical='second', durations=[2, 6], phase='B1')
+
+        def run(*obs):
+            return search.refine_window('gemm', [2048]*3, 4, obs, native=True, limit=2)
+        rows = run(a, b)
+        self.assertEqual(rows, run(b, a))
+        self.assertEqual(rows['shortlist'][0]['parent'], 'first')
+        for values in ((a, a), (a, dict(b, phase='D')), (a, dict(b, durations=[1])),
+                       (a, dict(b, durations=[1, True]))):
+            with self.assertRaises(ValueError):
+                run(*values)
+
+    def test_typed_refinement(self):
+        for op in ('w8a16', 'bias_silu'):
+            [x] = search.propose(op, [2048]*3, 4, [(128, 256, 2048)], native=False,
+                                 max_proposals=48, beam=1)['shortlist']
+            parent = dict(x, physical='linked', phase='B1', durations=[1, 2, 3])
+            r = search.refine_window(op, [2048]*3, 4, [parent], native=False, limit=2)
+            self.assertTrue(r['shortlist'])
+            for y in r['shortlist']:
+                self.assertNotIn('binding', y['options'])
