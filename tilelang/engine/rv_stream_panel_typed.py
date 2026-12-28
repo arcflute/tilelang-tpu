@@ -8,7 +8,8 @@ from .rv_stream_plan import require
 from .rv_stream_typed import operands
 
 
-def lower_panels(op, name, shape, tile, ranks, groups, *, pipeline=False, wave=None, ahead=0, merge=1, **policy):
+def lower_panels(op, name, shape, tile, ranks, groups, *, pipeline=False, wave=None, ahead=0, merge=1,
+                 stagger=False, **policy):
     require(re.fullmatch('[a-z][a-z0-9]{3,12}', name) and type(pipeline) is bool, 'program')
     m, n, k = shape
     h, w, step = tile
@@ -17,9 +18,9 @@ def lower_panels(op, name, shape, tile, ranks, groups, *, pipeline=False, wave=N
     g = panel_graph(op, shape, tile, ranks, groups, **policy)
     if wave is not None:
         from .rv_stream_waves import arrange
-        arrange(g, wave, ahead)
+        arrange(g, wave, ahead, stagger=stagger)
     else:
-        require(type(ahead) is int and ahead == 0, 'missing wave')
+        require(type(ahead) is int and ahead == 0 and stagger is False, 'missing wave')
     from .rv_stream_panels import output_leases
     stores = output_leases(g, merge, merge)
     if merge > 1:

@@ -7,10 +7,10 @@ features are absent until measured by a lowering or decoding callback.
 """
 from collections import Counter, defaultdict
 from itertools import product
-from .rv_stream_binding import candidates, trace
+from .rv_stream_binding import candidates, choice, colorable, interference, trace
 from .rv_stream_panel_cost import accesses
 from .rv_stream_panels import panel_graph, expand, output_leases
-from .rv_stream_panel_check import verify_panels
+from .rv_stream_panel_check import verify_panels, verify_wave
 from .rv_stream_plan import require
 from .rv_stream_iterations import schedule_iterations, bind_descriptors
 from .rv_stream_waves import arrange
@@ -55,7 +55,20 @@ def features(plan, *, instructions=None):
                    operations=len(seq), mac=mac, matrices=len(nt), drains=len(segments),
                    vectors=sum(e['engine'] == 'vector' for e in seq),
                    bytes_per_mac=sum(e['work'] for e in dma)/mac)
+        raw.update(weight_loads=sum(e['role'] == 'W' for e in dma),
+                   activation_loads=sum(e['role'] == 'X' for e in dma),
+                   aux_bytes=sum(e['work'] for e in dma if e['role'] in ('bias', 'scale')),
+                   dequant=sum(e['kind'] == 'dequant' for e in seq))
         record = dict(rank=rank, segments=segments, source_count=len(regions))
+        if 'binding' in plan:
+            spec = plan['binding']
+            require(colorable(seq, spec), 'resource overlap')
+            record['conflicts'] = interference(seq)
+            # Count prior definitions in each class before concrete placement.
+            weight_events = [e for e in seq if e['kind'] == 'weight']
+            for resource, mode in spec.items():
+                raw[resource+'_recurrences'] = len(weight_events) - len({
+                    choice(mode, e['iteration']) for e in weight_events})
         if 'binding' in plan and 'descriptor_epoch' in plan:
             rows = trace(plan, bind_descriptors(seq, plan['descriptor_epoch']))
             ages = []
@@ -89,19 +102,28 @@ def score(record, coefficients=None):
     if record['linked']:
         values.update(record['linked'])
     coefs = coefficients or dict(operations=1, drains=1, bytes=1/65536)
-    return sum(rate*values[key] for key, rate in coefs.items() if key in values)
+    require(all(key in values and values[key] is not None for key in coefs),
+            'unavailable feature at this stage')
+    return sum(rate*values[key] for key, rate in coefs.items())
 
 
 def propose(op, shape, ranks, tiles, *, native, max_proposals, beam,
             available=(2, 2, 2), budget=None, coefficients=None):
     """Generate legal reuse windows before placement. Keep diverse near ties."""
     require(0 < beam <= max_proposals, 'search limits')
+    require(type(ranks) is int and ranks in (1, 2, 4), 'work items')
     log, short = [], []
     domain = product(tiles, [d for d in (1, 2, 4) if d <= ranks],
                      (8, 4, 2), ('X', 'none'), (4, 2))
     stopped = False
     for tile, groups, a, keep, wave in domain:
+        if len(log) >= max_proposals:
+            stopped = True
+            break
         h, w, k = tile
+        if native and k != shape[2]:
+            log.append(dict(tile=tile, reason='iteration emitter requires full K'))
+            continue
         if wave > a or shape[0] % (h*a*groups) or shape[1] % (w*(ranks//groups)):
             continue
         direct = h > 128 or w > 256
@@ -165,7 +187,7 @@ def propose(op, shape, ranks, tiles, *, native, max_proposals, beam,
     return dict(shortlist=(picked+rest)[:beam], proposals=log, truncated=stopped or len(short)>beam)
 
 
-def replay(shortlist, lower, *, budget, coefficients=None):
+def replay(shortlist, lower, *, budget, coefficients=None, available=(2, 2, 2)):
     """Rebind after actual assignment. Every attempt re-enters the real lowerer."""
     result, rejected, seen = [], [], set()
     for trial in shortlist:
@@ -178,6 +200,11 @@ def replay(shortlist, lower, *, budget, coefficients=None):
             if len(seen) >= budget:
                 return result, rejected, True
             seen.add(identity)
+            cfg = option.get('binding')
+            if cfg and any(v and lim == 1 for v, lim in zip(
+                    (cfg['local'], cfg['tr'], cfg['gr']), available)):
+                rejected.append((identity, 'resource unavailable'))
+                continue
             try:
                 plan, signature = lower(trial['tile'], option)
                 rec = features(plan)
@@ -196,6 +223,61 @@ def replay(shortlist, lower, *, budget, coefficients=None):
                     key, = [k for k in plan['addresses'] if '_v1' in k]
                     if plan['addresses'][key] % bank:
                         todo.append(dict(option, weight_layout='separate_bank'))
-                elif plan['loops'][1] > 1:
+                elif plan['loops'][1] > 1 and available[1] > 1:
                     todo.append(dict(option, binding=dict(cfg, tr=1-cfg['tr'])))
     return sorted(result, key=lambda r:r['score']), rejected, False
+
+
+def alternatives(op, shape, ranks, shortlist, *, budget, coefficients=None):
+    """Refine a typed beam using its input producers and consumers.
+
+    Keep the counterfactual with its parent. No backend register control
+    is presumed. A shorter preparation window can be selected when the
+    original candidate needs more storage than an actual allocation permits.
+    """
+    require(budget > 0, 'alternatives budget')
+    result, errors, visited = [], [], set()
+    for parent in shortlist:
+        tile, opt = parent['tile'], parent['options']
+        require('n_pipeline' not in opt, 'typed beam')
+        opts = {k: v for k, v in opt.items() if k not in
+                ('pipeline', 'wave', 'ahead', 'merge', 'stagger')}
+        seed = panel_graph(op, shape, tile, ranks, **opts)
+        shared = any(e['kind'] == 'dequant' and len(e['users']) > 1
+                     for e in seed['nodes'])
+        allow_reload = shared and opts.get('assembly') == 'vector' and opts['keep'] != 'W'
+        # A two-column panel can prepare the following column before draining.
+        variants = [dict(merge=1, ahead=0)]
+        if allow_reload:
+            variants.append(dict(merge=1, ahead=0, cache='reload'))
+        if opt['wave'] >= 3:
+            variants.append(dict(merge=1, ahead=0, stagger=True))
+        if opt['cluster'][0] > 1 and shape[1] % (2*tile[1]*(ranks//opt['groups'])) == 0:
+            for ahead in (0, 1):
+                variants.append(dict(cluster=[opt['cluster'][0]//2, 2],
+                                     wave=1, ahead=ahead, merge=1))
+        variants.append(dict(merge=opt['wave']))
+        for changes in variants:
+            q = dict(opt, **changes)
+            key = (tuple(tile), repr(sorted(q.items())))
+            if key in visited:
+                continue
+            if len(visited) >= budget:
+                return result, errors, True
+            visited.add(key)
+            config = {k: v for k, v in q.items() if k not in
+                      ('pipeline', 'wave', 'ahead', 'merge', 'stagger')}
+            try:
+                g = panel_graph(op, shape, tile, ranks, **config)
+                arrange(g, q['wave'], q['ahead'], stagger=q.get('stagger', False))
+                if q['merge'] > 1:
+                    g.update(output_leases=output_leases(g, q['merge'], q['merge']),
+                             join_source='typed-subview')
+                verify_wave(g)
+                rec = features(g)
+            except ValueError as exc:
+                errors.append(dict(options=q, reason=str(exc)))
+                continue
+            result.append(dict(options=q, tile=tile, score=score(rec, coefficients),
+                               projected=rec['max_rank'], shared_input=shared))
+    return result, errors, False

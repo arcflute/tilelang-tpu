@@ -58,3 +58,74 @@ class Binding(unittest.TestCase):
             ok = proposals(110*1024)
             self.assertTrue(ok)
             self.assertTrue(all(r['options']['binding']['local'] == 0 for r in ok))
+
+
+class Transfer(unittest.TestCase):
+    def lower(self, op, *, cache='dequant', stagger=False, merge=1):
+        typed = import_module(pkg.__name__+'.rv_stream_panel_typed')
+        graph, src = typed.lower_panels(
+            op, 'testpanel', (1024, 1536, 2048), (128, 256, 2048), 4, 2,
+            wave=4, ahead=0, merge=merge, stagger=stagger, defer=True,
+            cache=cache, cluster=(4, 1), keep='X',
+            assembly='vector' if op == 'w8a16' else None)
+        search.verify_wave(graph)
+        return graph, src
+
+    def test_consumer_contract(self):
+        reuse, a = self.lower('w8a16')
+        plain, b = self.lower('w8a16', cache='reload')
+        self.assertNotEqual(a, b)
+        for g, n in ((reuse, 1), (plain, 4)):
+            for kind in ('weight', 'scale', 'convert', 'dequant'):
+                self.assertEqual(sum(e['kind'] == kind for e in g['nodes']), n)
+        with self.assertRaises(ValueError):
+            search.verify_wave(dict(plain, cache='dequant'))
+        self.assertLess(search.features(reuse)['aggregate'], search.features(plain)['aggregate'])
+
+    def test_staggered_tail(self):
+        plain, a = self.lower('bias_silu')
+        interleaved, b = self.lower('bias_silu', stagger=True)
+        self.assertNotEqual(a, b)
+        self.assertEqual(plain['nodes'], interleaved['nodes'])
+        for g, other in ((plain, interleaved), (interleaved, plain)):
+            with self.assertRaises(ValueError):
+                search.verify_wave(dict(g, order=other['order']))
+        with self.assertRaises(ValueError):
+            self.lower('bias_silu', stagger=1)
+        self.lower('bias_silu', stagger=True, merge=4)
+
+    def test_proposals(self):
+        for op in ('bias_silu', 'w8a16'):
+            args = op, [1024, 1536, 2048], 4
+            trial = search.propose(*args, [(128, 256, 2048)], native=False,
+                                   beam=6, max_proposals=32)
+            choices, rejected, limited = search.alternatives(*args, trial['shortlist'], budget=3)
+            self.assertTrue(limited)
+            self.assertEqual(len(choices) + len(rejected), 3)
+            self.assertTrue(any(x['options'].get('stagger') for x in choices))
+        trial = search.propose('gemm', [2048]*3, 4, [(128, 256, 1024)],
+                               native=True, beam=1, max_proposals=2)
+        self.assertEqual(len(trial['proposals']), 2)
+        self.assertFalse(trial['shortlist'])
+
+
+class Interference(unittest.TestCase):
+    def test_drained_and_overlapping(self):
+        for n in (1, 2, 3, 4, 5, 8):
+            p = example(n, rows=2)
+            for cut in (None, 4, 6, 8):
+                p['n_pipeline'] = search.schedule_iterations(p, versions=2, after_nt=cut)
+                events = list(search.accesses(p, 1))
+                weights = [e for e in events if e['kind'] == 'weight']
+                overlap = [(x['issue'], y['issue']) for x, y in itertools.combinations(weights, 2)
+                           if not any(e['drain'] for e in
+                                      events[max(x['consumers']):y['issue']])]
+                self.assertEqual(binding.interference(events), overlap)
+                for spec in binding.candidates(None, controls=True):
+                    self.assertEqual(binding.colorable(events, spec),
+                                     not overlap or all(v == 1 for v in spec.values()))
+
+    def test_feature_tier(self):
+        p = example(2)
+        with self.assertRaises(ValueError):
+            search.score(search.features(p), {'scalar_steps': 1})

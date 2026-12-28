@@ -25,7 +25,16 @@ def verify_panels(graph):
         require(bf and mode in ('vector', 'strips') and bk in (128, 256, 512, 1024, 2048)
                 and w in (128, 256) and graph['quantum'] == [128, 128]
                 and graph['load_k'] == graph['cast_k'] == (128 if mode == 'strips' else bk)
-                and graph['cache'] == 'dequant', 'group layout')
+                and (graph['cache'] == 'dequant' or (mode == 'vector' and
+                     graph['cache'] == 'reload' and graph['keep'] != 'W')), 'group layout')
+        if mode == 'vector':
+            for t in ('weight', 'scale', 'convert', 'dequant'):
+                values = [e for e in graph['nodes'] if e['kind'] == t]
+                unique = len({tuple(e['rect']) for e in values})
+                expect = a if graph['cache'] == 'reload' else 1
+                require(len(values) == unique * expect and all(
+                    len(e['users']) == (a if t == 'dequant' and expect == 1 else 1)
+                    for e in values), 'quantized consumer scope')
     else:
         require(mode is None and graph['version'] == 'rv-output-panel-v1', 'version')
     require(graph['noalias'] is True
@@ -273,9 +282,14 @@ def verify_wave(graph):
         require(set(order[:position[writes[min(stop, len(writes))-1]]+1]) ==
                 prefix, 'trailing work outside wave')
         require(previous < position[group[0]], 'too many live final accumulators')
-        for i in group:
+        stagger = policy.get('stagger', False)
+        require(type(stagger) is bool and (not stagger or size > 1), 'epilogue distance')
+        for j, i in enumerate(group):
             first = min(position[x] for x in nodes[i]['users'])
-            require(first > position[group[-1]], 'premature epilogue')
+            barrier = group[min(j+1, len(group)-1)] if stagger else group[-1]
+            require(first > position[barrier], 'premature epilogue')
+            if stagger and j+2 < len(group):
+                require(position[writes[start+j]] < position[group[j+2]], 'late epilogue')
         previous = position[writes[min(stop, len(writes))-1]]
     if 'output_leases' in graph:
         info = graph['output_leases']

@@ -8,7 +8,7 @@ makes no assumption about asynchronous completion or descriptor release.
 from .rv_stream_plan import require
 
 
-def arrange(graph, wave, ahead=0):
+def arrange(graph, wave, ahead=0, *, stagger=False):
     """Finish a bounded group of accumulators, with lookahead on input producers.
 
     Each reduction uses its original predecessor. Shared inputs are visited
@@ -20,6 +20,7 @@ def arrange(graph, wave, ahead=0):
     outputs = [i for i in order if nodes[i]["engine"] == "store"]
     require(type(wave) is int and type(ahead) is int and 1 <= wave <= len(outputs)
             and 0 <= ahead <= len(outputs), "wave dimensions")
+    require(type(stagger) is bool and (not stagger or wave > 1), 'epilogue distance')
     active = set()
     sequence = []
     seen = set()
@@ -56,10 +57,14 @@ def arrange(graph, wave, ahead=0):
         end = min(start + wave, len(outputs))
         for i in outputs[start:end+ahead]:
             emit(i, inputs_only=True)
-        for i in final[start:end]:
-            emit(i)
-        for i in outputs[start:end]:
+        for pos in range(start, end):
+            emit(final[pos])
+            if stagger and pos > start:
+                emit(outputs[pos-1])
+        for i in outputs[end-1 if stagger else start:end]:
             emit(i)
     require(len(nodes) == len(seen) == len(sequence), "dead or duplicate event")
     graph.update(order=sequence, waves=dict(size=wave, ahead=ahead, invariants=outer_count))
+    if stagger:
+        graph['waves']['stagger'] = True
     return graph

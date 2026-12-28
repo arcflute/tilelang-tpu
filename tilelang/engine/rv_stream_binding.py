@@ -62,7 +62,28 @@ def trace(plan, events):
                 and x % plan['problem']['alignment'] == 0 for x, y, _ in ranges)
             and all(y <= z for (_, y, _), (z, _, _) in zip(ranges, ranges[1:])),
             'storage overlap')
+    require(all(e['issue'] == p for p, e in enumerate(events)), 'issue sequence')
+    users = [[] for _ in events]
+    for event in events:
+        for src in event['inputs']:
+            require(0 <= src < event['issue'], 'future producer')
+            users[src].append(event['issue'])
     weights = [e for e in events if e['kind'] == 'weight']
+    active = sorted((addr[k], sizes[k]) for k in addr if k.startswith('W'))
+    require(len(active) == 1 + (spec['local'] == 1), 'weight allocation count')
+    # A larger M can tie the weight extent. Preserve declaration order
+    # for equal sizes in the packed replay. Never assume W starts at zero.
+    packed = sorted((k for k in sizes if '_v' not in k), key=lambda k: -sizes[k])
+    first = 'W'+str(plan['n_pipeline']['weight'])
+    origin = sum(sizes[k] for k in packed[:packed.index(first)])
+    if spec['local'] == 2:
+        hole = (origin, origin+sizes[first])
+        require(plan.get('vacant') == list(hole) and
+                all(y <= hole[0] or hole[1] <= x for x, y, _ in ranges)
+                and addr[first] == sum(sizes.values())
+                and sum(active[0]) == plan['tail'], 'fixed high vacancy')
+    else:
+        require(addr[first] == origin and 'vacant' not in plan, 'base weight location')
     a = plan['cluster'][0]
     merge = plan['output_leases']['merge']
     low = 8+a
@@ -73,10 +94,15 @@ def trace(plan, events):
         j = e['iteration']
         pos = e['issue']
         require(divmod(seq, plan['loops'][1]) == (e['epoch'], j), 'weight order')
+        wanted = 'W'+str(plan['n_pipeline']['weight'])
+        if spec['local'] == 1 and j % 2:
+            wanted += '_v1'
+        require(e['slot'] == wanted, 'weight version')
         g, t = e['descriptors']
         require(g[0] == 33+2*choice(spec['gr'], j)
                 and t[0] == (low, high)[choice(spec['tr'], j)] < 31, 'weight register')
         reads = e['consumers']
+        require(users[pos] == reads, 'missing or extra consumer')
         require(len(set(reads)) == len(reads) == a and all(
             events[r]['inputs'][1] == pos and events[r]['descriptors'][1] == t
             and events[r]['kind'] == 'overwrite_nt'
@@ -104,3 +130,32 @@ def trace(plan, events):
                             producer=pos, consumers=reads, first_read=min(reads),
                             wait_before=e['wait_before'], resources=links))
     return history
+
+
+def interference(events):
+    """Closed intervals per W, starting at its definition in the issue IR.
+
+    Use the drain covering the last matrix reader for all three classes.
+    A descriptor's last explicit use may precede that drain. This conservative
+    envelope only handles stores with adjacent explicit waits.
+    """
+    occupied, conflicts = [], []
+    for node in events:
+        if node['kind'] != 'weight':
+            continue
+        start = node['issue']
+        last = max(node['consumers'])
+        end = node['release_boundary']
+        require(start < last <= end < len(events) and events[end]['drain']
+                and not any(e['drain'] for e in events[last:end]), 'weight drain')
+        occupied = [(i, e) for i, e in occupied if e >= start]
+        conflicts.extend((i, start) for i, _ in occupied)
+        occupied.append((start, end))
+    return conflicts
+
+
+def colorable(events, spec):
+    """Check each pool separately, including edge cases at epoch rollover."""
+    return all(choice(spec[k], events[i]['iteration']) !=
+               choice(spec[k], events[j]['iteration'])
+               for i, j in interference(events) for k in ('local', 'tr', 'gr'))

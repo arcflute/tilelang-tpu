@@ -28,7 +28,9 @@ def panel_graph(op, shape, tile, ranks, groups, *, cluster=(1, 1), keep='none',
     grouped = assembly is not None
     if grouped:
         require(quant and assembly in ('strips', 'vector') and step >= 128 and
-                step % 128 == w % 128 == 0 and cache == 'dequant',
+                step % 128 == w % 128 == 0 and
+                (cache == 'dequant' or (assembly == 'vector' and cache == 'reload'
+                                         and keep != 'W')),
                 'dense group assembly')
     from .rv_stream_binding import direct_geometry
     require(type(direct) is bool and (not direct or
@@ -88,9 +90,12 @@ def panel_graph(op, shape, tile, ranks, groups, *, cluster=(1, 1), keep='none',
                 for t in range(k, k+step, 128):
                     slices.append([u, u+128, t, t+128])
             if assembly == 'vector':
-                raw = emit('weight', 'W', wr, 'e4m3fn', 'load', persistent=pin)
+                # Re-read both members of the quantized pair together. New
+                # producer ids also give the conversion a distinct generation.
+                repeat = cache == 'reload'
+                raw = emit('weight', 'W', wr, 'e4m3fn', 'load', persistent=pin, unique=repeat)
                 sg = [wr[0]//128, wr[1]//128, k//128, (k+step)//128]
-                scales = emit('scale', 'scale', sg, 'bf16', 'load', persistent=pin)
+                scales = emit('scale', 'scale', sg, 'bf16', 'load', persistent=pin, unique=repeat)
                 cast = emit('convert', 'converted', wr, 'bf16', 'vector', [raw], pin)
                 factor = emit('broadcast', 'scale_view', wr, 'bf16', 'view', [scales], pin)
                 iw = emit('dequant', 'scaled', wr, 'bf16', 'vector', [cast, factor], pin)
