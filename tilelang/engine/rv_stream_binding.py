@@ -69,6 +69,8 @@ def trace(plan, events):
             require(0 <= src < event['issue'], 'future producer')
             users[src].append(event['issue'])
     weights = [e for e in events if e['kind'] == 'weight']
+    if plan['cache'] == 'reload':
+        return _replicas(plan, events, weights, users, sizes)
     active = sorted((addr[k], sizes[k]) for k in addr if k.startswith('W'))
     require(len(active) == 1 + (spec['local'] == 1), 'weight allocation count')
     # A larger M can tie the weight extent. Preserve declaration order
@@ -159,3 +161,55 @@ def colorable(events, spec):
     return all(choice(spec[k], events[i]['iteration']) !=
                choice(spec[k], events[j]['iteration'])
                for i, j in interference(events) for k in ('local', 'tr', 'gr'))
+
+
+def _replicas(plan, events, weights, users, sizes):
+    """Verify disjoint destinations, a shared GR and the drain before reissue."""
+    a, width = plan['cluster'][0], plan['loops'][1]
+    cells = [n for n in plan['nodes'] if n['kind'] == 'weight']
+    keys = ['W'+str(n['id']) for n in cells]
+    require(plan['binding'] == dict(local=0, tr=0, gr=0) and
+            len(keys) == a == plan['output_leases']['merge'] and
+            set(keys) == {k for k in sizes if k.startswith('W')} and
+            len(weights) == a*width*plan['loops'][0], 'reload population')
+    history, previous = [], {}
+    for seq, e in enumerate(weights):
+        turn, m = divmod(seq, a)
+        i = e['issue']
+        g, t = e['descriptors']
+        require((e['epoch'], e['iteration']) == divmod(turn, width) and
+                e['slot'] == keys[m] and e['generation'] == turn and
+                t == [8+a if not m else 8+3*a+m, turn+1] and
+                t[0] < 31 and g == [33, turn+1], 'replica binding')
+        start = i-m
+        require(weights[turn*a]['issue'] == start and
+                e['rect'] == weights[turn*a]['rect'] and
+                e['consumers'] == users[i] == [start+a+m], 'replica mapping')
+        r = start+a+m
+        dest = events[r]
+        end = dest['completion_boundary']
+        require(dest['kind'] == 'overwrite_nt' and dest['inputs'][1] == i
+                and dest['descriptors'][1] == t and e['last_reader'] == r
+                and e['descriptor_last'] == [start+a-1, r]
+                and end == e['release_boundary'] and events[end]['drain'],
+                'replica last reader')
+        lo = plan['addresses'][e['slot']]
+        resources = {}
+        for pool, item in [('local', (lo, lo+sizes[e['slot']])), ('tr', t[0]), ('gr', g[0])]:
+            first = start if pool == 'gr' else i
+            prev = previous.get((pool, item))
+            if prev and prev['definition'] == first:
+                require(pool == 'gr' and prev['generation'] == turn+1, 'duplicate definition')
+                resources[pool] = prev
+                continue
+            if prev:
+                require(prev['release'] <= e['wait_before'] < first, 'live replica')
+                prev['next_definition'] = first
+            last = start+a-1 if pool == 'gr' else r
+            resources[pool] = previous[pool, item] = dict(
+                identity=item, generation=turn+1, definition=first, last_issue=last,
+                release=end, previous=prev['definition'] if prev else None, next_definition=None)
+        history.append(dict(rank=e['rank'], epoch=e['epoch'], column=e['iteration'],
+                            region=e['rect'], producer=i, consumers=[r], first_read=r,
+                            wait_before=e['wait_before'], resources=resources))
+    return history

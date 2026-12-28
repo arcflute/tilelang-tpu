@@ -19,9 +19,17 @@ def _domain(plan):
         verify_output_lease(plan)
     nodes = plan['nodes']
     weights = [n for n in nodes if n['kind'] == 'weight']
+    copies = len(weights)
+    if plan['cache'] == 'reload':
+        require(1 < copies == plan['cluster'][0] == plan['waves']['size']
+                and plan['op'] == 'gemm' and all(len(n['users']) == 1 for n in weights)
+                and all(n['rect'] == weights[0]['rect'] for n in weights),
+                'one physical weight per consumer in a single wave')
+    else:
+        require(copies == 1, 'one shared weight')
     require(plan['walk'] == 'row' and plan['keep'] == 'X' and plan['panel'] is None
             and plan['cluster'][1] == 1 and plan['tile'][2] == plan['shape'][2]
-            and len(weights) == 1 and not weights[0]['outer'] and not weights[0]['args']
+            and all(not n['outer'] and not n['args'] for n in weights)
             and all(n['role'] == 'X' for n in nodes if n['outer']),
             'requires one full-K weight per N iteration, with invariant X')
     require(plan['loops'][1] <= 128, 'bounded N expansion')
@@ -32,6 +40,8 @@ def proposals(plan):
     """Search coordinates only. Allocation and linked paths need separate checks."""
     _domain(plan)
     yield dict(versions=1, after_nt=None)
+    if plan['cache'] == 'reload':
+        return
     if plan['loops'][1] > 1:
         yield dict(versions=2, after_nt=None)
         for i in range(1, plan['cluster'][0]+1):
@@ -43,6 +53,8 @@ def schedule_iterations(plan, *, versions, after_nt=None):
     weight = _domain(plan)
     require(type(versions) is int and versions in (1, 2), 'W versions')
     a = plan['cluster'][0]
+    if plan['cache'] == 'reload':
+        require(versions == 1 and after_nt is None, 'reload is a drained schedule')
     require(after_nt is None or
             (versions == 2 and type(after_nt) is int and 1 <= after_nt <= a),
             'prefetch requires a distinct weight slot and a matrix anchor')

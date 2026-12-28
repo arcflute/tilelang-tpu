@@ -14,7 +14,7 @@ def check(ok, msg):
         raise ValueError(msg)
 
 
-def layout(problem, addresses, shape, tile, cluster, merge, versions, *, weight_layout='compact', binding=None):
+def layout(problem, addresses, shape, tile, cluster, merge, versions, *, weight_layout='compact', binding=None, reload=False):
     h, w, k = tile
     a, b = cluster
     check(k == shape[2] and b == 1 and a % merge == 0 and merge in (2, 4)
@@ -25,7 +25,12 @@ def layout(problem, addresses, shape, tile, cluster, merge, versions, *, weight_
     length = h//64*w*2
     keys = sorted((n for n in sizes if n.startswith('X')), key=lambda n: int(n[1:]))
     weights = sorted(n for n in sizes if n.startswith('W'))
-    check(len(keys) == a and len(weights) == versions, 'input allocation count')
+    check(type(reload) is bool, 'weight policy')
+    if reload:
+        check(versions == 1 and a == merge and binding == dict(local=0, tr=0, gr=0)
+              and weight_layout == 'compact', 'separate destinations')
+        weights.sort(key=lambda name: int(name[1:]))
+    check(len(keys) == a and len(weights) == (a if reload else versions), 'input allocation count')
     if versions == 2:
         check(weights[1] == weights[0]+'_v1', 'weight generation')
     acc = ['acc%d_0' % i for i in range(a)]
@@ -65,7 +70,7 @@ def layout(problem, addresses, shape, tile, cluster, merge, versions, *, weight_
 
 
 def recover(calls, rank, shape, tile, grid, cluster, merge, addresses, problem,
-            versions, bases, *, weight_layout='compact', binding=None):
+            versions, bases, *, weight_layout='compact', binding=None, reload=False):
     """Validate a complete rank, inferring W coordinates from the GR operands."""
     m, n, k = shape
     h, w, _ = tile
@@ -75,7 +80,7 @@ def recover(calls, rank, shape, tile, grid, cluster, merge, addresses, problem,
           m % (gm*a*h) == n % (gn*w) == 0, 'rank domain')
     epochs, width = m//(gm*a*h), n//(gn*w)
     xkeys, wkeys, acc, _ = layout(problem, addresses, shape, tile, cluster, merge, versions,
-                                        weight_layout=weight_layout, binding=binding)
+                                        weight_layout=weight_layout, binding=binding, reload=reload)
     lengths = (m*k, n*k, m*n)
     spans = sorted((lo, lo+size*2) for lo, size in zip(bases, lengths))
     check(len(spans) == 3 and all(lo % 64 == 0 and 0 <= lo < hi <= 2**48
@@ -197,10 +202,23 @@ def recover(calls, rank, shape, tile, grid, cluster, merge, addresses, problem,
 
         for j in range(width):
             col = left+j*w
+            if reload:
+                # One immutable global view, one independently materialized
+                # and consumed local copy for each row. No extra wait.
+                for copy, key in enumerate(wkeys):
+                    configure(key, w, k)
+                    if not copy:
+                        off = dma(33, key, 1, col, 0, w, k)
+                        positions.append([epoch, j, nt, cvt, stores])
+                    else:
+                        take('dma_ld', tr[key], 33)
+                    record('weight', j, col, 0, [], key, [33, tr[key]], off)
+                issued += 1
             for start in range(0, a, merge):
                 for r in range(start, start+merge):
-                    load()
-                    x, b, d = xkeys[r], wkeys[j % versions], acc[r]
+                    if not reload:
+                        load()
+                    x, b, d = xkeys[r], wkeys[r if reload else j % versions], acc[r]
                     check(b in current and events[current[b]]['iteration'] == j
                           and events[current[b]]['epoch'] == epoch, 'stale or missing W')
                     configure(d, h, w, 32)
@@ -209,7 +227,8 @@ def recover(calls, rank, shape, tile, grid, cluster, merge, addresses, problem,
                     take('fmm2_nt', tr[d], tr[x], tr[b], 0, 0, 0)
                     record('overwrite_nt', j, top+r*h, col, [x, b], d, [tr[x], tr[b], tr[d]])
                     nt += 1
-                load()
+                if not reload:
+                    load()
                 for v in range(merge):
                     r = start+v
                     d = acc[r]
@@ -233,7 +252,7 @@ def recover(calls, rank, shape, tile, grid, cluster, merge, addresses, problem,
           'trailing command or missing drain')
     for e in events:
         kind = e['kind']
-        count = {'activation': width, 'weight': a, 'overwrite_nt': 1, 'round': 1, 'write': 0}
+        count = {'activation': width, 'weight': 1 if reload else a, 'overwrite_nt': 1, 'round': 1, 'write': 0}
         check(len(e['consumers']) == count[kind], 'incomplete readers')
         e['last_reader'] = max(e['consumers'], default=e['issue'])
         e['release'] = events[e['last_reader']]['boundary']

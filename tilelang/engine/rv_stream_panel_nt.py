@@ -10,13 +10,17 @@ from .rv_contracts import digest
 
 def materialize(full, ops, roles, shape, tile, cores, *, groups, cluster=(1, 1), keep='X',
                 order='row', prefix=None, layout=0, defer=False, slots_out=1, merge=1, wave=None, ahead=0,
-                n_pipeline=None, weight_layout='compact', binding=None, direct=False):
+                n_pipeline=None, weight_layout='compact', binding=None, direct=False, cache='dequant'):
     from tvm import tir, ir, transform
     from .phase import AssignTPUAddresses
     from .rv_shadow_storage import _problem
     from .rv_binary_comparison import _image
+    require(cache == 'dequant' or
+            (cache == 'reload' and binding == dict(local=0, tr=0, gr=0)
+             and n_pipeline and wave == merge == cluster[0]),
+            'reload requires independent TRs and one immutable GR per wave')
     plan = panel_graph('gemm', shape, tile, cores, groups, cluster=cluster, keep=keep,
-                       order=order, prefix=prefix, defer=defer, direct=direct)
+                       order=order, prefix=prefix, defer=defer, direct=direct, cache=cache)
     require(order in ('row', 'column') and type(layout) is int and layout in (0, 1, 2), 'layout')
     if wave is not None:
         from .rv_stream_waves import arrange
@@ -139,7 +143,9 @@ def materialize(full, ops, roles, shape, tile, cores, *, groups, cluster=(1, 1),
         buffers if layout == 0 else reversed(buffers))
     if policy:
         # Preserve the original slots for a placement-only control.
-        placement.sort(key=lambda buf: '_v' in buf['name'])
+        extras = [slot(plan, n, 0, 1)[0] for n in plan['nodes']
+                  if n['kind'] == 'weight' and n['id'] != policy['weight']]
+        placement.sort(key=lambda buf: '_v' in buf['name'] or buf['name'] in extras)
     for item in placement:
         name = item['name']
         height, extent = map(int, slots[name].shape)
@@ -268,7 +274,9 @@ def _source(plan, entry, domain, epoch=None):
             return key+'_'+str(lease['rotation'][idx])
         return key
     # Allocate stable register numbers before moving any producer.
-    for idx in lease['issues']:
+    extra = [n['id'] for n in plan['nodes'] if policy and n['kind'] == 'weight'
+             and n['id'] != policy['weight']]
+    for idx in [i for i in lease['issues'] if i not in extra] + extra:
         key = tensor(idx)
         if key != 'Y':
             regs.setdefault(key, 8+len(regs))
@@ -336,11 +344,15 @@ def _source(plan, entry, domain, epoch=None):
                         g += 2*choice(binding['gr'], turn)
                     elif policy and turn % policy['versions']:
                         g = 35
-                defines.append(g)
+                # Replicas read exactly the same immutable GR definition.
+                # Each DMA has a distinct local destination and TR.
+                if idx not in extra:
+                    defines.append(g)
                 total = (width if typ == 'weight' else height)*stride
-                put(f'    RVT_CFGGR({g},0,TEEW_E16,0,FREE_LAYOUT,{p});')
-                put(f'    RVT_CFGGR_SHAPE({g},1,{nr},1,{nc});')
-                put(f'    RVT_GR_STRIDE({g},FREE_LAYOUT,{total},{stride},{stride},1);')
+                if idx not in extra:
+                    put(f'    RVT_CFGGR({g},0,TEEW_E16,0,FREE_LAYOUT,{p});')
+                    put(f'    RVT_CFGGR_SHAPE({g},1,{nr},1,{nc});')
+                    put(f'    RVT_GR_STRIDE({g},FREE_LAYOUT,{total},{stride},{stride},1);')
                 if typ == 'write':
                     put(f'    rvt_dma_st({g},{src[0]});')
                     put('    rvt_sync_i(0xdeadbeef, 0);')

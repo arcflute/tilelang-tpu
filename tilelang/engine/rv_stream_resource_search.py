@@ -5,6 +5,8 @@
 Each pass yields emitter arguments, never a replacement schedule. Physical
 features are absent until measured by a lowering or decoding callback.
 """
+import json
+from hashlib import sha256
 from collections import Counter, defaultdict
 from itertools import product
 from .rv_stream_binding import candidates, choice, colorable, interference, trace
@@ -62,8 +64,24 @@ def features(plan, *, instructions=None):
         record = dict(rank=rank, segments=segments, source_count=len(regions))
         if 'binding' in plan:
             spec = plan['binding']
+            if plan['cache'] == 'reload':
+                require('descriptor_epoch' in plan, 'replica placement required')
+                record['conflicts'] = interference(seq)
+                rows = trace(plan, bind_descriptors(seq, plan['descriptor_epoch']))
+                record['replicas'] = rows
+                for name in spec:
+                    raw[name+'_recurrences'] = len({e['resources'][name]['definition']
+                                                   for e in rows
+                                                   if e['resources'][name]['previous'] is not None})
+                raw['lead'] = sum(e['first_read']-e['producer']-1 for e in rows)
+                raw['crosses'] = sum(sum(n['drain'] for n in seq[e['producer']:e['first_read']])
+                                     for e in rows)
+                ranks.append(raw)
+                details.append(record)
+                continue
             require(colorable(seq, spec), 'resource overlap')
             record['conflicts'] = interference(seq)
+            record['intervals'] = intervals(seq, spec)
             # Count prior definitions in each class before concrete placement.
             weight_events = [e for e in seq if e['kind'] == 'weight']
             for resource, mode in spec.items():
@@ -107,12 +125,108 @@ def score(record, coefficients=None):
     return sum(rate*values[key] for key, rate in coefs.items())
 
 
+_POOLS = ('local', 'tr', 'gr')
+
+
+def _key(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False)
+
+
+def intervals(events, spec):
+    """Canonical, rank-local, pre-placement footprint, including epoch resets.
+
+    This is a signature of demand. Assignment, descriptor generation checks
+    and linked-code comparisons still operate on the actual choices.
+    """
+    require(colorable(events, spec), 'unreleased weight')
+    prior = {}
+    rows = []
+    for e in events:
+        if e['kind'] != 'weight':
+            continue
+        start, end = e['issue'], e['release_boundary']
+        users = e['consumers']
+        require(users and max(users) == e['last_reader'] and events[end]['drain']
+                and all(events[i]['inputs'][1] == start for i in users), 'weight users')
+        ids, gaps = [], []
+        for pool in _POOLS:
+            number = choice(spec[pool], e['iteration'])
+            prev = prior.get((pool, number))
+            if prev is not None:
+                require(prev <= e['wait_before'] < start, 'missing resource drain')
+            gaps.append(None if prev is None else start-prev)
+            ids.append(number)
+            prior[pool, number] = end
+        rows.append(dict(rank=e['rank'], epoch=e['epoch'], column=e['iteration'],
+                         phase=e['phase'], rect=e['rect'], issue=start, users=users,
+                         last=max(users), release=end, classes=ids, gaps=gaps))
+    require(rows and events[-1]['drain'], 'missing terminal drain')
+    return rows
+
+
+def _structure(row, comparison):
+    o = row['options']
+    if comparison:
+        # Reproduce the pre-existing family quota, including its grid collapse.
+        return _key([row['tile'], o['keep'], o['wave'],
+                     o.get('n_pipeline', {}).get('after_nt'), o['cluster'][0]])
+    opt = {k: v for k, v in o.items() if k not in ('binding', 'n_pipeline')}
+    return _key([row['tile'], opt, o.get('n_pipeline', {}).get('after_nt')])
+
+
+def _order(row):
+    o = row['options']
+    cut = o.get('n_pipeline', {}).get('after_nt')
+    return (row['score'], tuple(-x for x in row['tile']), o['groups'],
+            -o['cluster'][0], -o['wave'], cut if cut is not None else -1, _key(o))
+
+
+def select(rows, beam, *, comparison=False):
+    """Reserve structure seats first. Rotate representatives only inside exact ties."""
+    require(type(beam) is int and beam > 0, 'beam')
+    families, aliases = defaultdict(list), defaultdict(list)
+    for r in sorted((r for r in rows if 'score' in r and 'reason' not in r), key=_order):
+        identity = (_structure(r, False), r.get('access_key'))
+        aliases[identity].append(r)
+        if len(aliases[identity]) == 1:
+            families[_structure(r, comparison)].append(r)
+    quota = sorted(families.values(), key=lambda f: _order(f[0]))
+    picks, log, seen = [], [], Counter()
+    while len(picks) < beam and quota:
+        for bucket in quota:
+            if len(picks) == beam:
+                break
+            best = bucket[0]
+            tied = [r for r in bucket if r['score'] == best['score'] and
+                    _structure(r, False) == _structure(best, False)]
+            def preference(r):
+                pattern = tuple(r.get('effective', ()))
+                # Start with controls and single-axis changes. Resource costs
+                # are untouched. Age and fanout disambiguate equivalent coverage.
+                return (seen[pattern], sum(pattern), -r.get('min_gap', 0),
+                        -r.get('fanout', 0), _order(r))
+            chosen = min(tied, key=preference)
+            key = tuple(chosen.get('effective', ()))
+            log.append(dict(seat=len(picks), family=_structure(chosen, comparison),
+                            fresh=not seen[key], pattern=list(key), delta=chosen['score']-best['score'],
+                            quota=len(tied), displaced=best['options'] if chosen is not best else None,
+                            reason='coverage in tied structure' if len(tied)>1 else 'structural rank'))
+            seen[key] += 1
+            bucket.remove(chosen)
+            picks.append(chosen)
+        quota = [f for f in quota if f]
+    audit = dict(seats=log, classes=len(seen),
+                 aliases=[[r['options'] for r in v] for v in aliases.values() if len(v)>1],
+                 clipped=sum(map(len, families.values())))
+    return picks, audit
+
+
 def propose(op, shape, ranks, tiles, *, native, max_proposals, beam,
-            available=(2, 2, 2), budget=None, coefficients=None):
+            available=(2, 2, 2), budget=None, coefficients=None, comparison=False):
     """Generate legal reuse windows before placement. Keep diverse near ties."""
     require(0 < beam <= max_proposals, 'search limits')
     require(type(ranks) is int and ranks in (1, 2, 4), 'work items')
-    log, short = [], []
+    log = []
     domain = product(tiles, [d for d in (1, 2, 4) if d <= ranks],
                      (8, 4, 2), ('X', 'none'), (4, 2))
     stopped = False
@@ -171,60 +285,61 @@ def propose(op, shape, ranks, tiles, *, native, max_proposals, beam,
                     continue
                 rec = features(g)
                 row.update(projected=rec['max_rank'], score=score(rec, coefficients))
-                short.append(row)
+                if native:
+                    rows = [r['intervals'] for r in rec['details']]
+                    first = rows[0]
+                    row.update(
+                        access_key=sha256(_key(rows).encode()).hexdigest(),
+                        effective=[int(any(e['classes'][i] for e in first)) for i in range(3)],
+                        fanout=max(len(e['users']) for e in first),
+                        min_gap=min((g for e in first for g in e['gaps'] if g is not None), default=0))
             if stopped:
                 break
         if stopped:
             break
-    short.sort(key=lambda r: r['score'])
-    picked, rest, seen = [], [], set()
-    for row in short:
-        a = row['options']
-        family = (tuple(row['tile']), a['keep'], a['wave'],
-                  a.get('n_pipeline', {}).get('after_nt'), a['cluster'][0])
-        (rest if family in seen else picked).append(row)
-        seen.add(family)
-    return dict(shortlist=(picked+rest)[:beam], proposals=log, truncated=stopped or len(short)>beam)
+    picks, audit = select(log, beam, comparison=comparison)
+    return dict(shortlist=picks, proposals=log, truncated=stopped or audit['clipped']>0,
+                generation_truncated=stopped, selection=audit)
 
 
 def replay(shortlist, lower, *, budget, coefficients=None, available=(2, 2, 2)):
     """Rebind after actual assignment. Every attempt re-enters the real lowerer."""
     result, rejected, seen = [], [], set()
-    for trial in shortlist:
-        todo = [trial['options']]
-        while todo:
-            option = todo.pop(0)
-            identity = (tuple(trial['tile']), repr(option))
-            if identity in seen:
-                continue
-            if len(seen) >= budget:
-                return result, rejected, True
-            seen.add(identity)
-            cfg = option.get('binding')
-            if cfg and any(v and lim == 1 for v, lim in zip(
-                    (cfg['local'], cfg['tr'], cfg['gr']), available)):
-                rejected.append((identity, 'resource unavailable'))
-                continue
-            try:
-                plan, signature = lower(trial['tile'], option)
-                rec = features(plan)
-                value = score(rec, coefficients)
-            except ValueError as exc:
-                rejected.append((identity, str(exc)))
-                continue
-            result.append(dict(options=option, tile=trial['tile'], score=value,
-                               physical=signature, metrics=rec))
-            if option is trial['options'] and 'binding' in plan:
-                # Try separating a shared bank. Otherwise try reducing the
-                # register recurrence without changing the placement.
-                cfg = plan['binding']
-                if cfg['local'] == 1:
-                    bank = plan['problem']['bank_size']
-                    key, = [k for k in plan['addresses'] if '_v1' in k]
-                    if plan['addresses'][key] % bank:
-                        todo.append(dict(option, weight_layout='separate_bank'))
-                elif plan['loops'][1] > 1 and available[1] > 1:
-                    todo.append(dict(option, binding=dict(cfg, tr=1-cfg['tr'])))
+    require(type(budget) is int and budget >= 0, 'replay limits')
+    todo = [(r, r['options']) for r in shortlist]
+    while todo:
+        trial, option = todo.pop(0)
+        identity = (tuple(trial['tile']), _key(option))
+        if identity in seen:
+            continue
+        if len(seen) >= budget:
+            return result, rejected, True
+        seen.add(identity)
+        cfg = option.get('binding')
+        if cfg and any(v and lim == 1 for v, lim in zip(
+                (cfg['local'], cfg['tr'], cfg['gr']), available)):
+            rejected.append((identity, 'resource unavailable'))
+            continue
+        try:
+            plan, signature = lower(trial['tile'], option)
+            rec = features(plan)
+            value = score(rec, coefficients)
+        except ValueError as exc:
+            rejected.append((identity, str(exc)))
+            continue
+        result.append(dict(options=option, tile=trial['tile'], score=value,
+                           physical=signature, metrics=rec))
+        if option is trial['options'] and 'binding' in plan:
+            # Try separating a shared bank. Otherwise try reducing the
+            # register recurrence without changing the placement.
+            cfg = plan['binding']
+            if cfg['local'] == 1:
+                bank = plan['problem']['bank_size']
+                key, = [k for k in plan['addresses'] if '_v1' in k]
+                if plan['addresses'][key] % bank:
+                    todo.append((trial, dict(option, weight_layout='separate_bank')))
+            elif plan['loops'][1] > 1 and available[1] > 1:
+                todo.append((trial, dict(option, binding=dict(cfg, tr=1-cfg['tr']))))
     return sorted(result, key=lambda r:r['score']), rejected, False
 
 
