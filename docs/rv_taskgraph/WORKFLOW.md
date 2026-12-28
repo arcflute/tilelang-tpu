@@ -293,3 +293,18 @@ python3 -B -m unittest test_rv_panel_physical test_rv_bank_policy \
 Check the rolled and expanded issue streams with the same lease contract.
 Check explicit placement against the independent decoder before comparing
 command paths. See [Physical panel events](physical_panel_events.md).
+
+### Weight resource changes
+
+From the test directory, run the following CPU regressions using the same
+package setup as the panel projection checks.
+
+```sh
+python3 -B -m unittest test_rv_panel_binding test_rv_panel_physical \
+    test_rv_bank_policy test_rv_panel_iteration_decode
+```
+
+Retain a default-path comparison. Check real placements and both decoded
+operand streams separately before interpreting any cost estimate. Follow
+the [resource binding notes](resource_binding.md) for feedback attempts,
+configuration histories and calibration scope.

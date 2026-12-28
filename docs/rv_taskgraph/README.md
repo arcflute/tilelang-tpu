@@ -328,3 +328,7 @@ inter-iteration graph, packed storage, native lowering and operand checks.
 
 [Physical panel events](physical_panel_events.md) describes rectangle
 dependencies, body drains and the optional extra weight placement rule.
+
+[Weight storage and descriptor lifetimes](resource_binding.md) describes
+independent resource choices, native replay and validation of grouped
+and staggered panel plans.
