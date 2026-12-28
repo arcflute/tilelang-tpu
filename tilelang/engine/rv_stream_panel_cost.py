@@ -13,8 +13,74 @@ from .rv_stream_panels import expand
 from .rv_stream_plan import require
 
 
+def _rolled(graph, rank):
+    """Join output leases at their emitted position, before numbering issues."""
+    from .rv_stream_panel_check import verify_output_lease, verify_wave
+    if 'waves' in graph:
+        verify_wave(graph)
+    leases = graph.get('output_leases')
+    if leases:
+        # One-slot lease metadata is optional on the ordinary serial path.
+        if leases['slots'] == 1:
+            from .rv_stream_panels import output_leases
+            require(leases == output_leases(graph), 'invalid single store')
+        elif 'waves' not in graph:
+            verify_output_lease(graph)
+    packets = {b['logical'][0]: b for b in leases['bundles']} if leases else {}
+    order = leases['issues'] if leases else graph['order']
+    versions, events, latest, current = Counter(), [], {}, {}
+    wait = -1
+    for event in expand(dict(graph, order=order), rank):
+        idx, i = event['id'], event['issue']
+        group = packets.get(idx)
+        logical = group['logical'] if group else [idx]
+        inputs = event['deps']
+        if group:
+            inputs = [current[src] for src in group['sources']]
+            event['rect'][1] = event['rect'][0] + group['height']
+        part = 0
+        key = event.get('slot')
+        if event['kind'] == 'round' and leases:
+            offset = leases['rotation'][idx]
+            if leases['merge'] > 1:
+                part = offset
+                require(key in (None, 'out'), 'joined output slot')
+            elif key is not None and leases['slots'] > 1:
+                require(key == 'out'+str(offset), 'rotating output slot')
+        loc = (key, part)
+        local = key is not None and event['engine'] != 'store'
+        for src in inputs:
+            producer = events[src]
+            if producer.get('slot') is not None:
+                require(latest[producer['slot'], producer['part']] == src, 'stale source')
+            producer['consumers'].append(i)
+        event.update(logical=logical, template=idx, part=part, inputs=inputs, deps=inputs,
+                     previous=latest.get(loc) if local else None, consumers=[],
+                     wait_before=wait, generation=versions[loc], version=0,
+                     drain=event['engine'] == 'store' and not graph.get('pipeline', False))
+        events.append(event)
+        for member in logical:
+            current[member] = i
+        if local:
+            latest[loc] = i
+            versions[loc] += 1
+        if event['drain']:
+            wait = i
+    # A pipelined backend may have no internal drain. A missing release
+    # boundary remains unknown and never authorizes physical reuse.
+    boundary = None
+    for event in reversed(events):
+        if event['drain']:
+            boundary = event['issue']
+        event['completion_boundary'] = boundary
+        last = max(event['consumers'], default=event['issue'])
+        event.update(last_reader=last, release_boundary=events[last]['completion_boundary'],
+                     visibility_required_by=min(event['consumers'], default=None))
+    return events
+
+
 def accesses(graph, rank):
-    """Translate SSA accesses to pitched byte rectangles and address leases."""
+    """One physical issue stream for cost, lifetime and traffic consumers."""
     slots = graph.get('addresses', {})
     if 'n_pipeline' in graph:
         from .rv_stream_iterations import iteration_events
@@ -23,7 +89,7 @@ def accesses(graph, rank):
             e.update(role=graph['nodes'][e['template']]['role'], deps=e['inputs'],
                      loop=e['epoch']*graph['loops'][1]+e['iteration'], id=e['template'])
     else:
-        events = expand(graph, rank)
+        events = _rolled(graph, rank)
     for node in events:
         kind, role = node['engine'], node['role']
         p = node['rect']
@@ -61,6 +127,7 @@ def timeline(graph, rates, model, *, coupled=False, shifts=None, field_cost=None
     windows = [[] for _ in ranks]
     pending, active = [], {}
     ready, release, traffic = defaultdict(int), defaultdict(int), Counter()
+    drains = [[] for _ in ranks]
     direction = {}
     issued = [0]*nr
     now = 0
@@ -85,8 +152,10 @@ def timeline(graph, rates, model, *, coupled=False, shifts=None, field_cost=None
             addr = windows[r][dep][3]
             if addr is not None:
                 release[r, addr] = max(release[r, addr], end)
-        fence = event['engine'] == 'store' and not graph.get('pipeline', False)
-        cutoff = max(ends[r].values()) + rates['wait'] if fence else issued[r]
+        cutoff = issued[r]
+        if event['drain']:
+            cutoff = max(ends[r].values()) + rates['wait']
+            drains[r].append((idx, cutoff))
         enqueue(r, cutoff)
 
     for r, start in enumerate(shifts):
@@ -130,8 +199,11 @@ def timeline(graph, rates, model, *, coupled=False, shifts=None, field_cost=None
         start = max(t, ready[port])
         ready[port] = start + cost
         complete(r, e, start, ready[port])
-    finish = [max(v.values()) for v in ends]
-    return dict(rank=finish, cost=rates['launch']+max(finish)+rates['wait'],
+    # The last store already paid its drain. The wrapper is a separate
+    # caller-specified cost, never an implicit second body fence.
+    finish = [max(max(v.values()), d[-1][1] if d else 0) for v, d in zip(ends, drains)]
+    return dict(rank=finish, drains=drains,
+                cost=rates['launch']+max(finish)+rates.get('wrapper', 0),
                 windows=windows, bytes=dict(traffic), assumption=model)
 
 

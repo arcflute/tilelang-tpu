@@ -5,35 +5,13 @@ from collections import Counter
 from fractions import Fraction
 from math import dist, isfinite, log1p
 
-from .rv_stream_panel_check import verify_wave
 from .rv_stream_panel_cost import accesses
 from .rv_stream_plan import require
 
 
 def project(graph, rank):
-    """Collapse a rectangular output group to a single consuming event."""
-    verify_wave(graph)
-    if 'n_pipeline' in graph:
-        # The inter-iteration graph has already joined the source subregions.
-        yield from accesses(graph, rank)
-        return
-    bundles = graph.get('output_leases', {}).get('bundles', [])
-    sizes = {i: len(b['logical']) for b in bundles for i in b['logical']}
-    last = {b['logical'][-1] for b in bundles}
-    tickets = []
-    for n in accesses(graph, rank):
-        if n['engine'] != 'store' or n['id'] not in sizes:
-            yield n
-            continue
-        tickets.append(n)
-        if n['id'] in last:
-            require(len(tickets) == sizes[n['id']] and
-                    all(p['loop'] == n['loop'] for p in tickets), 'cross-iteration store')
-            yield dict(n, base=tickets[0]['base'], rows=sum(p['rows'] for p in tickets),
-                       work=sum(p['work'] for p in tickets),
-                       deps=[d for p in tickets for d in p['deps']])
-            tickets.clear()
-    require(not tickets, 'unterminated output')
+    """Physical projection is already dense, including every rectangle reader."""
+    yield from accesses(graph, rank)
 
 
 def envelope(graph, counters, rates, *, shared=False, drain=False):
@@ -85,7 +63,7 @@ def envelope(graph, counters, rates, *, shared=False, drain=False):
                           services=dict(counts), writes=observed['writes']))
     limit = aggregate['dma'] if shared else 0
     times = [p['finish'] for p in paths]
-    return dict(cost=rates['fixed']+max(max(times), limit)+rates['sync'],
+    return dict(cost=rates['fixed']+max(max(times), limit)+(0 if drain else rates['sync']),
                 paths=paths, imbalance=max(times)-min(times), capacity=limit)
 
 

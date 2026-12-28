@@ -5,28 +5,13 @@
 from collections import Counter
 from math import dist, isfinite, log1p, prod
 
-from .rv_stream_panels import expand
+from .rv_stream_panel_cost import accesses
 from .rv_stream_plan import require
 
 
 def waves(plan, rank):
-    """Project grouped stores without inventing data dependencies for estimates."""
-    lease = plan.get("output_leases")
-    if not lease:
-        yield from expand(plan, rank)
-        return
-    issue = lease["issues"]
-    groups = {b["logical"][0]: b for b in lease["bundles"]}
-    graph = dict(plan, order=issue)
-    stream = list(expand(graph, rank))
-    index = {(e["loop"], e["id"]): e["issue"] for e in stream}
-    for e in stream:
-        if e["engine"] == "store":
-            b = groups[e["id"]]
-            x, _, y, z = e["rect"]
-            e = dict(e, rect=[x, x + b["height"], y, z],
-                     deps=[index[e["loop"], k] for k in b["sources"]])
-        yield e
+    """Use the same issue identities as the panel timeline."""
+    yield from accesses(plan, rank)
 
 
 def estimate(plan, rank, rates, *, share_dma=False, share_math=False):
@@ -63,7 +48,7 @@ def estimate(plan, rank, rates, *, share_dma=False, share_math=False):
         finish = max(available[unit], ready, issue) + duration
         available[unit] = finish
         end.append(finish)
-        if kind == "store" and plan.get("output_leases"):
+        if e["drain"]:
             issue = max(available.values()) + rates["fence"]
             fences += 1
     return dict(last=max(end+[issue]), services=dict(demand), logical=dict(traffic),
