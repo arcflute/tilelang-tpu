@@ -14,7 +14,7 @@ def check(ok, msg):
         raise ValueError(msg)
 
 
-def layout(problem, addresses, shape, tile, cluster, merge, versions, *, weight_layout='compact'):
+def layout(problem, addresses, shape, tile, cluster, merge, versions, *, weight_layout='compact', binding=None):
     h, w, k = tile
     a, b = cluster
     check(k == shape[2] and b == 1 and a % merge == 0 and merge in (2, 4)
@@ -46,10 +46,18 @@ def layout(problem, addresses, shape, tile, cluster, merge, versions, *, weight_
     # may have the same size as an accumulator.
     original = [*keys, weights[0], *acc[:merge], 'out', *acc[merge:]]
     packed = sorted(original, key=lambda name: -sizes[name])
-    for key in packed + weights[1:]:
+    if binding is not None:
+        check(type(binding) is dict and set(binding) == {'local', 'tr', 'gr'} and
+              all(type(x) is int and x in range(3) for x in binding.values())
+              and versions == (2 if binding['local'] == 1 else 1), 'binding policy')
+    high = binding is not None and binding['local'] == 2
+    for key in packed + (weights if high else weights[1:]):
         end = (end+align-1)//align*align
         if key in weights[1:] and weight_layout == 'separate_bank':
             end += (-end) % bank
+        if high and key == weights[0] and end < sum(sizes.values()):
+            end += sizes[key]
+            continue
         check(type(addresses[key]) is int and addresses[key] == end, 'unexpected assignment or overlap')
         end += sizes[key]
     check(end <= problem['capacity'], 'local bounds')
@@ -57,7 +65,7 @@ def layout(problem, addresses, shape, tile, cluster, merge, versions, *, weight_
 
 
 def recover(calls, rank, shape, tile, grid, cluster, merge, addresses, problem,
-            versions, bases, *, weight_layout='compact'):
+            versions, bases, *, weight_layout='compact', binding=None):
     """Validate a complete rank, inferring W coordinates from the GR operands."""
     m, n, k = shape
     h, w, _ = tile
@@ -67,7 +75,7 @@ def recover(calls, rank, shape, tile, grid, cluster, merge, addresses, problem,
           m % (gm*a*h) == n % (gn*w) == 0, 'rank domain')
     epochs, width = m//(gm*a*h), n//(gn*w)
     xkeys, wkeys, acc, _ = layout(problem, addresses, shape, tile, cluster, merge, versions,
-                                        weight_layout=weight_layout)
+                                        weight_layout=weight_layout, binding=binding)
     lengths = (m*k, n*k, m*n)
     spans = sorted((lo, lo+size*2) for lo, size in zip(bases, lengths))
     check(len(spans) == 3 and all(lo % 64 == 0 and 0 <= lo < hi <= 2**48
@@ -82,6 +90,10 @@ def recover(calls, rank, shape, tile, grid, cluster, merge, addresses, problem,
     events, positions, pending = [], [], []
     generation, reads = Counter(), {}
     current, written = {}, set()
+    primary, alternate = 8+a, 9+2*a+merge
+    if binding and binding['tr']:
+        check(alternate < 31, 'reserved TR')
+    occupied = {}
     step = h//64*w*2
     cursor = 0
     last_wait = -1
@@ -157,12 +169,23 @@ def recover(calls, rank, shape, tile, grid, cluster, merge, addresses, problem,
         def load():
             nonlocal issued
             if cursor >= len(calls) or calls[cursor][0] != 'cfgtr' or calls[cursor][1] not in {
-                    tr[q] for q in wkeys}:
+                    primary, alternate}:
                 return
             check(issued < width, 'prefetch past rank limit')
             ver = issued % versions
             key = wkeys[ver]
-            g = 33+ver*2
+            if binding:
+                tr[key] = (primary, alternate)[int(binding['tr'] == 2 or
+                                                     binding['tr'] == 1 and issued % 2)]
+                g = 35 if binding['gr'] == 2 or binding['gr'] == 1 and issued % 2 else 33
+            else:
+                g = 33+ver*2
+            for resource in (g, tr[key], key):
+                if resource in occupied:
+                    prior = events[occupied[resource]]
+                    check(len(prior['consumers']) == a and
+                          max(prior['consumers']) <= last_wait, 'live W binding')
+                occupied[resource] = len(events)
             configure(key, w, k)
             base = calls[cursor][2] % (1 << 48)
             j, rem = divmod(base-bases[1]-left*k*2, w*k*2)

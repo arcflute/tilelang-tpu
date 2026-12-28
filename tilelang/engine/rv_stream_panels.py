@@ -15,7 +15,8 @@ from .rv_stream_plan import require
 
 
 def panel_graph(op, shape, tile, ranks, groups, *, cluster=(1, 1), keep='none',
-                cache='dequant', prefix=None, order='row', defer=False, assembly=None):
+                cache='dequant', prefix=None, order='row', defer=False, assembly=None,
+                direct=False):
     """Generate SSA with explicit multi-consumer input and accumulator versions."""
     m, n, depth = shape
     h, w, step = tile
@@ -29,7 +30,11 @@ def panel_graph(op, shape, tile, ranks, groups, *, cluster=(1, 1), keep='none',
         require(quant and assembly in ('strips', 'vector') and step >= 128 and
                 step % 128 == w % 128 == 0 and cache == 'dequant',
                 'dense group assembly')
-    require(h in (64, 128) and w in (64, 128, 256) and
+    from .rv_stream_binding import direct_geometry
+    require(type(direct) is bool and (not direct or
+            (op == 'gemm' and step == depth and direct_geometry(h, w, step))),
+            'unsupported direct NT')
+    require((direct or (h in (64, 128) and w in (64, 128, 256))) and
             step in (64, 128, 256, 512, 1024, 2048) and depth % step == 0
             and (not quant or grouped or (w == 128 and 128 % step == 0 and depth % 128 == 0)),
             'tile or group boundary')

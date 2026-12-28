@@ -10,13 +10,13 @@ from .rv_contracts import digest
 
 def materialize(full, ops, roles, shape, tile, cores, *, groups, cluster=(1, 1), keep='X',
                 order='row', prefix=None, layout=0, defer=False, slots_out=1, merge=1, wave=None, ahead=0,
-                n_pipeline=None, weight_layout='compact'):
+                n_pipeline=None, weight_layout='compact', binding=None, direct=False):
     from tvm import tir, ir, transform
     from .phase import AssignTPUAddresses
     from .rv_shadow_storage import _problem
     from .rv_binary_comparison import _image
     plan = panel_graph('gemm', shape, tile, cores, groups, cluster=cluster, keep=keep,
-                       order=order, prefix=prefix, defer=defer)
+                       order=order, prefix=prefix, defer=defer, direct=direct)
     require(order in ('row', 'column') and type(layout) is int and layout in (0, 1, 2), 'layout')
     if wave is not None:
         from .rv_stream_waves import arrange
@@ -39,6 +39,13 @@ def materialize(full, ops, roles, shape, tile, cores, *, groups, cluster=(1, 1),
         require(policy and policy['versions'] == 2 and plan['loops'][1] > 1,
                 'independent bank requires a physical second weight')
         plan['weight_layout'] = weight_layout
+    if direct:
+        require(policy and binding and merge == 4, 'direct NT requires a bound rectangle')
+        plan['direct'] = True
+    if binding is not None:
+        from .rv_stream_binding import validate
+        validate(binding, policy)
+        plan['binding'] = dict(binding)
     gv, = full.functions
     fn = full[gv]
     target = fn.attrs['target']
@@ -144,6 +151,14 @@ def materialize(full, ops, roles, shape, tile, cores, *, groups, cluster=(1, 1),
         tail = (tail+boundary-1)//boundary*boundary
         addr[name] = tail
         tail += item['size']
+    # A fixed second position leaves the original range empty. There
+    # is no fictitious value, DMA or consumer at the unused location.
+    if binding and binding['local'] == 2:
+        key, = [name for name in addr if name.startswith('W')]
+        size = next(b['size'] for b in buffers if b['name'] == key)
+        plan['vacant'] = [addr[key], addr[key]+size]
+        addr[key] = (tail+alignment-1)//alignment*alignment
+        tail = addr[key]+size
     require(tail <= capacity, 'physical storage')
     values = ','.join(str(addr[x['name']]) for x in buffers)
     config = {'tl.AddressAssignEmitProblem': True, 'tl.AddressAssignPolicy': 'replay',
@@ -174,7 +189,10 @@ def generate(full, entry, cores, **policy):
     plan['descriptor_epoch'] = epochs['board']
     for rank in range(cores):
         events = iteration_events(plan, rank, plan['n_pipeline'])
-        bind_descriptors(events, plan['descriptor_epoch'])
+        bound = bind_descriptors(events, plan['descriptor_epoch'])
+        if 'binding' in plan:
+            from .rv_stream_binding import trace
+            trace(plan, bound)
     return plan, assigned, sources
 
 
@@ -259,6 +277,18 @@ def _source(plan, entry, domain, epoch=None):
         if key != 'Y':
             regs.setdefault(key, 8+len(regs))
     require(max(regs.values()) < (31 if merge > 1 else 32), 'tensor descriptor limit')
+    binding = plan.get('binding')
+    if binding:
+        from .rv_stream_binding import choice
+        first = tensor(policy['weight'])
+        resources = (regs[first], 1+max(r for k, r in regs.items() if '_v' not in k))
+        require(not binding['tr'] or resources[1] < 31, 'no alternate tensor descriptor')
+
+    def register(idx, turn):
+        if binding and idx == policy['weight']:
+            return resources[choice(binding['tr'], turn)]
+        return regs[tensor(idx, turn)]
+
     configured = set()
     for level, (var, bound, coord, expr) in enumerate(axes):
         limit = (plan['panel'] if level else 1) if plan['panel'] else bound
@@ -279,7 +309,7 @@ def _source(plan, entry, domain, epoch=None):
                     b += turn*y*w
             if key != 'Y' and (turn, key) not in configured:
                 configured.add((turn, key))
-                tr = regs[key]
+                tr = register(idx, turn)
                 defines.append(tr)
                 bits = 32 if key.startswith('acc') else 16
                 nr, nc = (w, step) if key[0] == 'W' else (h, step) if key[0] == 'X' else (h, w)
@@ -288,7 +318,7 @@ def _source(plan, entry, domain, epoch=None):
                     address += lease['rotation'][idx]*(h//64)*w*2
                 put(f'    RVT_CFGTR({tr},0,TEEW_E{bits},0,HW_ALIGN_LAYOUT,{address});')
                 put(f'    RVT_CFGTR_SHAPE({tr},1,{nr},1,{nc});')
-            src = [regs[tensor(v, turn)] for v in node['args']]
+            src = [register(v, turn) for v in node['args']]
             if node['engine'] in ('load', 'store'):
                 if typ == 'write':
                     if merge > 1:
@@ -302,7 +332,9 @@ def _source(plan, entry, domain, epoch=None):
                     g, p, nr, nc, stride = 32, f'x+2*((m+{a})*{depth}+{b})', h, step, depth
                 else:
                     g, p, nr, nc, stride = 33, f'b+2*((n+{a})*{depth}+{b})', w, step, depth
-                    if policy and turn % policy['versions']:
+                    if binding:
+                        g += 2*choice(binding['gr'], turn)
+                    elif policy and turn % policy['versions']:
                         g = 35
                 defines.append(g)
                 total = (width if typ == 'weight' else height)*stride
@@ -313,7 +345,7 @@ def _source(plan, entry, domain, epoch=None):
                     put(f'    rvt_dma_st({g},{src[0]});')
                     put('    rvt_sync_i(0xdeadbeef, 0);')
                 else:
-                    put(f'    rvt_dma_ld({regs[key]},{g});')
+                    put(f'    rvt_dma_ld({register(idx, turn)},{g});')
             elif node['engine'] == 'matrix':
                 insn = 'rvt_fmm2_nt' if typ == 'overwrite_nt' else 'rvt_fmm2a_nt'
                 put('    rvt_cfg_quant(0);')
@@ -328,7 +360,7 @@ def _source(plan, entry, domain, epoch=None):
                 if node['engine'] == 'store':
                     uses = src + [g]
                 elif node['engine'] == 'load':
-                    uses = [g, regs[key]]
+                    uses = [g, register(idx, turn)]
                 else:
                     uses = src + [regs[key]]
                 epoch.append(dict(point=[turn, idx], defines=defines, uses=uses))

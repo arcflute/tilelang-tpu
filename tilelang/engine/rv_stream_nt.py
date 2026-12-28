@@ -55,7 +55,10 @@ def lower_nt(full, cores, strict, *, axis='m', choice=0, panels=None):
         # Constant simplification eliminated exactly one trip of the update loop.
         body,iterations,t=stmt.seq[3:6],2,1
     h,w,k = map(int,c.value.args[6:9])
-    require(h in (64,128) and w in (64,128,256) and k in (64,128,256,512,1024,2048)
+    from .rv_stream_binding import direct_geometry
+    wide = (panels is not None and panels.get('direct') is True
+            and k == depth and direct_geometry(h, w, k))
+    require((wide or (h in (64,128) and w in (64,128,256))) and k in (64,128,256,512,1024,2048)
             and h*int(loops[0].extent)==M and w*int(loops[1].extent)==N
             and k*iterations==depth,'panel shape')
     i,j = loops[0].loop_var,loops[1].loop_var
