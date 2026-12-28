@@ -154,7 +154,19 @@ def generate(full, entry, cores, **policy):
     from .rv_stream_nt import lower_nt
     require(re.fullmatch('[a-z][a-z0-9]{4,13}', entry), 'NT entry')
     plan, assigned = lower_nt(full, cores, False, panels=policy)
-    return plan, assigned, {d: _source(plan, entry, d) for d in ('model', 'board')}
+    if 'n_pipeline' not in plan:
+        return plan, assigned, {d: _source(plan, entry, d) for d in ('model', 'board')}
+    from .rv_stream_iterations import bind_descriptors, iteration_events
+    sources, epochs = {}, {}
+    for domain in ('model', 'board'):
+        epochs[domain] = []
+        sources[domain] = _source(plan, entry, domain, epochs[domain])
+    require(epochs['model'] == epochs['board'], 'target descriptor drift')
+    plan['descriptor_epoch'] = epochs['board']
+    for rank in range(cores):
+        events = iteration_events(plan, rank, plan['n_pipeline'])
+        bind_descriptors(events, plan['descriptor_epoch'])
+    return plan, assigned, sources
 
 
 def repartition_assigned(plan, assigned_image, groups, entry, *, expected_plan):
@@ -198,7 +210,7 @@ def repartition_assigned(plan, assigned_image, groups, entry, *, expected_plan):
     return child, {d: _source(child, entry, d) for d in ('model', 'board')}
 
 
-def _source(plan, entry, domain):
+def _source(plan, entry, domain, epoch=None):
     from .rv_stream_nt import _preamble, _wrapper
     lines = _preamble(entry, domain, plan['cores'])
     put = lines.append
@@ -247,6 +259,7 @@ def _source(plan, entry, domain):
             node = plan['nodes'][idx]
             if node['outer'] != (level == 0):
                 continue
+            defines = []
             key = tensor(idx, turn)
             typ = node['kind']
             a, _, b, *_ = node['rect']
@@ -258,6 +271,7 @@ def _source(plan, entry, domain):
             if key != 'Y' and (turn, key) not in configured:
                 configured.add((turn, key))
                 tr = regs[key]
+                defines.append(tr)
                 bits = 32 if key.startswith('acc') else 16
                 nr, nc = (w, step) if key[0] == 'W' else (h, step) if key[0] == 'X' else (h, w)
                 address = plan['addresses'][key if typ == 'weight' else node['slot']]
@@ -273,6 +287,7 @@ def _source(plan, entry, domain):
                         put(f'    RVT_CFGTR(31,0,TEEW_E16,0,HW_ALIGN_LAYOUT,{base});')
                         put(f'    RVT_CFGTR_SHAPE(31,1,{h*merge},1,{w});')
                         src = [31]
+                        defines.append(31)
                     g, p, nr, nc, stride = 34, f'y+2*((m+{a})*{width}+n+{b})', h*merge, w, width
                 elif typ == 'activation':
                     g, p, nr, nc, stride = 32, f'x+2*((m+{a})*{depth}+{b})', h, step, depth
@@ -280,6 +295,7 @@ def _source(plan, entry, domain):
                     g, p, nr, nc, stride = 33, f'b+2*((n+{a})*{depth}+{b})', w, step, depth
                     if policy and turn % policy['versions']:
                         g = 35
+                defines.append(g)
                 total = (width if typ == 'weight' else height)*stride
                 put(f'    RVT_CFGGR({g},0,TEEW_E16,0,FREE_LAYOUT,{p});')
                 put(f'    RVT_CFGGR_SHAPE({g},1,{nr},1,{nc});')
@@ -299,5 +315,13 @@ def _source(plan, entry, domain):
                 put('    rvt_cfg_satu(0, true);')
                 put('    rvt_cfg_round_mode(0);')
                 put(f'    rvt_cvt_f2f({regs[key]},{src[0]});')
+            if epoch is not None:
+                if node['engine'] == 'store':
+                    uses = src + [g]
+                elif node['engine'] == 'load':
+                    uses = [g, regs[key]]
+                else:
+                    uses = src + [regs[key]]
+                epoch.append(dict(point=[turn, idx], defines=defines, uses=uses))
     put('  }\n  }\n}')
     return '\n'.join(lines+_wrapper(entry))+'\n'

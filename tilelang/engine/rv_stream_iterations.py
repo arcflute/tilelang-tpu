@@ -96,6 +96,7 @@ def iteration_events(plan, rank, policy):
     Reuse edges require a later release boundary than the last logical reader.
     Publication and release are obligations on the backend, not predictions.
     """
+    require(len(policy['sequence'])*plan['loops'][0] <= 65536, 'bounded event expansion')
     expected = schedule_iterations(plan, versions=policy['versions'], after_nt=policy['after_nt'])
     require(digest(expected) == digest(policy), 'unexpected iteration schedule')
     width = plan['loops'][1]
@@ -108,7 +109,7 @@ def iteration_events(plan, rank, policy):
         for j, idx in policy['sequence']:
             loop = epoch*width+j
             e = original[loop, idx]
-            key, part = slot(plan, e, j, policy['versions'])
+            key, part = slot(plan, plan['nodes'][idx], j, policy['versions'])
             merged = leases.get(idx)
             ids = merged['logical'] if merged else [idx]
             deps = [remap[v] for i in ids for v in original[loop, i]['deps']]
@@ -154,3 +155,33 @@ def iteration_events(plan, rank, policy):
             require(prior['release_boundary'] <= e['wait_before'], 'reuse before drain')
         e['visibility_required_by'] = min(readers, default=None)
     return events
+
+
+def bind_descriptors(events, epoch_template):
+    """Join the emitter's definitions with SSA events across M epochs.
+
+    A last descriptor reference marks the final issuing instruction only.
+    It does not imply snapshot-at-issue, completion or release of the data.
+    """
+    from collections import Counter
+    require(epoch_template and events and len(events) % len(epoch_template) == 0,
+            'descriptor period')
+    state, last, result = Counter(), {}, []
+    for i, event in enumerate(events):
+        entry = epoch_template[i % len(epoch_template)]
+        require([event['iteration'], event['template']] == entry['point']
+                and event['issue'] == i and event['epoch'] == i//len(epoch_template),
+                'descriptor coordinate')
+        for reg in entry['defines']:
+            require(reg in entry['uses'] and type(reg) is int and 8 <= reg <= 35,
+                    'descriptor definition')
+            state[reg] += 1
+        refs = []
+        for reg in entry['uses']:
+            require(state[reg] > 0, 'descriptor read before definition')
+            refs.append([reg, state[reg]])
+            last[reg, state[reg]] = i
+        result.append(dict(event, descriptors=refs))
+    for e in result:
+        e['descriptor_last'] = [last[tuple(ref)] for ref in e['descriptors']]
+    return result

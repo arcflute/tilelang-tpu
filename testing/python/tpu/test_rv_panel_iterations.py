@@ -127,3 +127,30 @@ class Iterations(unittest.TestCase):
                              anchor or 8)
             self.assertEqual(sum(e['engine'] == 'store' for e in trace[:w[1]['issue']]),
                              1 if anchor else 2)
+
+    def test_descriptor_epoch(self):
+        events = [dict(epoch=i//2, issue=i, iteration=i % 2, template=i % 2) for i in range(6)]
+        template = [dict(point=[0, 0], defines=[12, 33], uses=[33, 12]),
+                    dict(point=[1, 1], defines=[18], uses=[12, 18])]
+        es = loops.bind_descriptors(events, template)
+        self.assertEqual(es[-1]['descriptors'], [[12, 3], [18, 3]])
+        self.assertEqual(es[2]['descriptor_last'], [2, 3])
+        for bad in (dict(point=[0, 1]), dict(defines=[33]), dict(defines=[36])):
+            mutated = [dict(template[0], **bad), template[1]]
+            with self.assertRaises(ValueError):
+                loops.bind_descriptors(events, mutated)
+
+    def test_accumulator_reuse_is_cluster_relative(self):
+        p = example(5, rows=2)
+        pol = loops.schedule_iterations(p, versions=2, after_nt=6)
+        for r in range(4):
+            last = {}
+            q = loops.iteration_events(p, r, pol)
+            for e in q:
+                if e['kind'] != 'overwrite_nt':
+                    continue
+                index = (e['rect'][0]//128) % 8
+                self.assertEqual(e['slot'], 'acc%d_0' % index)
+                self.assertEqual(e['previous'], last.get(index))
+                self.assertEqual(e['generation'], e['epoch']*5+e['iteration'])
+                last[index] = e['issue']
