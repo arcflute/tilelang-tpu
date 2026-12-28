@@ -14,7 +14,7 @@ def check(ok, msg):
         raise ValueError(msg)
 
 
-def layout(problem, addresses, shape, tile, cluster, merge, versions):
+def layout(problem, addresses, shape, tile, cluster, merge, versions, *, weight_layout='compact'):
     h, w, k = tile
     a, b = cluster
     check(k == shape[2] and b == 1 and a % merge == 0 and merge in (2, 4)
@@ -35,6 +35,8 @@ def layout(problem, addresses, shape, tile, cluster, merge, versions):
     expected['out'] = length*merge
     check(expected == sizes, 'local byte counts')
     # The packed control appends only the additional weight version.
+    check(weight_layout == 'compact' or
+          (weight_layout == 'separate_bank' and versions == 2), 'weight policy')
     end = 0
     bank = problem['bank_size']
     align = problem['alignment']
@@ -46,14 +48,16 @@ def layout(problem, addresses, shape, tile, cluster, merge, versions):
     packed = sorted(original, key=lambda name: -sizes[name])
     for key in packed + weights[1:]:
         end = (end+align-1)//align*align
-        check(addresses[key] == end, 'unexpected assignment or overlap')
+        if key in weights[1:] and weight_layout == 'separate_bank':
+            end += (-end) % bank
+        check(type(addresses[key]) is int and addresses[key] == end, 'unexpected assignment or overlap')
         end += sizes[key]
     check(end <= problem['capacity'], 'local bounds')
     return keys, weights, acc, end
 
 
 def recover(calls, rank, shape, tile, grid, cluster, merge, addresses, problem,
-            versions, bases):
+            versions, bases, *, weight_layout='compact'):
     """Validate a complete rank, inferring W coordinates from the GR operands."""
     m, n, k = shape
     h, w, _ = tile
@@ -62,7 +66,8 @@ def recover(calls, rank, shape, tile, grid, cluster, merge, addresses, problem,
     check(type(rank) is int and 0 <= rank < gm*gn and
           m % (gm*a*h) == n % (gn*w) == 0, 'rank domain')
     epochs, width = m//(gm*a*h), n//(gn*w)
-    xkeys, wkeys, acc, _ = layout(problem, addresses, shape, tile, cluster, merge, versions)
+    xkeys, wkeys, acc, _ = layout(problem, addresses, shape, tile, cluster, merge, versions,
+                                        weight_layout=weight_layout)
     lengths = (m*k, n*k, m*n)
     spans = sorted((lo, lo+size*2) for lo, size in zip(bases, lengths))
     check(len(spans) == 3 and all(lo % 64 == 0 and 0 <= lo < hi <= 2**48

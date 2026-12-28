@@ -10,7 +10,7 @@ from .rv_contracts import digest
 
 def materialize(full, ops, roles, shape, tile, cores, *, groups, cluster=(1, 1), keep='X',
                 order='row', prefix=None, layout=0, defer=False, slots_out=1, merge=1, wave=None, ahead=0,
-                n_pipeline=None):
+                n_pipeline=None, weight_layout='compact'):
     from tvm import tir, ir, transform
     from .phase import AssignTPUAddresses
     from .rv_shadow_storage import _problem
@@ -34,6 +34,11 @@ def materialize(full, ops, roles, shape, tile, cores, *, groups, cluster=(1, 1),
         plan['n_pipeline'] = policy = schedule_iterations(plan, **n_pipeline)
         for rank in range(cores):
             iteration_events(plan, rank, policy)
+    require(weight_layout in ('compact', 'separate_bank'), 'weight placement policy')
+    if weight_layout == 'separate_bank':
+        require(policy and policy['versions'] == 2 and plan['loops'][1] > 1,
+                'independent bank requires a physical second weight')
+        plan['weight_layout'] = weight_layout
     gv, = full.functions
     fn = full[gv]
     target = fn.attrs['target']
@@ -132,7 +137,11 @@ def materialize(full, ops, roles, shape, tile, cores, *, groups, cluster=(1, 1),
         name = item['name']
         height, extent = map(int, slots[name].shape)
         require(item['size'] == height//64*extent*(4 if name.startswith('acc') else 2), 'stride')
-        tail = (tail+alignment-1)//alignment*alignment
+        # Extra versions are placed last, after all invariant and temporary
+        # ranges. Round the start, not the reserved byte count, to a bank.
+        extra = policy and name.startswith('W') and '_v' in name
+        boundary = bank if extra and weight_layout == 'separate_bank' else alignment
+        tail = (tail+boundary-1)//boundary*boundary
         addr[name] = tail
         tail += item['size']
     require(tail <= capacity, 'physical storage')
