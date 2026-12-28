@@ -1,0 +1,228 @@
+# Copyright (c) Tile-AI Corporation.
+# Licensed under the MIT License.
+"""Independent consumer for full-K, row-major, rectangular NT paths.
+
+Input is the sequence of actual descriptor writes and issues on one path,
+plus the externally checked problem and assignment. No compiler imports.
+It infers the prefetch point. It never uses a schedule to advance the trace.
+"""
+from collections import Counter
+
+
+def check(ok, msg):
+    if not ok:
+        raise ValueError(msg)
+
+
+def layout(problem, addresses, shape, tile, cluster, merge, versions):
+    h, w, k = tile
+    a, b = cluster
+    check(k == shape[2] and b == 1 and a % merge == 0 and merge in (2, 4)
+          and h % 64 == w % 64 == 0 and versions in (1, 2), 'full-K rectangle')
+    sizes = {row['name']: row['size'] for row in problem['buffers']}
+    check(len(sizes) == problem['buffer_count'] == len(problem['buffers'])
+          and sizes.keys() == addresses.keys(), 'allocation set')
+    length = h//64*w*2
+    keys = sorted((n for n in sizes if n.startswith('X')), key=lambda n: int(n[1:]))
+    weights = sorted(n for n in sizes if n.startswith('W'))
+    check(len(keys) == a and len(weights) == versions, 'input allocation count')
+    if versions == 2:
+        check(weights[1] == weights[0]+'_v1', 'weight generation')
+    acc = ['acc%d_0' % i for i in range(a)]
+    expected = dict.fromkeys(keys, h//64*k*2)
+    expected.update(dict.fromkeys(weights, w//64*k*2))
+    expected.update(dict.fromkeys(acc, length*2))
+    expected['out'] = length*merge
+    check(expected == sizes, 'local byte counts')
+    # The packed control appends only the additional weight version.
+    end = 0
+    bank = problem['bank_size']
+    align = problem['alignment']
+    check(align >= 64 and bank % align == 0 and
+          problem['capacity'] == bank*problem['bank_count'], 'allocator geometry')
+    # Equal-sized reservations retain declaration order. A smaller join
+    # may have the same size as an accumulator.
+    original = [*keys, weights[0], *acc[:merge], 'out', *acc[merge:]]
+    packed = sorted(original, key=lambda name: -sizes[name])
+    for key in packed + weights[1:]:
+        end = (end+align-1)//align*align
+        check(addresses[key] == end, 'unexpected assignment or overlap')
+        end += sizes[key]
+    check(end <= problem['capacity'], 'local bounds')
+    return keys, weights, acc, end
+
+
+def recover(calls, rank, shape, tile, grid, cluster, merge, addresses, problem,
+            versions, bases):
+    """Validate a complete rank, inferring W coordinates from the GR operands."""
+    m, n, k = shape
+    h, w, _ = tile
+    a, _ = cluster
+    gm, gn = grid
+    check(type(rank) is int and 0 <= rank < gm*gn and
+          m % (gm*a*h) == n % (gn*w) == 0, 'rank domain')
+    epochs, width = m//(gm*a*h), n//(gn*w)
+    xkeys, wkeys, acc, _ = layout(problem, addresses, shape, tile, cluster, merge, versions)
+    lengths = (m*k, n*k, m*n)
+    spans = sorted((lo, lo+size*2) for lo, size in zip(bases, lengths))
+    check(len(spans) == 3 and all(lo % 64 == 0 and 0 <= lo < hi <= 2**48
+          for lo, hi in spans) and all(b <= c for (_, b), (c, _) in zip(spans, spans[1:])),
+          'global buffers')
+    # The original descriptor order is part of the control. The extra
+    # weight gets its own GR and the next free TR before the join register.
+    serial = [*xkeys, wkeys[0], *acc[:merge], *range(merge), *acc[merge:], *wkeys[1:]]
+    check(len(serial) <= 23, 'tensor register pressure')
+    tr = {key: 8+i for i, key in enumerate(serial)}
+    tr['out'] = 31
+    events, positions, pending = [], [], []
+    generation, reads = Counter(), {}
+    current, written = {}, set()
+    step = h//64*w*2
+    cursor = 0
+    last_wait = -1
+
+    def take(*spec):
+        nonlocal cursor
+        check(cursor < len(calls) and list(spec) == list(calls[cursor]), 'field or issue %d %s' % (cursor, spec[0]))
+        cursor += 1
+
+    def configure(key, nr, nc, dtype=16):
+        t = tr[key]
+        addr = addresses['out']+step*key if type(key) is int else addresses[key]
+        take('cfgtr', t, (dtype//16 << 60)+addr)
+        take('cfgtr_shape', t, (1 << 48)+(nr << 32)+(1 << 16)+nc)
+        generation[t] += 1
+
+    def dma(g, key, tensor, row, col, nr, nc):
+        stride = n if tensor == 2 else k
+        offset = (row*stride+col)*2
+        take('cfggr', g, (0x1030 << 48)+bases[tensor]+offset)
+        take('cfggr_shape', g, (1 << 48)+(nr << 32)+(1 << 16)+nc)
+        take('cfggr_ncstride', g, (lengths[tensor] << 32)+stride)
+        take('cfggr_hwstride', g, (stride << 32)+1)
+        generation[g] += 1
+        if tensor == 2:
+            take('dma_st', g, tr[key])
+        else:
+            take('dma_ld', tr[key], g)
+        return offset
+
+    def record(kind, j, row, col, src, dst, regs, off=None):
+        nonlocal last_wait
+        i = len(events)
+        deps = [current[t] for t in src]
+        for d in deps:
+            events[d]['consumers'].append(i)
+        if dst is not None:
+            if dst in current:
+                old = current[dst]
+                check(old <= last_wait and events[old]['consumers']
+                      and max(events[old]['consumers']) <= last_wait, 'live overwrite')
+            current[dst] = i
+        ids = []
+        for t in regs:
+            check(generation[t] > 0, 'undefined descriptor')
+            key = (t, generation[t])
+            reads.setdefault(key, []).append(i)
+            ids.append(list(key))
+        rec = dict(rank=rank, epoch=epoch, iteration=j, kind=kind, row=row, col=col,
+                   offset=off, inputs=deps, issue=i, call=cursor-1, descriptors=ids,
+                   consumers=[], src=src, dst=dst, wait_before=last_wait)
+        events.append(rec)
+        pending.append(i)
+        if dst is None:
+            take('sync_i', 0xdeadbeef, 0)
+            last_wait = i
+            for idx in pending:
+                events[idx]['boundary'] = i
+            pending.clear()
+
+    take('cfg_lanemask', (1 << 64)-1)
+    for epoch in range(epochs):
+        top = (rank//gn*epochs+epoch)*a*h
+        left = rank % gn*width*w
+        for r, key in enumerate(xkeys):
+            configure(key, h, k)
+            off = dma(32, key, 0, top+r*h, 0, h, k)
+            record('activation', 0, top+r*h, 0, [], key, [32, tr[key]], off)
+        # Consume the non-weight skeleton. Locate loads by the actual
+        # destination register, then resolve the global address independently.
+        issued = nt = cvt = stores = 0
+
+        def load():
+            nonlocal issued
+            if cursor >= len(calls) or calls[cursor][0] != 'cfgtr' or calls[cursor][1] not in {
+                    tr[q] for q in wkeys}:
+                return
+            check(issued < width, 'prefetch past rank limit')
+            ver = issued % versions
+            key = wkeys[ver]
+            g = 33+ver*2
+            configure(key, w, k)
+            base = calls[cursor][2] % (1 << 48)
+            j, rem = divmod(base-bases[1]-left*k*2, w*k*2)
+            check(j == issued and not rem and j < width, 'weight ownership or generation')
+            off = dma(g, key, 1, left+j*w, 0, w, k)
+            positions.append([epoch, j, nt, cvt, stores])
+            record('weight', j, left+j*w, 0, [], key, [g, tr[key]], off)
+            issued += 1
+
+        for j in range(width):
+            col = left+j*w
+            for start in range(0, a, merge):
+                for r in range(start, start+merge):
+                    load()
+                    x, b, d = xkeys[r], wkeys[j % versions], acc[r]
+                    check(b in current and events[current[b]]['iteration'] == j
+                          and events[current[b]]['epoch'] == epoch, 'stale or missing W')
+                    configure(d, h, w, 32)
+                    take('cfg_quant', 0)
+                    take('cfg_satu', 0, 0)
+                    take('fmm2_nt', tr[d], tr[x], tr[b], 0, 0, 0)
+                    record('overwrite_nt', j, top+r*h, col, [x, b], d, [tr[x], tr[b], tr[d]])
+                    nt += 1
+                load()
+                for v in range(merge):
+                    r = start+v
+                    d = acc[r]
+                    if not start:
+                        configure(v, h, w)
+                    take('cfg_satu', 0, 1)
+                    take('cfg_round_mode', 0)
+                    take('cvt_f2f', tr[v], tr[d])
+                    record('round', j, top+r*h, col, [d], v, [tr[d], tr[v]])
+                    cvt += 1
+                configure('out', h*merge, w)
+                off = dma(34, 'out', 2, top+start*h, col, h*merge, w)
+                record('write', j, top+start*h, col, list(range(merge)), None, [31, 34], off)
+                for v in range(merge):
+                    tile_id = (top+(start+v)*h, col)
+                    check(tile_id not in written, 'duplicate write')
+                    written.add(tile_id)
+                stores += 1
+        check(issued == width, 'weight count')
+    check(cursor == len(calls) and not pending and len(written) == epochs*width*a,
+          'trailing command or missing drain')
+    for e in events:
+        kind = e['kind']
+        count = {'activation': width, 'weight': a, 'overwrite_nt': 1, 'round': 1, 'write': 0}
+        check(len(e['consumers']) == count[kind], 'incomplete readers')
+        e['last_reader'] = max(e['consumers'], default=e['issue'])
+        e['release'] = events[e['last_reader']]['boundary']
+        e['descriptor_last'] = [max(reads[tuple(q)]) for q in e['descriptors']]
+    return events, positions
+
+
+def validate_cut(positions, cluster_m, merge, after_nt):
+    """Bind an independently frozen policy after recovery, including the drains."""
+    for _, j, nt, cvt, stores in positions:
+        if not j or after_nt is None:
+            expected = j*cluster_m
+            completed = expected
+        else:
+            expected = (j-1)*cluster_m+after_nt
+            completed = expected//merge*merge
+            if after_nt == cluster_m:
+                completed -= merge
+        check((nt, cvt, stores) == (expected, completed, completed//merge),
+              'observed prefetch boundary')
