@@ -7,6 +7,15 @@ from .rv_stream_matrix import reductions, partition
 from .rv_contracts import digest
 
 
+def _panel_axes(m, n, h, w, axes, allow_fold):
+    """Recover a constant column index only for an exact singleton domain."""
+    if allow_fold and len(axes) == 1 and n == w:
+        axes = [*axes, (1, 0)]
+    require(len(axes) == 2 and axes[0][0]*h == m and axes[1][0]*w == n,
+            'panel outer extents')
+    return axes[0][1], axes[1][1]
+
+
 def lower_nt(full, cores, strict, *, axis='m', choice=0, panels=None):
     """Validate the lowered source, then assign physical storage for a repeated tile."""
     from tvm import tir, ir, arith, transform
@@ -26,7 +35,10 @@ def lower_nt(full, cores, strict, *, axis='m', choice=0, panels=None):
     if panels is None:
         require(shape == (dim, dim, dim), 'legacy NT shape')
     stmt, loops = f.body, []
-    for _ in range(2):
+    allow_fold = panels is not None and panels.get('binding') is not None
+    for axis_index in range(2):
+        if allow_fold and axis_index == 1 and isinstance(stmt, tir.Allocate):
+            break
         require(isinstance(stmt,tir.For) and int(stmt.kind)==int(stmt.min)==0,'outer loops')
         loops.append(stmt)
         stmt=stmt.body
@@ -59,9 +71,8 @@ def lower_nt(full, cores, strict, *, axis='m', choice=0, panels=None):
     wide = (panels is not None and panels.get('direct') is True
             and k == depth and direct_geometry(h, w, k))
     require((wide or (h in (64,128) and w in (64,128,256))) and k in (64,128,256,512,1024,2048)
-            and h*int(loops[0].extent)==M and w*int(loops[1].extent)==N
             and k*iterations==depth,'panel shape')
-    i,j = loops[0].loop_var,loops[1].loop_var
+    i, j = _panel_axes(M, N, h, w, [(int(a.extent), a.loop_var) for a in loops], allow_fold)
     dims = dict(X=[h,k],W=[w,k],Y=[h,w],x=[h,k],w=[w,k],a=[h,w],y=[h,w])
     analyzer, roles = arith.Analyzer(), {}
     def inspect(node, role, modes, offset):

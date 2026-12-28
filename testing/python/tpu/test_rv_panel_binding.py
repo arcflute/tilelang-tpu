@@ -129,3 +129,39 @@ class Interference(unittest.TestCase):
         p = example(2)
         with self.assertRaises(ValueError):
             search.score(search.features(p), {'scalar_steps': 1})
+
+
+class Singleton(unittest.TestCase):
+    def test_elided_column(self):
+        axes = import_module(pkg.__name__+'.rv_stream_nt')._panel_axes
+        self.assertEqual(axes(512, 256, 128, 256, [(4, 'i')], True), ('i', 0))
+        for m, n, fold in [(512, 512, True), (1024, 256, True), (512, 256, False)]:
+            with self.assertRaises(ValueError):
+                axes(m, n, 128, 256, [(4, 'i')], fold)
+
+
+class DecodedFields(unittest.TestCase):
+    def test_reference_and_rewrite(self):
+        measure = import_module(pkg.__name__+'.rv_stream_resource_model').fields
+        first = [['cfggr', 33, 32], ['cfggr_shape', 33, 3],
+                 ['cfgtr', 8, 16], ['cfgtr_shape', 8, 3], ['dma_ld', 8, 33]]
+        seq = first + [['sync_i', 1, 0]] + first
+        p = measure(seq)
+        self.assertEqual(p['history'][0]['references'], [4])
+        self.assertEqual(p['history'][0]['waits_before_write'], 1)
+        self.assertEqual(p['history'][0]['next_write'], 6)
+        self.assertEqual(p['history'][2]['generation'], 2)
+        self.assertEqual(p['changed']['cfgtr'], 1)
+        for invalid in (first[1:], first[:3]+first[4:], first+first[1:2],
+                        first+[['unknown']], first[:2]+[['cfgtr', 33, 4]]):
+            with self.assertRaises(ValueError):
+                measure(invalid)
+
+    def test_domain_fallback(self):
+        model = import_module(pkg.__name__+'.rv_stream_resource_model')
+        fit = dict(weights={'n': 1.0}, domain={'n': [1, 3]}, intercept=0,
+                   training_error_log=0.1)
+        ok, rest = model.rerank(fit, [dict(score=i, n=n)
+                                     for i, n in enumerate([4, 3, 2, None])], lambda x: x)
+        self.assertEqual([p['n'] for _, p in ok], [2, 3])
+        self.assertEqual([p['n'] for p in rest], [4, None])
