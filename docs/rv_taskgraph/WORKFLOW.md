@@ -267,3 +267,16 @@ python3 -B -m unittest test_rv_scan test_rv_scan_exponent test_rv_scan_table \
 
 The standalone checks do not grant hardware access. Validate independently
 pinned allocation, source and reachable command evidence for each new image.
+
+## Inter-iteration NT checks
+
+From `testing/python/tpu`, run
+
+```sh
+python3 -B -m unittest test_rv_panel_iterations test_rv_panel_iteration_decode \
+    test_rv_panel_waves test_rv_panel_consumer test_rv_panel_cost test_rv_panel_estimate
+```
+
+Run `test_rv_nt_iterations_integration.py` only through the isolated analysis
+bootstrap with the matching CPU compiler. Compare both generated sources,
+assignment IR, rank-local operands and drains. See the [iteration design](cross_iteration.md).

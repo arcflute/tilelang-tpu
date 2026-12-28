@@ -320,3 +320,8 @@ independent storage, finite reduction pipelines and typed frame validation.
 
 See [Scan reductions and panel waves](scan_panels.md) for the experimental
 operand verifier, explicit partial sums, rectangular outputs and cost checks.
+
+## Rank-local panel iterations
+
+See [Rank-local N iteration schedules](cross_iteration.md) for the bounded
+inter-iteration graph, packed storage, native lowering and operand checks.
