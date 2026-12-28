@@ -9,7 +9,8 @@ from .rv_contracts import digest
 
 
 def materialize(full, ops, roles, shape, tile, cores, *, groups, cluster=(1, 1), keep='X',
-                order='row', prefix=None, layout=0, defer=False, slots_out=1, merge=1, wave=None, ahead=0):
+                order='row', prefix=None, layout=0, defer=False, slots_out=1, merge=1, wave=None, ahead=0,
+                n_pipeline=None):
     from tvm import tir, ir, transform
     from .phase import AssignTPUAddresses
     from .rv_shadow_storage import _problem
@@ -25,6 +26,14 @@ def materialize(full, ops, roles, shape, tile, cores, *, groups, cluster=(1, 1),
     lease = output_leases(plan, slots_out, merge)
     if slots_out > 1:
         plan['output_leases'] = lease
+    policy = None
+    if n_pipeline is not None:
+        from .rv_stream_iterations import schedule_iterations, iteration_events, slot
+        require(wave is not None and slots_out == merge == wave and merge > 1
+                and layout == 2 and type(n_pipeline) is dict, 'N pipeline rectangle')
+        plan['n_pipeline'] = policy = schedule_iterations(plan, **n_pipeline)
+        for rank in range(cores):
+            iteration_events(plan, rank, policy)
     gv, = full.functions
     fn = full[gv]
     target = fn.attrs['target']
@@ -38,32 +47,40 @@ def materialize(full, ops, roles, shape, tile, cores, *, groups, cluster=(1, 1),
     code = [[], []]
     proto = dict(activation=(0, 'Xx'), weight=(1, 'Ww'), overwrite_nt=(2, 'xwa'),
                  accumulate_nt=(5, 'xwa'), round=(-2, 'ay'), write=(-1, 'yY'))
-    for idx in lease['issues']:
+    pattern = policy['sequence'] if policy else [(0, t) for t in lease['issues']]
+    for turn, idx in pattern:
         node = plan['nodes'][idx]
         idx0, names = proto[node['kind']]
         ref = ops[idx0]
         mode = node['role']
         box = node['rect']
         args = list(ref.args)
-        inputs = [refs[v] for v in node['args']]
-        if mode == 'acc':
-            key = f'acc{box[0]//h}_{box[2]//w}'
-            require(not inputs[2:] or inputs[2:] == [key], 'accumulator lease')
-        elif mode in ('X', 'W'):
-            key = mode + str(idx)
-        elif mode == 'output':
-            key = 'out' if slots_out == 1 or merge > 1 else 'out'+str(lease['rotation'][idx])
+        # Use the consuming iteration, not the last weight issued.
+        if policy:
+            inputs = [slot(plan, plan['nodes'][v], turn, policy['versions'])[0]
+                      for v in node['args']]
+            key = slot(plan, node, turn, policy['versions'])[0]
         else:
-            key = 'Y'
-        refs[idx] = key
-        node['slot'] = key
+            inputs = [refs[v] for v in node['args']]
+            if mode == 'acc':
+                key = f'acc{box[0]//h}_{box[2]//w}'
+                require(not inputs[2:] or inputs[2:] == [key], 'accumulator lease')
+            elif mode in ('X', 'W'):
+                key = mode + str(idx)
+            elif mode == 'output':
+                key = 'out' if slots_out == 1 or merge > 1 else 'out'+str(lease['rotation'][idx])
+            else:
+                key = 'Y'
+            refs[idx] = key
+        node.setdefault('slot', key)
         for z, ch in enumerate(names, 1):
             region = ref.args[z]
             if ch.isupper():
                 buf = roles[ch]
                 yy = i*(a*h)+box[0]
-                xx = j*(b*w)+box[0]
-                offsets = dict(X=[yy, box[2]], W=[xx, box[2]], Y=[yy, j*(b*w)+box[2]])
+                column = j*width+turn if policy else j
+                xx = column*(b*w)+box[0]
+                offsets = dict(X=[yy, box[2]], W=[xx, box[2]], Y=[yy, column*(b*w)+box[2]])
                 pos = offsets[ch]
             else:
                 name = key if z == len(names) else inputs[z-1]
@@ -80,7 +97,7 @@ def materialize(full, ops, roles, shape, tile, cores, *, groups, cluster=(1, 1),
                 sizes[1] = tir.const(h*merge, 'int32')
             args[z] = tir.Call(region.dtype, region.op, [tir.BufferLoad(buf, pos), *sizes])
         code[int(not node['outer'])].append(tir.Evaluate(tir.Call(ref.dtype, ref.op, args)))
-    loops = [(i, rows*groups), (j, width*cols)]
+    loops = [(i, rows*groups), (j, cols if policy else width*cols)]
     if order == 'column':
         loops.reverse()
     (u, nu), (v, nv) = loops
@@ -108,6 +125,9 @@ def materialize(full, ops, roles, shape, tile, cores, *, groups, cluster=(1, 1),
     require(alignment >= 64 and bank % alignment == 0, 'native alignment')
     placement = sorted(buffers, key=lambda buf: -buf['size']) if layout == 2 else (
         buffers if layout == 0 else reversed(buffers))
+    if policy:
+        # Preserve the original slots for a placement-only control.
+        placement.sort(key=lambda buf: '_v' in buf['name'])
     for item in placement:
         name = item['name']
         height, extent = map(int, slots[name].shape)
@@ -194,35 +214,58 @@ def _source(plan, entry, domain):
     lease = plan.get('output_leases', dict(merge=1, issues=plan['order']))
     merge = lease['merge']
     regs = {}
-    def tensor(idx):
+    policy = plan.get('n_pipeline')
+    if policy:
+        from .rv_stream_iterations import slot
+        axes[1] = ('j', 1, 'n', axes[1][-1])
+    pattern = policy['sequence'] if policy else [(0, t) for t in lease['issues']]
+
+    def tensor(idx, turn=0):
         n = plan['nodes'][idx]
+        if policy and n['kind'] == 'weight':
+            return slot(plan, n, turn, policy['versions'])[0]
         key = n['slot']
         if merge > 1 and n['kind'] == 'round':
             return key+'_'+str(lease['rotation'][idx])
         return key
+    # Allocate stable register numbers before moving any producer.
+    for idx in lease['issues']:
+        key = tensor(idx)
+        if key != 'Y':
+            regs.setdefault(key, 8+len(regs))
+    for turn, idx in pattern:
+        key = tensor(idx, turn)
+        if key != 'Y':
+            regs.setdefault(key, 8+len(regs))
+    require(max(regs.values()) < (31 if merge > 1 else 32), 'tensor descriptor limit')
+    configured = set()
     for level, (var, bound, coord, expr) in enumerate(axes):
         limit = (plan['panel'] if level else 1) if plan['panel'] else bound
         put(f'  for (unsigned {var}=0; {var}<{limit}; ++{var}) {{')
         put(f'    const unsigned {coord}={expr};')
-        for idx in lease['issues']:
+        for turn, idx in pattern:
             node = plan['nodes'][idx]
             if node['outer'] != (level == 0):
                 continue
-            key = tensor(idx)
+            key = tensor(idx, turn)
             typ = node['kind']
             a, _, b, *_ = node['rect']
-            if key != 'Y' and key not in regs:
-                tr = 8+len(regs)
-                require(tr < (31 if merge > 1 else 32), 'tensor descriptor limit')
-                regs[key] = tr
+            if policy and typ in ('weight', 'write'):
+                if typ == 'weight':
+                    a += turn*y*w
+                else:
+                    b += turn*y*w
+            if key != 'Y' and (turn, key) not in configured:
+                configured.add((turn, key))
+                tr = regs[key]
                 bits = 32 if key.startswith('acc') else 16
                 nr, nc = (w, step) if key[0] == 'W' else (h, step) if key[0] == 'X' else (h, w)
-                address = plan['addresses'][node['slot']]
+                address = plan['addresses'][key if typ == 'weight' else node['slot']]
                 if merge > 1 and typ == 'round':
                     address += lease['rotation'][idx]*(h//64)*w*2
                 put(f'    RVT_CFGTR({tr},0,TEEW_E{bits},0,HW_ALIGN_LAYOUT,{address});')
                 put(f'    RVT_CFGTR_SHAPE({tr},1,{nr},1,{nc});')
-            src = [regs[tensor(v)] for v in node['args']]
+            src = [regs[tensor(v, turn)] for v in node['args']]
             if node['engine'] in ('load', 'store'):
                 if typ == 'write':
                     if merge > 1:
@@ -235,7 +278,9 @@ def _source(plan, entry, domain):
                     g, p, nr, nc, stride = 32, f'x+2*((m+{a})*{depth}+{b})', h, step, depth
                 else:
                     g, p, nr, nc, stride = 33, f'b+2*((n+{a})*{depth}+{b})', w, step, depth
-                total = (height if g != 33 else width)*stride
+                    if policy and turn % policy['versions']:
+                        g = 35
+                total = (width if typ == 'weight' else height)*stride
                 put(f'    RVT_CFGGR({g},0,TEEW_E16,0,FREE_LAYOUT,{p});')
                 put(f'    RVT_CFGGR_SHAPE({g},1,{nr},1,{nc});')
                 put(f'    RVT_GR_STRIDE({g},FREE_LAYOUT,{total},{stride},{stride},1);')

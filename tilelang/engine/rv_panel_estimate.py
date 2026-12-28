@@ -13,6 +13,10 @@ from .rv_stream_plan import require
 def project(graph, rank):
     """Collapse a rectangular output group to a single consuming event."""
     verify_wave(graph)
+    if 'n_pipeline' in graph:
+        # The inter-iteration graph has already joined the source subregions.
+        yield from accesses(graph, rank)
+        return
     bundles = graph.get('output_leases', {}).get('bundles', [])
     sizes = {i: len(b['logical']) for b in bundles for i in b['logical']}
     last = {b['logical'][-1] for b in bundles}

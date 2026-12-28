@@ -111,3 +111,19 @@ class Iterations(unittest.TestCase):
         p['clusters'][2][1][2] += 256
         with self.assertRaises(ValueError):
             loops.iteration_events(p, 2, policy)
+
+    def test_cost_projection_is_physical(self):
+        estimate = import_module(pkg.__name__ + '.rv_panel_estimate')
+        p = example(5)
+        for anchor in (None, 4, 6, 8):
+            p['n_pipeline'] = loops.schedule_iterations(p, versions=2, after_nt=anchor)
+            trace = list(estimate.project(p, 1))
+            self.assertEqual(len(trace), 8+5*19)
+            self.assertEqual(sum(e['work'] for e in trace if e['role'] == 'Y'),
+                             1024*1280*2)
+            w = [e for e in trace if e['role'] == 'W']
+            self.assertEqual([e['base'] for e in w], [(5+i)*256*2048*2 for i in range(5)])
+            self.assertEqual(sum(e['engine'] == 'matrix' for e in trace[:w[1]['issue']]),
+                             anchor or 8)
+            self.assertEqual(sum(e['engine'] == 'store' for e in trace[:w[1]['issue']]),
+                             1 if anchor else 2)

@@ -16,7 +16,15 @@ from .rv_stream_plan import require
 def accesses(graph, rank):
     """Translate SSA accesses to pitched byte rectangles and address leases."""
     slots = graph.get('addresses', {})
-    for node in expand(graph, rank):
+    if 'n_pipeline' in graph:
+        from .rv_stream_iterations import iteration_events
+        events = iteration_events(graph, rank, graph['n_pipeline'])
+        for e in events:
+            e.update(role=graph['nodes'][e['template']]['role'], deps=e['inputs'],
+                     loop=e['epoch']*graph['loops'][1]+e['iteration'], id=e['template'])
+    else:
+        events = expand(graph, rank)
+    for node in events:
         kind, role = node['engine'], node['role']
         p = node['rect']
         nr, nc = (1, p[1]-p[0]) if len(p) == 2 else (p[1]-p[0], p[3]-p[2])
@@ -30,6 +38,8 @@ def accesses(graph, rank):
             node.update(base=origin*size, pitch=stride*size, row_bytes=nc*size, rows=nr)
             volume *= size
         address = slots.get(node.get('slot'))
+        if address is not None and node.get('part', 0):
+            address += node['part']*(nr//64)*nc*size
         yield dict(node, work=volume, address=address)
 
 
