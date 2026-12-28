@@ -1,0 +1,156 @@
+# Copyright (c) Tile-AI Corporation.
+# Licensed under the MIT License.
+"""Explicit rank-local panel iterations. This pass grants no execution rights.
+
+The insertion coordinate counts matrix issues in the current N iteration.
+At a wave boundary insert after its store drain. Otherwise insert immediately
+after the indicated matrix. This parameter is independent of SSA lookahead
+within a cluster. Only the raw weight producer is movable here.
+"""
+from .rv_stream_panels import expand
+from .rv_stream_plan import require
+from .rv_contracts import digest
+from .rv_stream_panel_check import verify_wave, verify_output_lease
+
+
+def _domain(plan):
+    verify_wave(plan)
+    if 'output_leases' in plan:
+        verify_output_lease(plan)
+    nodes = plan['nodes']
+    weights = [n for n in nodes if n['kind'] == 'weight']
+    require(plan['walk'] == 'row' and plan['keep'] == 'X' and plan['panel'] is None
+            and plan['cluster'][1] == 1 and plan['tile'][2] == plan['shape'][2]
+            and len(weights) == 1 and not weights[0]['outer'] and not weights[0]['args']
+            and all(n['role'] == 'X' for n in nodes if n['outer']),
+            'requires one full-K weight per N iteration, with invariant X')
+    require(plan['loops'][1] <= 128, 'bounded N expansion')
+    return weights[0]['id']
+
+
+def proposals(plan):
+    """Search coordinates only. Allocation and linked paths need separate checks."""
+    _domain(plan)
+    yield dict(versions=1, after_nt=None)
+    if plan['loops'][1] > 1:
+        yield dict(versions=2, after_nt=None)
+        for i in range(1, plan['cluster'][0]+1):
+            yield dict(versions=2, after_nt=i)
+
+
+def schedule_iterations(plan, *, versions, after_nt=None):
+    """Construct one relative M epoch, including the first and last iteration."""
+    weight = _domain(plan)
+    require(type(versions) is int and versions in (1, 2), 'W versions')
+    a = plan['cluster'][0]
+    require(after_nt is None or
+            (versions == 2 and type(after_nt) is int and 1 <= after_nt <= a),
+            'prefetch requires a distinct weight slot and a matrix anchor')
+    width = plan['loops'][1]
+    nodes = plan['nodes']
+    issues = plan.get('output_leases', {}).get('issues', plan['order'])
+    body = [i for i in issues if not nodes[i]['outer']]
+    matrix = [pos for pos, i in enumerate(body) if nodes[i]['engine'] == 'matrix']
+    require(len(matrix) == a and body.index(weight) < matrix[0], 'weight definition')
+    # Use physical store boundaries. Never split a store from its drain.
+    if after_nt is not None:
+        cut = matrix[after_nt-1]+1
+        if after_nt < a and after_nt % plan['waves']['size'] == 0:
+            cut = matrix[after_nt]
+            require(nodes[body[cut-1]]['engine'] == 'store', 'incomplete wave')
+    sequence = [[0, i] for i in issues if nodes[i]['outer']]
+    for j in range(width):
+        for pos, i in enumerate(body):
+            if i != weight or not j or after_nt is None:
+                sequence.append([j, i])
+            if after_nt is not None and pos+1 == cut and j+1 < width:
+                sequence.append([j+1, weight])
+    return dict(axis='N', distance=int(after_nt is not None), after_nt=after_nt,
+                versions=versions, weight=weight, period=versions, sequence=sequence)
+
+
+def slot(plan, node, iteration, versions):
+    """Local storage and subregion. The name alone never identifies a value."""
+    role = node['role']
+    i = node['id']
+    if role == 'acc':
+        h, w, _ = plan['tile']
+        return 'acc%d_%d' % (node['rect'][0]//h, node['rect'][2]//w), 0
+    if role == 'output':
+        lease = plan.get('output_leases')
+        if lease:
+            offset = lease['rotation'][i]
+            if lease['merge'] == 1:
+                return 'out'+str(offset), 0
+            return 'out', offset
+        return 'out', 0
+    if role == 'Y':
+        return 'Y', 0
+    version = iteration % versions if role == 'W' else 0
+    return role+str(i)+('_v'+str(version) if version else ''), 0
+
+
+def iteration_events(plan, rank, policy):
+    """Expand SSA for one rank and join physical writes without dropping readers.
+
+    Reuse edges require a later release boundary than the last logical reader.
+    Publication and release are obligations on the backend, not predictions.
+    """
+    expected = schedule_iterations(plan, versions=policy['versions'], after_nt=policy['after_nt'])
+    require(digest(expected) == digest(policy), 'unexpected iteration schedule')
+    width = plan['loops'][1]
+    events, values, latest = [], {}, {}
+    leases = {b['logical'][0]: b for b in plan.get('output_leases', {}).get('bundles', [])}
+    original = {(e['loop'], e['id']): e for e in expand(plan, rank)}
+    remap = {}
+    wait = -1
+    for epoch in range(plan['loops'][0]):
+        for j, idx in policy['sequence']:
+            loop = epoch*width+j
+            e = original[loop, idx]
+            key, part = slot(plan, e, j, policy['versions'])
+            merged = leases.get(idx)
+            ids = merged['logical'] if merged else [idx]
+            deps = [remap[v] for i in ids for v in original[loop, i]['deps']]
+            rect = list(e['rect'])
+            if merged:
+                rect[1] = rect[0]+merged['height']
+            issue = len(events)
+            loc = (key, part)
+            previous = latest.get(loc) if key != 'Y' else None
+            for v in deps:
+                producer = events[v]
+                require(latest[producer['slot'], producer['part']] == v, 'overwritten source')
+                producer['consumers'].append(issue)
+            rec = dict(rank=rank, epoch=epoch, iteration=j, template=idx,
+                       phase=('single' if width == 1 else 'startup' if not j else
+                              'drain' if j+1 == width else 'steady'),
+                       kind=e['kind'], engine=e['engine'], rect=rect, dtype=e['dtype'],
+                       logical=ids, inputs=deps, issue=issue, slot=key, part=part,
+                       version=j % policy['versions'] if e['role']=='W' else 0,
+                       generation=values.get(loc, 0), previous=previous,
+                       consumers=[], wait_before=wait, drain=e['engine']=='store')
+            events.append(rec)
+            if key != 'Y':
+                latest[loc] = issue
+                values[loc] = rec['generation']+1
+            for i in ids:
+                remap[original[loop, i]['issue']] = issue
+            if rec['drain']:
+                wait = issue
+    boundary = None
+    for e in reversed(events):
+        if e['drain']:
+            boundary = e['issue']
+        require(boundary is not None, 'missing drain')
+        e['completion_boundary'] = boundary
+    for e in events:
+        readers = e['consumers']
+        require(readers or e['drain'], 'unused value')
+        e['last_reader'] = max(readers, default=e['issue'])
+        e['release_boundary'] = events[e['last_reader']]['completion_boundary']
+        if e['previous'] is not None:
+            prior = events[e['previous']]
+            require(prior['release_boundary'] <= e['wait_before'], 'reuse before drain')
+        e['visibility_required_by'] = min(readers, default=None)
+    return events
