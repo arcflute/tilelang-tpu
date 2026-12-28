@@ -280,3 +280,16 @@ python3 -B -m unittest test_rv_panel_iterations test_rv_panel_iteration_decode \
 Run `test_rv_nt_iterations_integration.py` only through the isolated analysis
 bootstrap with the matching CPU compiler. Compare both generated sources,
 assignment IR, rank-local operands and drains. See the [iteration design](cross_iteration.md).
+
+## Physical panel projections
+
+From `testing/python/tpu`, run
+
+```sh
+python3 -B -m unittest test_rv_panel_physical test_rv_bank_policy \
+    test_rv_panel_cost test_rv_panel_estimate test_rv_panel_iteration_decode
+```
+
+Check the rolled and expanded issue streams with the same lease contract.
+Check explicit placement against the independent decoder before comparing
+command paths. See [Physical panel events](physical_panel_events.md).

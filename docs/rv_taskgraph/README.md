@@ -325,3 +325,6 @@ operand verifier, explicit partial sums, rectangular outputs and cost checks.
 
 See [Rank-local N iteration schedules](cross_iteration.md) for the bounded
 inter-iteration graph, packed storage, native lowering and operand checks.
+
+[Physical panel events](physical_panel_events.md) describes rectangle
+dependencies, body drains and the optional extra weight placement rule.
