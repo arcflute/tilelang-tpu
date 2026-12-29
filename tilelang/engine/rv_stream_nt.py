@@ -356,7 +356,7 @@ def _emit(plan,entry,domain):
     return '\n'.join(lines + _wrapper(entry))+'\n'
 
 
-def _preamble(entry, domain, cores):
+def _preamble(entry, domain, cores, *, guard_single=False):
     require(domain in ('model', 'board'), 'NT target')
     gate = ('!defined(USING_CMODEL) || !defined(__x86_64__) || !defined(kernel_EXPORTS) || '
             'defined(libkernel_EXPORTS) || defined(USING_PCIE)' if domain=='model' else
@@ -374,7 +374,7 @@ def _preamble(entry, domain, cores):
     put('#include "ppl_helper.h"\n#include "atomic_def.h"\n#include "rvt_api.h"')
     put(f'void {entry}_inner(global_addr_t x, global_addr_t b, global_addr_t y) {{')
     put('  rvt_cfg_lanemask(gdma_get_lane_mask());')
-    if cores>1:
+    if cores > 1 or guard_single:
         put('  unsigned r=tpu_workitem_index();')
         put(f'  if (r>={cores} || tpu_workitem_num()!={cores}) return;')
     else:
