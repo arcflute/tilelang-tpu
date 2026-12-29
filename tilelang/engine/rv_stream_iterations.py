@@ -83,10 +83,27 @@ def schedule_iterations(plan, *, versions, after_nt=None, tail_window=None):
         # In steady state a prefetched W still waits for its old slot's
         # consumer drain. The first NT can therefore precede that drain.
         require(type(tail_window) is bool and versions == 2 and width >= 2
-                and plan['cache'] == 'dequant' and a > 1 and after_nt in (None, 1)
+                and plan['cache'] == 'dequant' and a > 1
+                and (after_nt in (None, 1) or (not tail_window and after_nt == a))
                 and plan['output_leases']['merge'] == a
                 and matrix == list(range(1, a+1)), 'unsupported head carry')
         extra['tail_window'] = tail_window
+        if after_nt == a:
+            # A spare accumulator is still reserved. Insert a new W generation
+            # after the last reader, without pulling the new NT across the drain.
+            require(body[0] == weight and nodes[body[a+1]]['engine'] == 'vector'
+                    and nodes[body[-1]]['engine'] == 'store', 'late load template')
+            for j in range(width):
+                last = sequence.index([j, body[a]])
+                drain = sequence.index([j, body[-1]])
+                require(last < drain, 'commit after all products')
+                if j+1 < width:
+                    require(sequence[last+1] == [j+1, weight]
+                            and sequence[last+2] == [j, body[a+1]]
+                            and sequence[drain+1] == [j+1, body[1]], 'late load boundary')
+                    if j:
+                        require(sequence.index([j-1, body[-1]]) < last+1,
+                                'weight reuse before drain')
         if tail_window:
             require(body[0] == weight and body[-1] != weight, 'carry template')
             sequence = [[0, i] for i in issues if nodes[i]['outer']]

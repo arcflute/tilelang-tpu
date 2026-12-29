@@ -335,7 +335,7 @@ def _intervals(events, trace, launch):
                 rollover_delay=max(reuse, default=None), turns=len(starts))
 
 
-def evaluate(panels, scenarios, *, beam=32, max_proposals=4096, linked=None):
+def evaluate(panels, scenarios, *, beam=32, max_proposals=4096, linked=None, profiles=None):
     """Evaluate complete physical paths before or after placement.
 
     Each input is a (lowering options, panel) pair. A link reader, when
@@ -354,7 +354,12 @@ def evaluate(panels, scenarios, *, beam=32, max_proposals=4096, linked=None):
             rejected.append(dict(options=option, reason=str(exc)))
             continue
         feasible.append((option, graphs))
-    picked = nominate(feasible, scenarios, beam, max_proposals=max_proposals)
+    if profiles is None:
+        picked = nominate(feasible, scenarios, beam, max_proposals=max_proposals)
+    else:
+        from .rv_stream_queue import select
+        require(max_proposals <= 4096, 'queue proposal limit')
+        picked = select(feasible, profiles, beam)
     return dict(attempts=len(feasible)+len(rejected), rejected=rejected, selected=picked,
                 truncated=len(incoming) > max_proposals, allocation_verified=False)
 
@@ -390,7 +395,7 @@ def reduction_window(plan, after):
 
 
 def explore(op, shape, ranks, tiles, scenarios, *, groups=None, cluster_sizes=(4,),
-            capacity=None, beam=32, max_proposals=4096):
+            capacity=None, beam=32, max_proposals=4096, profiles=None):
     """Generate bounded candidates for the experimental NT and typed emitters.
 
     The capacity argument is an optional preallocation rejection filter.
@@ -469,6 +474,6 @@ def explore(op, shape, ranks, tiles, scenarios, *, groups=None, cluster_sizes=(4
                 except ValueError as exc:
                     rejected.append(dict(tile=tile, groups=grid, cluster=a, merge=merge,
                                          placement=placement, reason=str(exc)))
-    result = evaluate(generate(), scenarios, beam=beam, max_proposals=max_proposals)
+    result = evaluate(generate(), scenarios, beam=beam, max_proposals=max_proposals, profiles=profiles)
     result.update(invalid=rejected)
     return result
