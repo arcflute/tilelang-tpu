@@ -308,3 +308,7 @@ Retain a default-path comparison. Check real placements and both decoded
 operand streams separately before interpreting any cost estimate. Follow
 the [resource binding notes](resource_binding.md) for feedback attempts,
 configuration histories and calibration scope.
+
+## Queue model regression
+
+Run the two [standalone examples](queue_scheduling.md) from the checkout root. Include `test_rv_queue`, `test_rv_queue_typed`, `test_rv_queue_cuts`, `test_rv_queue_panels` and `test_rv_observable_probe` in the isolated CPU suite.
