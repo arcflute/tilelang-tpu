@@ -217,6 +217,10 @@ def lower(full, spec, entry, *, bank_gap=()):
                 args = ['tl.tpu.gemm', *src[:2], region(buf, 3 if kind == 'acc' else 2),
                         0, 1, *e['shape'], e['k'], tir.const(kind == 'acc', 'bool')]
         stmts.append(tir.Evaluate(tir.call_extern('handle', *args)))
+    if spec.get('stagger'):
+        head = tir.IfThenElse(rank % 2 == 0, tir.SeqStmt(stmts[:2]),
+                              tir.SeqStmt(stmts[1::-1]))
+        stmts = [head, *stmts[2:]]
     body = tir.For(rank, 0, spec['ranks'], 0, tir.SeqStmt(stmts))
     for buf in reversed(list(local.values())):
         body = tir.Allocate(buf.data, buf.dtype, buf.shape, tir.const(True, 'bool'),
@@ -258,7 +262,14 @@ def emit(spec, entry, domain):
     require(re.fullmatch('[a-z][a-z0-9]{3,20}', entry) and
             spec['execution_allowed'] is False and spec['schema'] == 2, 'bounded test only')
     lines = _preamble(entry, domain, spec['ranks'], guard_single=True)
-    for e in spec['events']:
+    head = len(lines)
+    for i, e in enumerate(spec['events']):
+        if i == 1:
+            split = len(lines)
+        if i == 2 and spec.get('stagger'):
+            first, second = lines[head:split], lines[split:]
+            lines[head:] = ['  if ((r & 1) == 0) {', *first, *second,
+                            '  } else {', *second, *first, '  }']
         kind = e['op']
         if kind == 'wait':
             lines.append('  rvt_sync_i(0xdeadbeef, 0);')
@@ -316,7 +327,15 @@ def validate(spec):
             else:
                 require(k in ('nt', 'acc'), 'unknown computation')
                 p.nt(name, src[0], src[1], k == 'acc', tr=e['tr'])
-    require(digest(p.finish()) == digest(spec) and max(p.finish()['elements']) < 2**30,
+    result = p.finish()
+    if spec.get('stagger'):
+        first, second = spec['events'][:2]
+        require(spec['stagger'] is True and spec['ranks'] == 4 and
+                first['op'] == second['op'] == 'read' and
+                all(first[k] != second[k] for k in ('slot', 'arg', 'tr', 'gr')),
+                'independent initial panel loads required')
+        result['stagger'] = True
+    require(digest(result) == digest(spec) and max(p.finish()['elements']) < 2**30,
             'version, witness or size drift')
 
 
@@ -392,7 +411,7 @@ def directions(reverse):
     return p.finish()
 
 
-def partition(kind, tasks, ranks):
+def partition(kind, tasks, ranks, *, stagger=False):
     """Contiguous rank ownership. All per-task offsets advance together."""
     p = Burst(ranks)
     require(kind in ('dma', 'matrix', 'both') and type(tasks) is int
@@ -414,4 +433,9 @@ def partition(kind, tasks, ranks):
             if kind == 'both':
                 p.store('d')
         p.wait()
-    return p.finish()
+    spec = p.finish()
+    require(type(stagger) is bool, 'stagger')
+    if stagger:
+        spec['stagger'] = True
+        validate(spec)
+    return spec
