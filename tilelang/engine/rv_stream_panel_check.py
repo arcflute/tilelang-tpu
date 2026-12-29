@@ -284,12 +284,15 @@ def verify_wave(graph):
         require(previous < position[group[0]], 'too many live final accumulators')
         stagger = policy.get('stagger', False)
         require(type(stagger) is bool and (not stagger or size > 1), 'epilogue distance')
+        lag = policy.get('tail_distance', 1 if stagger else size-1)
+        require(type(lag) is int and 0 <= lag < size and
+                (not stagger or 'tail_distance' not in policy), 'invalid tail placement')
         for j, i in enumerate(group):
             first = min(position[x] for x in nodes[i]['users'])
-            barrier = group[min(j+1, len(group)-1)] if stagger else group[-1]
+            barrier = group[min(j+lag, len(group)-1)]
             require(first > position[barrier], 'premature epilogue')
-            if stagger and j+2 < len(group):
-                require(position[writes[start+j]] < position[group[j+2]], 'late epilogue')
+            if j+lag+1 < len(group):
+                require(position[writes[start+j]] < position[group[j+lag+1]], 'late epilogue')
         previous = position[writes[min(stop, len(writes))-1]]
     if 'output_leases' in graph:
         info = graph['output_leases']

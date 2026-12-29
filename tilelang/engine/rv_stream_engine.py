@@ -7,7 +7,8 @@ from .rv_stream_plan import require
 from .rv_contracts import digest
 
 
-def prepare(graph, *, fetch_after=None, prepare_before_store=False, distance=1):
+def prepare(graph, *, fetch_after=None, prepare_before_store=False, distance=1,
+            scale_after=None, dequant_after=None):
     """Schedule a producer slice between current compute and output.
 
     Arguments are physical matrix ordinals within an N iteration. Tensor names
@@ -29,6 +30,16 @@ def prepare(graph, *, fetch_after=None, prepare_before_store=False, distance=1):
     inputs = [i for i in body if nodes[i]['engine'] == 'load']
     require(len(nt) == a and len(inputs) > 0 and
             all(not nodes[i]['args'] for i in inputs), 'producer domain')
+    split = scale_after is not None or dequant_after is not None
+    if split:
+        require(len(inputs) == 2 and type(fetch_after) is int and
+                [nodes[i]['role'] for i in inputs] == ['W', 'scale'],
+                'independent raw and scale pair')
+        require(type(scale_after) is int and fetch_after <= scale_after <= a,
+                'scale position')
+        require(dequant_after is None or (prepare_before_store and
+                type(dequant_after) is int and scale_after <= dequant_after <= a),
+                'early result without both producers')
     first = body.index(nt[0])
     prefix = body[:first]
     require(set(inputs) <= set(prefix) and all(nodes[i]['engine'] != 'store' for i in prefix)
@@ -47,17 +58,26 @@ def prepare(graph, *, fetch_after=None, prepare_before_store=False, distance=1):
             emit(j, i)
         for pos, i in enumerate(nt, 1):
             emit(j, i)
-            if pos == fetch_after and j+1 < width:
-                for n in inputs:
-                    emit(j+1, n)
+            if j+1 < width:
+                if pos == fetch_after:
+                    for n in inputs[:1] if split else inputs:
+                        emit(j+1, n)
+                if pos == scale_after:
+                    emit(j+1, inputs[1])
+                if pos == dequant_after:
+                    for n in prefix:
+                        emit(j+1, n)
         if prepare_before_store and j+1 < width:
             for n in prefix:
                 emit(j+1, n)
         for n in body[first+a:]:
             emit(j, n)
     require(len(order) == len(issues) + (width-1)*len(body), 'epoch cardinality')
-    return dict(schema=1, fetch_after=fetch_after, prepare_before_store=prepare_before_store,
-                distance=distance, sequence=order, requires_backend_check=True)
+    result = dict(schema=1, fetch_after=fetch_after, prepare_before_store=prepare_before_store,
+                  distance=distance, sequence=order, requires_backend_check=True)
+    if split:
+        result.update(schema=2, scale_after=scale_after, dequant_after=dequant_after)
+    return result
 
 
 def windows(graph):
