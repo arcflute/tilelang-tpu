@@ -58,3 +58,15 @@ class CutTests(unittest.TestCase):
                              lower('bias_silu', tail_distance=d)[1])
         with self.assertRaises(ValueError):
             lower('bias_silu', stagger=True, tail_distance=1)
+
+    def test_replay_split_in_cost_graph(self):
+        engine = import_module(pkg.__name__ + '.rv_stream_engine')
+        p, _ = lower(window=dict(fetch_after=1, scale_after=2, dequant_after=3,
+                                 prepare_before_store=True))
+        rows = engine.physical(p, 0)
+        self.assertEqual([[e['iteration'], e['id']] for e in rows],
+                         p['engine_window']['sequence'])
+        engine.task_graph(p, 0)
+        p['engine_window']['scale_after'] = 3
+        with self.assertRaises(ValueError):
+            engine.physical(p, 0)

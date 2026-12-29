@@ -106,6 +106,9 @@ def physical(graph, rank):
     if not spec:
         return rows
     args = {k: spec[k] for k in ('fetch_after', 'prepare_before_store', 'distance')}
+    if spec.get('schema') == 2:
+        require('scale_after' in spec and 'dequant_after' in spec, 'missing split cuts')
+        args.update(scale_after=spec['scale_after'], dequant_after=spec['dequant_after'])
     require(prepare(graph, **args) == spec, 'changed issue window')
     old = {(r['loop'], r['id']): r for r in rows}
     width = graph['loops'][1]
