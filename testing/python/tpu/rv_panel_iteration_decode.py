@@ -14,7 +14,7 @@ def check(ok, msg):
         raise ValueError(msg)
 
 
-def layout(problem, addresses, shape, tile, cluster, merge, versions, *, weight_layout='compact', binding=None, reload=False):
+def layout(problem, addresses, shape, tile, cluster, merge, versions, *, weight_layout='compact', binding=None, reload=False, tail_window=None):
     h, w, k = tile
     a, b = cluster
     check(k == shape[2] and b == 1 and a % merge == 0 and merge in (2, 4)
@@ -37,6 +37,10 @@ def layout(problem, addresses, shape, tile, cluster, merge, versions, *, weight_
     expected = dict.fromkeys(keys, h//64*k*2)
     expected.update(dict.fromkeys(weights, w//64*k*2))
     expected.update(dict.fromkeys(acc, length*2))
+    if tail_window is not None:
+        check(type(tail_window) is bool and not reload and versions == 2
+              and binding == dict(tr=1, gr=1, local=1) and a == merge, 'carry domain')
+        expected['acc0_0_v1'] = length*2
     expected['out'] = length*merge
     check(expected == sizes, 'local byte counts')
     # The packed control appends only the additional weight version.
@@ -51,6 +55,8 @@ def layout(problem, addresses, shape, tile, cluster, merge, versions, *, weight_
     # may have the same size as an accumulator.
     original = [*keys, weights[0], *acc[:merge], 'out', *acc[merge:]]
     packed = sorted(original, key=lambda name: -sizes[name])
+    if tail_window is not None:
+        packed.append('acc0_0_v1')
     if binding is not None:
         check(type(binding) is dict and set(binding) == {'local', 'tr', 'gr'} and
               all(type(x) is int and x in range(3) for x in binding.values())
@@ -70,7 +76,7 @@ def layout(problem, addresses, shape, tile, cluster, merge, versions, *, weight_
 
 
 def recover(calls, rank, shape, tile, grid, cluster, merge, addresses, problem,
-            versions, bases, *, weight_layout='compact', binding=None, reload=False):
+            versions, bases, *, weight_layout='compact', binding=None, reload=False, tail_window=None):
     """Validate a complete rank, inferring W coordinates from the GR operands."""
     m, n, k = shape
     h, w, _ = tile
@@ -80,7 +86,7 @@ def recover(calls, rank, shape, tile, grid, cluster, merge, addresses, problem,
           m % (gm*a*h) == n % (gn*w) == 0, 'rank domain')
     epochs, width = m//(gm*a*h), n//(gn*w)
     xkeys, wkeys, acc, _ = layout(problem, addresses, shape, tile, cluster, merge, versions,
-                                        weight_layout=weight_layout, binding=binding, reload=reload)
+                                        weight_layout=weight_layout, binding=binding, reload=reload, tail_window=tail_window)
     lengths = (m*k, n*k, m*n)
     spans = sorted((lo, lo+size*2) for lo, size in zip(bases, lengths))
     check(len(spans) == 3 and all(lo % 64 == 0 and 0 <= lo < hi <= 2**48
@@ -89,6 +95,8 @@ def recover(calls, rank, shape, tile, grid, cluster, merge, addresses, problem,
     # The original descriptor order is part of the control. The extra
     # weight gets its own GR and the next free TR before the join register.
     serial = [*xkeys, wkeys[0], *acc[:merge], *range(merge), *acc[merge:], *wkeys[1:]]
+    if tail_window is not None:
+        serial.append('acc0_0_v1')
     check(len(serial) <= 23, 'tensor register pressure')
     tr = {key: 8+i for i, key in enumerate(serial)}
     tr['out'] = 31
@@ -200,6 +208,23 @@ def recover(calls, rank, shape, tile, grid, cluster, merge, addresses, problem,
             record('weight', j, left+j*w, 0, [], key, [g, tr[key]], off)
             issued += 1
 
+        def destination(j, r):
+            if tail_window is not None and j % 2 and not r:
+                return 'acc0_0_v1'
+            return acc[r]
+
+        def matrix(j, r):
+            nonlocal nt
+            x, b, d = xkeys[r], wkeys[r if reload else j % versions], destination(j, r)
+            check(b in current and events[current[b]]['iteration'] == j
+                  and events[current[b]]['epoch'] == epoch, 'stale or missing W')
+            configure(d, h, w, 32)
+            take('cfg_quant', 0)
+            take('cfg_satu', 0, 0)
+            take('fmm2_nt', tr[d], tr[x], tr[b], 0, 0, 0)
+            record('overwrite_nt', j, top+r*h, left+j*w, [x, b], d, [tr[x], tr[b], tr[d]])
+            nt += 1
+
         for j in range(width):
             col = left+j*w
             if reload:
@@ -218,20 +243,15 @@ def recover(calls, rank, shape, tile, grid, cluster, merge, addresses, problem,
                 for r in range(start, start+merge):
                     if not reload:
                         load()
-                    x, b, d = xkeys[r], wkeys[r if reload else j % versions], acc[r]
-                    check(b in current and events[current[b]]['iteration'] == j
-                          and events[current[b]]['epoch'] == epoch, 'stale or missing W')
-                    configure(d, h, w, 32)
-                    take('cfg_quant', 0)
-                    take('cfg_satu', 0, 0)
-                    take('fmm2_nt', tr[d], tr[x], tr[b], 0, 0, 0)
-                    record('overwrite_nt', j, top+r*h, col, [x, b], d, [tr[x], tr[b], tr[d]])
-                    nt += 1
+                    if not (tail_window and j and r == 0):
+                        matrix(j, r)
                 if not reload:
                     load()
+                if tail_window and j+1 < width:
+                    matrix(j+1, 0)
                 for v in range(merge):
                     r = start+v
-                    d = acc[r]
+                    d = destination(j, r)
                     if not start:
                         configure(v, h, w)
                     take('cfg_satu', 0, 1)
@@ -260,12 +280,12 @@ def recover(calls, rank, shape, tile, grid, cluster, merge, addresses, problem,
     return events, positions
 
 
-def validate_cut(positions, cluster_m, merge, after_nt):
+def validate_cut(positions, cluster_m, merge, after_nt, tail_window=None):
     """Bind an independently frozen policy after recovery, including the drains."""
     for _, j, nt, cvt, stores in positions:
         if not j or after_nt is None:
             expected = j*cluster_m
-            completed = expected
+            completed = expected - (merge if tail_window and j else 0)
         else:
             expected = (j-1)*cluster_m+after_nt
             completed = expected//merge*merge

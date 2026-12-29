@@ -9,7 +9,7 @@ from .rv_stream_typed import operands
 
 
 def lower_panels(op, name, shape, tile, ranks, groups, *, pipeline=False, wave=None, ahead=0, merge=1,
-                 stagger=False, **policy):
+                 stagger=False, window=None, **policy):
     require(re.fullmatch('[a-z][a-z0-9]{3,12}', name) and type(pipeline) is bool, 'program')
     m, n, k = shape
     h, w, step = tile
@@ -25,6 +25,11 @@ def lower_panels(op, name, shape, tile, ranks, groups, *, pipeline=False, wave=N
     stores = output_leases(g, merge, merge)
     if merge > 1:
         g.update(output_leases=stores, join_source='typed-subview')
+    if window is not None:
+        from .rv_stream_engine import prepare
+        require(not pipeline and type(window) is dict and g.get('assembly') != 'strips',
+                'explicit order requires unrolled tensors')
+        g['engine_window'] = prepare(g, **window)
     abi = operands('bias_silu' if op == 'bias' else op, m, n, k)
     g.update(entry=name, pipeline=pipeline, abi=abi)
     types = {t['name']: t['dtype'] for t in abi}
@@ -69,29 +74,35 @@ def lower_panels(op, name, shape, tile, ranks, groups, *, pipeline=False, wave=N
     allocated = set()
     for level, (var, bound, coord, formula) in enumerate(axes):
         length = (g['panel'] if level else 1) if g['panel'] else bound
+        unroll = window is not None and level == 1
+        if unroll:
+            length = 1
         emit(f'  for (int {var}=0; {var}<{length}; ++{var}) {{')
         if pipeline and level:
             emit('  ppl::enable_pipeline();')
         emit(f'  int {coord} = {formula};')
-        for idx in stores['issues']:
+        order = g['engine_window']['sequence'] if unroll else ((0, i) for i in stores['issues'])
+        for turn, idx in order:
             item = g['nodes'][idx]
             if item['outer'] != (level == 0):
                 continue
-            v = f't{idx}'
-            dim, off = f'd{idx}', f'o{idx}'
+            token = f'{idx}_{turn}' if unroll else str(idx)
+            column = f'(n+{turn*w*b})' if unroll else 'n'
+            v = f't{token}'
+            dim, off = f'd{token}', f'o{token}'
             kind, dtype, rect = item['kind'], item['dtype'], item['rect']
-            args = [values[r] for r in item['args']]
+            args = [values[0 if g['nodes'][r]['outer'] else turn, r] for r in item['args']]
             if item['engine'] == 'load':
                 key = item['role'].lower()
                 if key == 'scale':
                     size = [rect[1]-rect[0], 1, rect[3]-rect[2], 1]
-                    base = [f'n/128+{rect[0]}', 0, rect[2], 0]
+                    base = [f'{column}/128+{rect[0]}', 0, rect[2], 0]
                 elif key == 'bias':
                     size = [1, 1, 1, w]
-                    base = [0, 0, 0, f'n+{rect[0]}']
+                    base = [0, 0, 0, f'{column}+{rect[0]}']
                 else:
                     size = [1, rect[1]-rect[0], 1, rect[3]-rect[2]]
-                    base = [0, ('m' if key == 'x' else 'n')+f'+{rect[0]}', 0, rect[2]]
+                    base = [0, ('m' if key == 'x' else column)+f'+{rect[0]}', 0, rect[2]]
                 vector(dim, size)
                 vector(off, base)
                 emit(f'  auto {v} = make_tensor<{types[key]}>({dim}, {dim});')
@@ -105,7 +116,7 @@ def lower_panels(op, name, shape, tile, ranks, groups, *, pipeline=False, wave=N
                 emit(f'  tiu::fmm2({v}, {args[0]}, {args[1]}, false, true, false, false, '
                      f'{str(update).lower()}, DT_FP32);')
             elif kind == 'write':
-                vector(off, [0, f'm+{rect[0]}', 0, f'n+{rect[2]}'])
+                vector(off, [0, f'm+{rect[0]}', 0, f'{column}+{rect[2]}'])
                 if merge > 1:
                     emit(f'  dma::store(g_y.sub_view(joined, {off}), {group_buffer});')
                 else:
@@ -125,7 +136,7 @@ def lower_panels(op, name, shape, tile, ranks, groups, *, pipeline=False, wave=N
                 if kind == 'round' and merge > 1:
                     offset = stores['rotation'][idx]
                     if offset == 0:
-                        group_buffer = f'bundle{idx}'
+                        group_buffer = f'bundle{token}'
                         emit(f'  auto {group_buffer} = make_tensor<{dtype}>(joined, joined);')
                     vector(off, [0, h*offset, 0, 0])
                     v = f'{group_buffer}.sub_view(dst, {off})'
@@ -144,7 +155,7 @@ def lower_panels(op, name, shape, tile, ranks, groups, *, pipeline=False, wave=N
                 if kind in ('convert', 'round', 'broadcast_bias'):
                     emit(f'  tiu::cast({v}, {args[0]}, RM_HALF_TO_EVEN);')
                 elif kind == 'dequant' and mode == 'vector':
-                    shape, scale = 'groups'+str(idx), 'factors'+str(idx)
+                    shape, scale = 'groups'+token, 'factors'+token
                     vector(shape, [w//128, 128, step//128, 128])
                     vector(scale, [w//128, 1, step//128, 1])
                     emit(f'  tiu::fmul({v}.view({shape}), {args[0]}.view({shape}), '
@@ -153,12 +164,12 @@ def lower_panels(op, name, shape, tile, ranks, groups, *, pipeline=False, wave=N
                     fun = 'fmul' if kind == 'dequant' else 'fadd'
                     emit(f'  tiu::{fun}({v}, {args[0]}, {args[1]});')
                 elif kind == 'silu':
-                    emit(f'  auto gate{idx} = make_tensor<fp32>(dst, dst);')
-                    emit(f'  sigmoid_fp32(gate{idx}, {args[0]}, &dst, &dst);')
-                    emit(f'  tiu::fmul({v}, {args[0]}, gate{idx});')
+                    emit(f'  auto gate{token} = make_tensor<fp32>(dst, dst);')
+                    emit(f'  sigmoid_fp32(gate{token}, {args[0]}, &dst, &dst);')
+                    emit(f'  tiu::fmul({v}, {args[0]}, gate{token});')
                 else:
                     raise ValueError(kind)
-            values[idx] = v
+            values[turn, idx] = v
     parts += ['  }', '  }', '}']
     return g, '\n'.join(parts)+'\n'
 

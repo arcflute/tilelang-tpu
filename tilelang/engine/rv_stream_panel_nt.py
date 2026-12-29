@@ -10,7 +10,7 @@ from .rv_contracts import digest
 
 def materialize(full, ops, roles, shape, tile, cores, *, groups, cluster=(1, 1), keep='X',
                 order='row', prefix=None, layout=0, defer=False, slots_out=1, merge=1, wave=None, ahead=0,
-                n_pipeline=None, weight_layout='compact', binding=None, direct=False, cache='dequant'):
+                n_pipeline=None, weight_layout='compact', binding=None, direct=False, cache='dequant', k_after=None):
     from tvm import tir, ir, transform
     from .phase import AssignTPUAddresses
     from .rv_shadow_storage import _problem
@@ -27,6 +27,11 @@ def materialize(full, ops, roles, shape, tile, cores, *, groups, cluster=(1, 1),
         arrange(plan, wave, ahead)
     else:
         require(type(ahead) is int and ahead == 0, 'missing wave')
+    if k_after is not None:
+        from .rv_stream_engine import reduction_window
+        require(n_pipeline is None and slots_out == merge == cluster[0], 'joined K window')
+        plan['k_window'] = reduction_window(plan, k_after)
+        plan['order'] = plan['k_window']['order']
     lease = output_leases(plan, slots_out, merge)
     if slots_out > 1:
         plan['output_leases'] = lease
@@ -36,6 +41,8 @@ def materialize(full, ops, roles, shape, tile, cores, *, groups, cluster=(1, 1),
         require(wave is not None and slots_out == merge == wave and merge > 1
                 and layout == 2 and type(n_pipeline) is dict, 'N pipeline rectangle')
         plan['n_pipeline'] = policy = schedule_iterations(plan, **n_pipeline)
+        if 'tail_window' in policy:
+            require(binding == dict(local=1, tr=1, gr=1), 'carry requires independent W resources')
         for rank in range(cores):
             iteration_events(plan, rank, policy)
     require(weight_layout in ('compact', 'separate_bank'), 'weight placement policy')
@@ -146,6 +153,8 @@ def materialize(full, ops, roles, shape, tile, cores, *, groups, cluster=(1, 1),
         extras = [slot(plan, n, 0, 1)[0] for n in plan['nodes']
                   if n['kind'] == 'weight' and n['id'] != policy['weight']]
         placement.sort(key=lambda buf: '_v' in buf['name'] or buf['name'] in extras)
+        if 'tail_window' in policy:
+            placement.sort(key=lambda buf: buf['name'].startswith('W') and '_v' in buf['name'])
     for item in placement:
         name = item['name']
         height, extent = map(int, slots[name].shape)
@@ -267,7 +276,7 @@ def _source(plan, entry, domain, epoch=None):
 
     def tensor(idx, turn=0):
         n = plan['nodes'][idx]
-        if policy and n['kind'] == 'weight':
+        if policy and (n['kind'] == 'weight' or 'tail_window' in policy and n['role'] == 'acc'):
             return slot(plan, n, turn, policy['versions'])[0]
         key = n['slot']
         if merge > 1 and n['kind'] == 'round':
@@ -321,7 +330,7 @@ def _source(plan, entry, domain, epoch=None):
                 defines.append(tr)
                 bits = 32 if key.startswith('acc') else 16
                 nr, nc = (w, step) if key[0] == 'W' else (h, step) if key[0] == 'X' else (h, w)
-                address = plan['addresses'][key if typ == 'weight' else node['slot']]
+                address = plan['addresses'][key if typ == 'weight' or node['role'] == 'acc' else node['slot']]
                 if merge > 1 and typ == 'round':
                     address += lease['rotation'][idx]*(h//64)*w*2
                 put(f'    RVT_CFGTR({tr},0,TEEW_E{bits},0,HW_ALIGN_LAYOUT,{address});')
@@ -342,6 +351,8 @@ def _source(plan, entry, domain, epoch=None):
                     g, p, nr, nc, stride = 33, f'b+2*((n+{a})*{depth}+{b})', w, step, depth
                     if binding:
                         g += 2*choice(binding['gr'], turn)
+                    elif idx == plan.get('k_window', {}).get('second'):
+                        g = 35
                     elif policy and turn % policy['versions']:
                         g = 35
                 # Replicas read exactly the same immutable GR definition.

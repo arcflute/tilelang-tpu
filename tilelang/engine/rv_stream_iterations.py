@@ -48,7 +48,7 @@ def proposals(plan):
             yield dict(versions=2, after_nt=i)
 
 
-def schedule_iterations(plan, *, versions, after_nt=None):
+def schedule_iterations(plan, *, versions, after_nt=None, tail_window=None):
     """Construct one relative M epoch, including the first and last iteration."""
     weight = _domain(plan)
     require(type(versions) is int and versions in (1, 2), 'W versions')
@@ -77,7 +77,31 @@ def schedule_iterations(plan, *, versions, after_nt=None):
                 sequence.append([j, i])
             if after_nt is not None and pos+1 == cut and j+1 < width:
                 sequence.append([j+1, weight])
-    return dict(axis='N', distance=int(after_nt is not None), after_nt=after_nt,
+    extra = {}
+    if tail_window is not None:
+        # Carry exactly one head accumulator across a previous epilogue.
+        # In steady state a prefetched W still waits for its old slot's
+        # consumer drain. The first NT can therefore precede that drain.
+        require(type(tail_window) is bool and versions == 2 and width >= 2
+                and plan['cache'] == 'dequant' and a > 1 and after_nt in (None, 1)
+                and plan['output_leases']['merge'] == a
+                and matrix == list(range(1, a+1)), 'unsupported head carry')
+        extra['tail_window'] = tail_window
+        if tail_window:
+            require(body[0] == weight and body[-1] != weight, 'carry template')
+            sequence = [[0, i] for i in issues if nodes[i]['outer']]
+            for j in range(width):
+                if not j:
+                    sequence.extend([[j, weight], [j, body[1]]])
+                if j+1 < width and after_nt == 1:
+                    sequence.append([j+1, weight])
+                sequence.extend([j, i] for i in body[2:a+1])
+                if j+1 < width:
+                    if after_nt is None:
+                        sequence.append([j+1, weight])
+                    sequence.append([j+1, body[1]])
+                sequence.extend([j, i] for i in body[a+1:])
+    return dict(axis='N', distance=int(after_nt is not None), after_nt=after_nt, **extra,
                 versions=versions, weight=weight, period=versions, sequence=sequence)
 
 
@@ -87,7 +111,10 @@ def slot(plan, node, iteration, versions):
     i = node['id']
     if role == 'acc':
         h, w, _ = plan['tile']
-        return 'acc%d_%d' % (node['rect'][0]//h, node['rect'][2]//w), 0
+        name = 'acc%d_%d' % (node['rect'][0]//h, node['rect'][2]//w)
+        if 'tail_window' in plan.get('n_pipeline', {}) and name == 'acc0_0' and iteration % 2:
+            name += '_v1'
+        return name, 0
     if role == 'output':
         lease = plan.get('output_leases')
         if lease:
@@ -109,7 +136,8 @@ def iteration_events(plan, rank, policy):
     Publication and release are obligations on the backend, not predictions.
     """
     require(len(policy['sequence'])*plan['loops'][0] <= 65536, 'bounded event expansion')
-    expected = schedule_iterations(plan, versions=policy['versions'], after_nt=policy['after_nt'])
+    expected = schedule_iterations(plan, versions=policy['versions'], after_nt=policy['after_nt'],
+                                   tail_window=policy.get('tail_window'))
     require(digest(expected) == digest(policy), 'unexpected iteration schedule')
     width = plan['loops'][1]
     events, values, latest = [], {}, {}

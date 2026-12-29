@@ -332,3 +332,5 @@ dependencies, body drains and the optional extra weight placement rule.
 [Weight storage and descriptor lifetimes](resource_binding.md) describes
 independent resource choices, native replay and validation of grouped
 and staggered panel plans.
+
+[Finite engine windows](engine_timeline.md) covers preparation, carried matrix results, split reductions and conditional resource estimates.
