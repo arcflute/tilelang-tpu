@@ -31,7 +31,7 @@ def parts(g):
             and len([i for i in prep if nodes[i]['kind'] == 'weight']) == 1
             and all(nodes[i]['engine'] == 'matrix' for i in spine[:a])
             and all(nodes[i]['engine'] in ('vector', 'store') for i in spine[a:])
-            and (a == 1 or g['output_leases']['merge'] == a), 'unsupported window')
+            and (g['op'] != 'gemm' or a == 1 or g['output_leases']['merge'] == a), 'unsupported window')
     return outer, prep, spine
 
 
@@ -88,8 +88,9 @@ def window(g, *, placement=None):
             node = nodes[i]
             kind = 'vector' if node['kind'] == 'broadcast' else node['engine']
             args = node['args']
-            if kind == 'store':
-                args = [v for v in spine if nodes[v]['kind'] == 'round']
+            if kind == 'store' and merge > 1:
+                args = next(b['sources'] for b in g['output_leases']['bundles']
+                            if b['logical'][0] == i)
                 require(len(args) == merge, 'incomplete rectangle')
             edges = [('value', action_id[0 if p in outer else j, p]) for p in args]
             if not j or i in spine:

@@ -93,3 +93,22 @@ class Ready(unittest.TestCase):
         for seed in range(32):
             random.Random(seed).shuffle(v)
             self.assertEqual(gr.shortlist(v, 12), ref)
+
+    def test_unjoined_stores(self):
+        for op in ('w8a16', 'bias_silu'):
+            s = next(s for s in gr.structures(op, [2048, 768, 2048], heights=[256],
+                                               widths=[128], depths=[2048])
+                     if s['options']['groups'] == 2 and s['options']['cluster'] == [4, 1]
+                     and s['options']['wave'] == 4 and s['options']['merge'] == 1
+                     and s['options']['keep'] == 'X')
+            g = gr.graph(op, s)
+            events, _, _ = rd.window(g)
+            stores = [e for e in events if e['kind'] == 'store']
+            self.assertEqual(len(stores), 8)
+            self.assertTrue(all(len([p for k, p in e['edges'] if k == 'value']) == 1 for e in stores))
+            self.assertEqual(len(set(p for e in stores for k, p in e['edges'] if k == 'value')), 8)
+            batch = rd.propose(g, [profile(2)], beam=4)
+            for plan in batch['proposals']:
+                doc, _ = typed.lower_panels(op, 'separate', s['shape'], s['tile'], 4,
+                                            window=plan['options'], **s['options'])
+                self.assertEqual(plan['sequence'], gr.digest(doc['engine_window']['sequence']))
