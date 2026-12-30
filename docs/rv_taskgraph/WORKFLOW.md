@@ -312,3 +312,7 @@ configuration histories and calibration scope.
 ## Queue model regression
 
 Run the two [standalone examples](queue_scheduling.md) from the checkout root. Include `test_rv_queue`, `test_rv_queue_typed`, `test_rv_queue_cuts`, `test_rv_queue_panels` and `test_rv_observable_probe` in the isolated CPU suite.
+
+## Panel scheduling regressions
+
+Run the [standard-library panel examples](granularity.md) and include `test_rv_granularity`, `test_rv_ready_frontier` and `test_rv_refinement` in the CPU suite.

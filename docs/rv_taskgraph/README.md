@@ -336,3 +336,5 @@ and staggered panel plans.
 [Finite engine windows](engine_timeline.md) covers preparation, carried matrix results, split reductions and conditional resource estimates.
 
 [Scheduling with finite queues](queue_scheduling.md) covers opt-in issue windows, controlled preparation and post-allocation checks.
+
+[Panel granularity](granularity.md) explains resident rows, independently sized writebacks and incremental preparation.
