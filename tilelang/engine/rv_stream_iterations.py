@@ -48,7 +48,7 @@ def proposals(plan):
             yield dict(versions=2, after_nt=i)
 
 
-def schedule_iterations(plan, *, versions, after_nt=None, tail_window=None):
+def schedule_iterations(plan, *, versions, after_nt=None, tail_window=None, after_round=None):
     """Construct one relative M epoch, including the first and last iteration."""
     weight = _domain(plan)
     require(type(versions) is int and versions in (1, 2), 'W versions')
@@ -70,6 +70,14 @@ def schedule_iterations(plan, *, versions, after_nt=None, tail_window=None):
         if after_nt < a and after_nt % plan['waves']['size'] == 0:
             cut = matrix[after_nt]
             require(nodes[body[cut-1]]['engine'] == 'store', 'incomplete wave')
+    if after_round is not None:
+        require(plan.get('granularity') == 1 and tail_window is None and after_nt == a
+                and a == plan['output_leases']['merge'] == plan['waves']['size']
+                and type(after_round) is int and 0 < after_round <= a
+                and all(nodes[i]['kind'] == 'round' for i in body[cut:cut+a])
+                and nodes[body[cut+a]]['kind'] == 'write',
+                'late preparation requires a single protected output rectangle')
+        cut += after_round
     sequence = [[0, i] for i in issues if nodes[i]['outer']]
     for j in range(width):
         for pos, i in enumerate(body):
@@ -77,7 +85,7 @@ def schedule_iterations(plan, *, versions, after_nt=None, tail_window=None):
                 sequence.append([j, i])
             if after_nt is not None and pos+1 == cut and j+1 < width:
                 sequence.append([j+1, weight])
-    extra = {}
+    extra = {} if after_round is None else dict(after_round=after_round)
     if tail_window is not None:
         # Carry exactly one head accumulator across a previous epilogue.
         # In steady state a prefetched W still waits for its old slot's
@@ -154,7 +162,8 @@ def iteration_events(plan, rank, policy):
     """
     require(len(policy['sequence'])*plan['loops'][0] <= 65536, 'bounded event expansion')
     expected = schedule_iterations(plan, versions=policy['versions'], after_nt=policy['after_nt'],
-                                   tail_window=policy.get('tail_window'))
+                                   tail_window=policy.get('tail_window'),
+                                   after_round=policy.get('after_round'))
     require(digest(expected) == digest(policy), 'unexpected iteration schedule')
     width = plan['loops'][1]
     events, values, latest = [], {}, {}

@@ -273,6 +273,8 @@ def recover(calls, rank, shape, tile, grid, cluster, merge, addresses, problem,
                         take('cvt_f2f', tr[v], tr[d])
                         record('round', j, top+r*h, col, [d], v, [tr[d], tr[v]])
                         cvt += 1
+                        if not reload and window == a == merge and tail_window is None:
+                            load()
                     src = 'out' if merge > 1 else 0
                     if merge > 1:
                         configure(src, h*merge, w)
@@ -297,7 +299,7 @@ def recover(calls, rank, shape, tile, grid, cluster, merge, addresses, problem,
     return events, positions
 
 
-def validate_cut(positions, cluster_m, merge, after_nt, tail_window=None, *, window=None):
+def validate_cut(positions, cluster_m, merge, after_nt, tail_window=None, *, window=None, after_round=None):
     """Bind an independently frozen policy after recovery, including the drains."""
     if window is None:
         window = merge
@@ -305,6 +307,10 @@ def validate_cut(positions, cluster_m, merge, after_nt, tail_window=None, *, win
           'incompatible cut and output')
     check(after_nt is None or type(after_nt) is int and 1 <= after_nt <= cluster_m,
           'prefetch point')
+    late = after_round is not None
+    check(not late or (type(after_round) is int and 0 < after_round <= window
+                       and window == cluster_m == merge == after_nt and tail_window is None),
+          'unsupported conversion boundary')
     for _, j, nt, cvt, stores in positions:
         if not j or after_nt is None:
             expected = j*cluster_m
@@ -314,5 +320,6 @@ def validate_cut(positions, cluster_m, merge, after_nt, tail_window=None, *, win
             completed = expected//window*window
             if after_nt == cluster_m:
                 completed -= window
-        check((nt, cvt, stores) == (expected, completed, completed//merge),
+        check((nt, cvt, stores) == (expected, completed+(after_round if late and j else 0),
+                                     completed//merge),
               'observed prefetch boundary')

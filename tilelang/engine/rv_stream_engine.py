@@ -8,12 +8,17 @@ from .rv_contracts import digest
 
 
 def prepare(graph, *, fetch_after=None, prepare_before_store=False, distance=1,
-            scale_after=None, dequant_after=None):
+            scale_after=None, dequant_after=None, motion=None):
     """Schedule a producer slice between current compute and output.
 
     Arguments are physical matrix ordinals within an N iteration. Tensor names
     are SSA versions. Physical reuse remains subject to backend revalidation.
     """
+    if motion is not None:
+        from .rv_stream_ready import interleave
+        require(fetch_after is scale_after is dequant_after is None and
+                distance == 1 and prepare_before_store is False, 'mixed control')
+        return interleave(graph, motion)
     nodes = graph['nodes']
     a, b = graph['cluster']
     width = graph['loops'][1]
@@ -105,7 +110,8 @@ def physical(graph, rank):
     spec = graph.get('engine_window')
     if not spec:
         return rows
-    args = {k: spec[k] for k in ('fetch_after', 'prepare_before_store', 'distance')}
+    args = (dict(motion=spec['motion']) if spec.get('schema') == 3 else
+            {k: spec[k] for k in ('fetch_after', 'prepare_before_store', 'distance')})
     if spec.get('schema') == 2:
         require('scale_after' in spec and 'dequant_after' in spec, 'missing split cuts')
         args.update(scale_after=spec['scale_after'], dequant_after=spec['dequant_after'])
