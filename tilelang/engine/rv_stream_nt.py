@@ -69,7 +69,7 @@ def lower_nt(full, cores, strict, *, axis='m', choice=0, panels=None):
     h,w,k = map(int,c.value.args[6:9])
     from .rv_stream_binding import direct_geometry
     wide = (panels is not None and panels.get('direct') is True
-            and k == depth and direct_geometry(h, w, k))
+            and k == depth and direct_geometry(h, w, k, granularity=panels.get('granularity')))
     require((wide or (h in (64,128) and w in (64,128,256))) and k in (64,128,256,512,1024,2048)
             and k*iterations==depth,'panel shape')
     i, j = _panel_axes(M, N, h, w, [(int(a.extent), a.loop_var) for a in loops], allow_fold)

@@ -11,8 +11,12 @@ from itertools import product
 from .rv_stream_plan import require
 
 
-def direct_geometry(h, w, k):
+def direct_geometry(h, w, k, *, granularity=None):
     """Shape fields of the opt-in full reduction NT and its joined store."""
+    if granularity is not None:
+        return (type(granularity) is int and granularity == 1
+                and all(type(v) is int for v in (h, w, k))
+                and h in (64, 128, 256, 512) and w in (128, 256, 512) and k == 2048)
     return (h in (128, 256) and w in (256, 512) and k == 2048
             and h % 64 == w % 64 == 0 and 4*h <= 1024)
 

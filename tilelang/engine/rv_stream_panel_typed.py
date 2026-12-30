@@ -9,13 +9,21 @@ from .rv_stream_typed import operands
 
 
 def lower_panels(op, name, shape, tile, ranks, groups, *, pipeline=False, wave=None, ahead=0, merge=1,
-                 stagger=False, window=None, tail_distance=None, **policy):
+                 stagger=False, window=None, tail_distance=None, epilogue_rows=None, **policy):
     require(re.fullmatch('[a-z][a-z0-9]{3,12}', name) and type(pipeline) is bool, 'program')
     m, n, k = shape
     h, w, step = tile
-    require(op in ('w8a16', 'bias_silu', 'bias') and h in (64, 128) and w in (128, 256),
-            'typed tile')
+    extended = (policy.get('granularity') == 1 and h in (64, 128, 256, 512)
+                and w in (128, 256, 512) and step in (1024, 2048)
+                and (op != 'w8a16' or policy.get('assembly') == 'vector'))
+    require(op in ('w8a16', 'bias_silu', 'bias') and
+            (extended or h in (64, 128) and w in (128, 256)), 'typed tile')
     g = panel_graph(op, shape, tile, ranks, groups, **policy)
+    if epilogue_rows is not None:
+        require(extended and op == 'bias_silu' and type(epilogue_rows) is int
+                and epilogue_rows in (64, 128, 256) and h % epilogue_rows == 0
+                and epilogue_rows < h and step == k, 'unverified epilogue slice')
+        g['epilogue_rows'] = epilogue_rows
     if wave is not None:
         from .rv_stream_waves import arrange
         arrange(g, wave, ahead, stagger=stagger, tail_distance=tail_distance)
@@ -56,6 +64,8 @@ def lower_panels(op, name, shape, tile, ranks, groups, *, pipeline=False, wave=N
     vector('dst', [1, h, 1, w])
     if merge > 1:
         vector('joined', [1, h*merge, 1, w])
+    if epilogue_rows:
+        vector('slice_shape', [1, epilogue_rows, 1, w])
     rows, cols = g['loops']
     a, b = g['cluster']
     stride = ranks//groups
@@ -93,6 +103,10 @@ def lower_panels(op, name, shape, tile, ranks, groups, *, pipeline=False, wave=N
             dim, off = f'd{token}', f'o{token}'
             kind, dtype, rect = item['kind'], item['dtype'], item['rect']
             args = [values[0 if g['nodes'][r]['outer'] else turn, r] for r in item['args']]
+            if epilogue_rows and kind in ('add', 'silu'):
+                # The completed FP32 chain is split at its single rounding consumer.
+                values[turn, idx] = tuple(args) if kind == 'add' else args[0]
+                continue
             if item['engine'] == 'load':
                 key = item['role'].lower()
                 if key == 'scale':
@@ -153,7 +167,22 @@ def lower_panels(op, name, shape, tile, ranks, groups, *, pipeline=False, wave=N
                     v = f't{target}.sub_view({dim}, {off})'
                 else:
                     emit(f'  auto {v} = make_tensor<{dtype}>({dim}, {dim});')
-                if kind in ('convert', 'round', 'broadcast_bias'):
+                if epilogue_rows and kind == 'round':
+                    accum, bias = args[0]
+                    parent = group_buffer if merge > 1 else v
+                    for row in range(0, h, epilogue_rows):
+                        part = f'{token}_{row}'
+                        vector('src'+part, [0, row, 0, 0])
+                        vector('dst'+part, [0, row+(h*offset if merge > 1 else 0), 0, 0])
+                        for key in ('sum', 'gate', 'act'):
+                            emit(f'  auto {key}{part} = make_tensor<fp32>(slice_shape, slice_shape);')
+                        emit(f'  auto sub{part} = {accum}.sub_view(slice_shape, src{part});')
+                        emit(f'  tiu::fadd(sum{part}, sub{part}, {bias});')
+                        emit(f'  sigmoid_fp32(gate{part}, sum{part}, &slice_shape, &slice_shape);')
+                        emit(f'  tiu::fmul(act{part}, sum{part}, gate{part});')
+                        emit(f'  tiu::cast({parent}.sub_view(slice_shape, dst{part}), '
+                             f'act{part}, RM_HALF_TO_EVEN);')
+                elif kind in ('convert', 'round', 'broadcast_bias'):
                     emit(f'  tiu::cast({v}, {args[0]}, RM_HALF_TO_EVEN);')
                 elif kind == 'dequant' and mode == 'vector':
                     shape, scale = 'groups'+token, 'factors'+token

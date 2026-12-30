@@ -10,7 +10,8 @@ from .rv_contracts import digest
 
 def materialize(full, ops, roles, shape, tile, cores, *, groups, cluster=(1, 1), keep='X',
                 order='row', prefix=None, layout=0, defer=False, slots_out=1, merge=1, wave=None, ahead=0,
-                n_pipeline=None, weight_layout='compact', binding=None, direct=False, cache='dequant', k_after=None):
+                n_pipeline=None, weight_layout='compact', binding=None, direct=False, cache='dequant', k_after=None,
+                granularity=None):
     from tvm import tir, ir, transform
     from .phase import AssignTPUAddresses
     from .rv_shadow_storage import _problem
@@ -20,7 +21,8 @@ def materialize(full, ops, roles, shape, tile, cores, *, groups, cluster=(1, 1),
              and n_pipeline and wave == merge == cluster[0]),
             'reload requires independent TRs and one immutable GR per wave')
     plan = panel_graph('gemm', shape, tile, cores, groups, cluster=cluster, keep=keep,
-                       order=order, prefix=prefix, defer=defer, direct=direct, cache=cache)
+                       order=order, prefix=prefix, defer=defer, direct=direct, cache=cache,
+                       granularity=granularity)
     require(order in ('row', 'column') and type(layout) is int and layout in (0, 1, 2), 'layout')
     if wave is not None:
         from .rv_stream_waves import arrange
@@ -33,12 +35,17 @@ def materialize(full, ops, roles, shape, tile, cores, *, groups, cluster=(1, 1),
         plan['k_window'] = reduction_window(plan, k_after)
         plan['order'] = plan['k_window']['order']
     lease = output_leases(plan, slots_out, merge)
-    if slots_out > 1:
+    if granularity is not None:
+        require(n_pipeline and binding and direct and wave in (1, 2, 4, 8)
+                and slots_out == merge and wave % merge == 0 and cluster[0] % wave == 0,
+                'bound full-K wave must close each rectangle')
+    if slots_out > 1 or granularity is not None:
         plan['output_leases'] = lease
     policy = None
     if n_pipeline is not None:
         from .rv_stream_iterations import schedule_iterations, iteration_events, slot
-        require(wave is not None and slots_out == merge == wave and merge > 1
+        require(wave is not None and (granularity is not None or
+                                     slots_out == merge == wave and merge > 1)
                 and layout == 2 and type(n_pipeline) is dict, 'N pipeline rectangle')
         plan['n_pipeline'] = policy = schedule_iterations(plan, **n_pipeline)
         if 'tail_window' in policy:
@@ -51,7 +58,8 @@ def materialize(full, ops, roles, shape, tile, cores, *, groups, cluster=(1, 1),
                 'independent bank requires a physical second weight')
         plan['weight_layout'] = weight_layout
     if direct:
-        require(policy and binding and merge == 4, 'direct NT requires a bound rectangle')
+        require(policy and binding and (granularity is not None or merge == 4),
+                'direct NT requires a bound rectangle')
         plan['direct'] = True
     if binding is not None:
         from .rv_stream_binding import validate

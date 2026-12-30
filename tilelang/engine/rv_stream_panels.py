@@ -16,7 +16,7 @@ from .rv_stream_plan import require
 
 def panel_graph(op, shape, tile, ranks, groups, *, cluster=(1, 1), keep='none',
                 cache='dequant', prefix=None, order='row', defer=False, assembly=None,
-                direct=False):
+                direct=False, granularity=None):
     """Generate SSA with explicit multi-consumer input and accumulator versions."""
     m, n, depth = shape
     h, w, step = tile
@@ -24,6 +24,10 @@ def panel_graph(op, shape, tile, ranks, groups, *, cluster=(1, 1), keep='none',
     require(op in ('gemm', 'bias', 'bias_silu', 'w8a16') and
             all(type(v) is int and 0 < v <= 8192 for v in (*shape, *tile, a, b, groups, ranks))
             and ranks in (1, 2, 4) and ranks % groups == 0, 'panel domain')
+    require(granularity is None or type(granularity) is int and granularity == 1,
+            'unknown granularity contract')
+    typed = (granularity is not None and op != 'gemm' and
+             h in (64, 128, 256, 512) and w in (128, 256, 512) and step in (1024, 2048))
     quant = op == 'w8a16'
     grouped = assembly is not None
     if grouped:
@@ -34,9 +38,9 @@ def panel_graph(op, shape, tile, ranks, groups, *, cluster=(1, 1), keep='none',
                 'dense group assembly')
     from .rv_stream_binding import direct_geometry
     require(type(direct) is bool and (not direct or
-            (op == 'gemm' and step == depth and direct_geometry(h, w, step))),
+            (op == 'gemm' and step == depth and direct_geometry(h, w, step, granularity=granularity))),
             'unsupported direct NT')
-    require((direct or (h in (64, 128) and w in (64, 128, 256))) and
+    require((typed or direct or (h in (64, 128) and w in (64, 128, 256))) and
             step in (64, 128, 256, 512, 1024, 2048) and depth % step == 0
             and (not quant or grouped or (w == 128 and 128 % step == 0 and depth % 128 == 0)),
             'tile or group boundary')
@@ -154,6 +158,8 @@ def panel_graph(op, shape, tile, ranks, groups, *, cluster=(1, 1), keep='none',
     extension = dict(assembly=assembly, quantum=[128, 128],
                      load_k=step if assembly == 'vector' else 128,
                      cast_k=step if assembly == 'vector' else 128) if grouped else {}
+    if granularity is not None:
+        extension['granularity'] = granularity
     return dict(**extension, version='rv-group-panel-v2' if grouped else 'rv-output-panel-v1', op=op, shape=list(shape), tile=list(tile),
                 cores=ranks, groups=groups, cluster=list(cluster), walk=order, cache=cache,
                 keep=keep, defer=defer, panel=prefix, owners=owners, clusters=outer,
@@ -217,6 +223,8 @@ def output_leases(graph, slots=1, merge=1):
     require(type(slots) is int and type(merge) is int and slots in (1, 2, 4)
             and merge in (1, slots) and h % 64 == 0 and w % 64 == 0
             and (slots == 1 or (b == 1 and a % slots == 0)), 'output rectangles')
+    if graph.get('granularity') == 1:
+        require(h * merge <= 1024, 'joined output exceeds verified rectangle')
     nodes, order = graph['nodes'], graph['order']
     rounds = [i for i in order if nodes[i]['kind'] == 'round']
     writes = [i for i in order if nodes[i]['kind'] == 'write']

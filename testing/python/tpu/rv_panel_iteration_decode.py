@@ -14,10 +14,19 @@ def check(ok, msg):
         raise ValueError(msg)
 
 
-def layout(problem, addresses, shape, tile, cluster, merge, versions, *, weight_layout='compact', binding=None, reload=False, tail_window=None):
+def layout(problem, addresses, shape, tile, cluster, merge, versions, *, weight_layout='compact', binding=None, reload=False, tail_window=None,
+           window=None):
     h, w, k = tile
     a, b = cluster
-    check(k == shape[2] and b == 1 and a % merge == 0 and merge in (2, 4)
+    if window is not None:
+        check(type(window) is int and type(merge) is int and merge in (1, 2, 4)
+              and window in (1, 2, 4, 8) and window % merge == a % window == 0
+              and h in (64, 128, 256, 512) and w in (128, 256, 512)
+              and h * merge <= 1024 and k == 2048, 'physical rectangle window')
+    else:
+        check(merge in (2, 4), 'joined legacy output')
+        window = merge
+    check(k == shape[2] and b == 1 and a % merge == 0
           and h % 64 == w % 64 == 0 and versions in (1, 2), 'full-K rectangle')
     sizes = {row['name']: row['size'] for row in problem['buffers']}
     check(len(sizes) == problem['buffer_count'] == len(problem['buffers'])
@@ -53,7 +62,7 @@ def layout(problem, addresses, shape, tile, cluster, merge, versions, *, weight_
           problem['capacity'] == bank*problem['bank_count'], 'allocator geometry')
     # Equal-sized reservations retain declaration order. A smaller join
     # may have the same size as an accumulator.
-    original = [*keys, weights[0], *acc[:merge], 'out', *acc[merge:]]
+    original = [*keys, weights[0], *acc[:window], 'out', *acc[window:]]
     packed = sorted(original, key=lambda name: -sizes[name])
     if tail_window is not None:
         packed.append('acc0_0_v1')
@@ -76,7 +85,8 @@ def layout(problem, addresses, shape, tile, cluster, merge, versions, *, weight_
 
 
 def recover(calls, rank, shape, tile, grid, cluster, merge, addresses, problem,
-            versions, bases, *, weight_layout='compact', binding=None, reload=False, tail_window=None):
+            versions, bases, *, weight_layout='compact', binding=None, reload=False, tail_window=None,
+           window=None):
     """Validate a complete rank, inferring W coordinates from the GR operands."""
     m, n, k = shape
     h, w, _ = tile
@@ -86,7 +96,10 @@ def recover(calls, rank, shape, tile, grid, cluster, merge, addresses, problem,
           m % (gm*a*h) == n % (gn*w) == 0, 'rank domain')
     epochs, width = m//(gm*a*h), n//(gn*w)
     xkeys, wkeys, acc, _ = layout(problem, addresses, shape, tile, cluster, merge, versions,
-                                        weight_layout=weight_layout, binding=binding, reload=reload, tail_window=tail_window)
+                                        weight_layout=weight_layout, binding=binding, reload=reload, tail_window=tail_window,
+                                        window=window)
+    if window is None:
+        window = merge
     lengths = (m*k, n*k, m*n)
     spans = sorted((lo, lo+size*2) for lo, size in zip(bases, lengths))
     check(len(spans) == 3 and all(lo % 64 == 0 and 0 <= lo < hi <= 2**48
@@ -94,7 +107,7 @@ def recover(calls, rank, shape, tile, grid, cluster, merge, addresses, problem,
           'global buffers')
     # The original descriptor order is part of the control. The extra
     # weight gets its own GR and the next free TR before the join register.
-    serial = [*xkeys, wkeys[0], *acc[:merge], *range(merge), *acc[merge:], *wkeys[1:]]
+    serial = [*xkeys, wkeys[0], *acc[:window], *range(merge), *acc[window:], *wkeys[1:]]
     if tail_window is not None:
         serial.append('acc0_0_v1')
     check(len(serial) <= 23, 'tensor register pressure')
@@ -239,8 +252,8 @@ def recover(calls, rank, shape, tile, grid, cluster, merge, addresses, problem,
                         take('dma_ld', tr[key], 33)
                     record('weight', j, col, 0, [], key, [33, tr[key]], off)
                 issued += 1
-            for start in range(0, a, merge):
-                for r in range(start, start+merge):
+            for base_row in range(0, a, window):
+                for r in range(base_row, base_row+window):
                     if not reload:
                         load()
                     if not (tail_window and j and r == 0):
@@ -249,24 +262,28 @@ def recover(calls, rank, shape, tile, grid, cluster, merge, addresses, problem,
                     load()
                 if tail_window and j+1 < width:
                     matrix(j+1, 0)
-                for v in range(merge):
-                    r = start+v
-                    d = destination(j, r)
-                    if not start:
-                        configure(v, h, w)
-                    take('cfg_satu', 0, 1)
-                    take('cfg_round_mode', 0)
-                    take('cvt_f2f', tr[v], tr[d])
-                    record('round', j, top+r*h, col, [d], v, [tr[d], tr[v]])
-                    cvt += 1
-                configure('out', h*merge, w)
-                off = dma(34, 'out', 2, top+start*h, col, h*merge, w)
-                record('write', j, top+start*h, col, list(range(merge)), None, [31, 34], off)
-                for v in range(merge):
-                    tile_id = (top+(start+v)*h, col)
-                    check(tile_id not in written, 'duplicate write')
-                    written.add(tile_id)
-                stores += 1
+                for start in range(base_row, base_row+window, merge):
+                    for v in range(merge):
+                        r = start+v
+                        d = destination(j, r)
+                        if not start:
+                            configure(v, h, w)
+                        take('cfg_satu', 0, 1)
+                        take('cfg_round_mode', 0)
+                        take('cvt_f2f', tr[v], tr[d])
+                        record('round', j, top+r*h, col, [d], v, [tr[d], tr[v]])
+                        cvt += 1
+                    src = 'out' if merge > 1 else 0
+                    if merge > 1:
+                        configure(src, h*merge, w)
+                    off = dma(34, src, 2, top+start*h, col, h*merge, w)
+                    record('write', j, top+start*h, col, list(range(merge)), None,
+                           [tr[src], 34], off)
+                    for v in range(merge):
+                        tile_id = (top+(start+v)*h, col)
+                        check(tile_id not in written, 'duplicate write')
+                        written.add(tile_id)
+                    stores += 1
         check(issued == width, 'weight count')
     check(cursor == len(calls) and not pending and len(written) == epochs*width*a,
           'trailing command or missing drain')
@@ -280,16 +297,22 @@ def recover(calls, rank, shape, tile, grid, cluster, merge, addresses, problem,
     return events, positions
 
 
-def validate_cut(positions, cluster_m, merge, after_nt, tail_window=None):
+def validate_cut(positions, cluster_m, merge, after_nt, tail_window=None, *, window=None):
     """Bind an independently frozen policy after recovery, including the drains."""
+    if window is None:
+        window = merge
+    check(type(window) is int and window > 0 and window % merge == cluster_m % window == 0,
+          'incompatible cut and output')
+    check(after_nt is None or type(after_nt) is int and 1 <= after_nt <= cluster_m,
+          'prefetch point')
     for _, j, nt, cvt, stores in positions:
         if not j or after_nt is None:
             expected = j*cluster_m
             completed = expected - (merge if tail_window and j else 0)
         else:
             expected = (j-1)*cluster_m+after_nt
-            completed = expected//merge*merge
+            completed = expected//window*window
             if after_nt == cluster_m:
-                completed -= merge
+                completed -= window
         check((nt, cvt, stores) == (expected, completed, completed//merge),
               'observed prefetch boundary')

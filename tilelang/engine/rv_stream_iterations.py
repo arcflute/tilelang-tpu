@@ -136,7 +136,7 @@ def slot(plan, node, iteration, versions):
         lease = plan.get('output_leases')
         if lease:
             offset = lease['rotation'][i]
-            if lease['merge'] == 1:
+            if lease['merge'] == 1 and lease['slots'] > 1:
                 return 'out'+str(offset), 0
             return 'out', offset
         return 'out', 0

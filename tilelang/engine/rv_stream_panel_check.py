@@ -18,12 +18,18 @@ def verify_panels(graph):
     r, c = graph['rank_grid']
     op = graph['op']
     bf = op == 'w8a16'
+    if 'granularity' in graph:
+        require(type(graph['granularity']) is int and graph['granularity'] == 1
+                and h in (64, 128, 256, 512) and w in (128, 256, 512)
+                and bk in (1024, 2048), 'unverified tile contract')
     base = 'bf16' if bf else 'fp16'
     multi = graph['version'] == 'rv-group-panel-v2'
     mode = graph.get('assembly')
     if multi:
         require(bf and mode in ('vector', 'strips') and bk in (128, 256, 512, 1024, 2048)
-                and w in (128, 256) and graph['quantum'] == [128, 128]
+                and (w in (128, 256) or (w == 512 and graph.get('granularity') == 1
+                                         and mode == 'vector' and bk in (1024, 2048)))
+                and graph['quantum'] == [128, 128]
                 and graph['load_k'] == graph['cast_k'] == (128 if mode == 'strips' else bk)
                 and (graph['cache'] == 'dequant' or (mode == 'vector' and
                      graph['cache'] == 'reload' and graph['keep'] != 'W')), 'group layout')
@@ -204,7 +210,9 @@ def verify_output_lease(graph):
     typed = graph['op'] in ('bias', 'bias_silu', 'w8a16') and graph.get('join_source') == 'typed-subview'
     require((graph['op'] == 'gemm' or (typed and step == depth))
             and type(depth) is int and type(step) is int
-            and depth in (2, 4) and step in (1, depth) and graph['cluster'][1] == 1
+            and (depth in (2, 4) or (depth == 1 and graph.get('granularity') == 1))
+            and (graph.get('granularity') is None or h * step <= 1024)
+            and step in (1, depth) and graph['cluster'][1] == 1
             and h % 64 == w % 64 == 0, 'output layout')
     live, done, origins = {}, set(), set()
     nodes, pitch = graph['nodes'], graph['shape'][1]
